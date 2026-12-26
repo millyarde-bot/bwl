@@ -2109,7 +2109,17 @@ priv fn play_owner(mut c: Compositor, mut poller: std.sys.Poller, mut rng: std.r
     let events = c.take_desktop_events()
     for e in events {
         match e {
-            .SyncAcquireWanted { surface, commit_seq, .. } => { let _ = try c.arm_acquire(surface, commit_seq, 90) }
+            .SyncAcquireWanted { surface, commit_seq, .. } => if rng.below(2) == 0 {
+                let _ = try c.arm_acquire(surface, commit_seq, 90)
+            } else {
+                // One of two is signaled at once, the other never: the end of the commit has to close it.
+                let made: Option<std.os.Fd> = try scm_eventfd()
+                let .Some(fd) = made else { continue }
+                let raw = std.os.into_raw(move fd)
+                if rng.below(2) == 0 { assert write_fd(raw, [1, 0, 0, 0, 0, 0, 0, 0]) }
+                let watched: Option<()> = try c.watch_sync_eventfd(mut poller, surface, commit_seq, raw)
+                if watched is .None { SocketIo.close_fd(raw) }
+            }
             .SessionLockRequested { world: locked, .. } => if rng.below(2) == 0 { c.confirm_session_lock(locked) }
             .LayerMapped { surface, .. } | .SessionLockSurfaceMapped { surface, .. } => { let _ = try c.focus_surface(surface) }
             _ => ()
@@ -2246,7 +2256,7 @@ test "desktop fuzz: no request to any desktop object, however wrong, ends more t
             let d = c.desktop
             assert c.server.client_count() == 1 && c.recs.is_empty() && c.slots.is_empty() && c.buffers.is_empty() && c.sources.is_empty() && c.held.is_empty()
             assert c.commits.pending.is_empty() && c.regions.is_empty() && c.cursors.is_empty() && c.popup_grabs.is_empty() && c.grabs.is_empty()
-            assert d.token_objects.is_empty() && d.timelines.is_empty() && d.dead_timelines.is_empty() && d.syncs.is_empty() && d.objects.is_empty()
+            assert d.token_objects.is_empty() && d.timelines.is_empty() && d.dead_timelines.is_empty() && d.syncs.is_empty() && d.objects.is_empty() && c.sync_watches.is_empty()
             assert d.layers.is_empty() && d.orphan_popups.is_empty() && d.locks.is_empty() && d.lock_surfaces.is_empty() && d.constraints.is_empty()
             assert d.relative_pointers.is_empty() && d.shortcuts.is_empty() && d.idle_inhibitors.is_empty() && d.idles.is_empty() && d.xdg_outputs.is_empty()
             assert d.asked.is_empty() && d.awaited.is_empty() && d.primary_devices.is_empty() && d.control_devices.is_empty()
@@ -2257,5 +2267,127 @@ test "desktop fuzz: no request to any desktop object, however wrong, ends more t
         // Deep enough to matter: objects of every kind, and clients that lived for a while.
         assert made > 2500 && told > 700 && ended > 20 && ended < 60 && kinds.len() >= 60
         assert peer_read(mut witness)? && peer_count(witness, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_ERROR) == 0
+    }
+}
+
+/// Runs the desktop's Worlds for `argv` until it exits, or fails after ten seconds. Returns what it printed.
+priv fn listing_of(argv: Vec<str>, world: str) -> str
+    needs { std.sys.Poll, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, SocketIo, ScmSys, DmabufBackend }
+    fails { std.sys.IoError, CompositorError, std.Malformed, std.NotFound } {
+    let dir = short_dir_open("li")?
+    defer short_dir_close(move dir)
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let c = open_desktop(CompositorConfig { socket_dir: short_dir_join(dir, ""), desktop_protocols: true }, mut poller)?
+    defer Compositor.close(move c, mut poller)
+    let child = spawn_client(std.path.parent(short_dir_join(dir, world))?, world, argv)?
+    defer std.sys.IoChild.abort(move child)
+    let out: Vec<CompositorEvent> = []
+    let start = std.sys.Clock.now()
+    let status: Option<std.sys.Exit> = .None
+    while status is .None && std.sys.Clock.now() - start < 10_000_000_000 {
+        c.step(mut poller, .Some(20_000_000), 0, mut out)?
+        c.take_desktop_events()
+        status = child.try_wait()?
+    }
+    let text = std.bytes.Bytes.new()
+    while child.read_stdout_within(mut text, 1_000_000_000)? > 0 {}
+    assert status is .Some(.Code { code: 0 })
+    text.to_str()?
+}
+
+@timeout(ms: 60000)
+test "desktop live: wayland-info lists the desktop globals of each World and exits 0" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        if std.sys.which("wayland-info", .BinaryOnly) is .None {
+            std.sys.Stdio.eprintln("skipped: no wayland-info on PATH")
+            return
+        }
+        for (world, human) in [("human", true), ("a", false)] {
+            let listing = listing_of(["wayland-info"], world)?
+            std.sys.Stdio.eprintln("wayland-info in $world: \n$listing")
+            for i in 0..EXTENSION_GLOBAL_BASE - DESKTOP_GLOBAL_BASE {
+                let .Some(global) = desktop_global_at(DESKTOP_GLOBAL_BASE + i) else { break }
+                // Explicit synchronization is an offer of its own, which this owner does not make.
+                let offered = global.2 != .Syncobj && (human || GlobalScopePolicy.agent().allows(global.2))
+                assert listing.contains("interface: '${global.0}',") == offered
+            }
+            for name in ["wp_presentation", "wp_fractional_scale_manager_v1", "xdg_activation_v1", "zxdg_output_manager_v1", "wp_cursor_shape_manager_v1"] {
+                assert listing.contains("interface: '$name',")
+            }
+            assert listing.contains("interface: 'zwlr_layer_shell_v1',") == human
+            // It binds the output manager and reads what it says.
+            assert listing.contains("$world-1") && listing.contains("logical_width: 800")
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "desktop live: foot maps, draws text and leaves cleanly among the desktop protocols" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        if std.sys.which("foot", .BinaryOnly) is .None {
+            std.sys.Stdio.eprintln("skipped: no foot on PATH")
+            return
+        }
+        let dir = short_dir_open("lf")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "bwl-test-desk")
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = Compositor.bind(path, CompositorConfig { desktop_protocols: true }, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let argv: Vec<str> = ["foot", "--config", "/dev/null", "--", "sh", "-c", "printf 'HELLO_BWL_DESKTOP\\n'; sleep 30"]
+        let child = spawn_client(std.path.parent(path)?, "bwl-test-desk", argv)?
+        defer std.sys.IoChild.abort(move child)
+        let seen: Vec<CompositorEvent> = []
+        let start = std.sys.Clock.now()
+        while mapped_in(seen).is_empty() && std.sys.Clock.now() - start < 15_000_000_000 {
+            settle(mut c, mut poller, mut seen, 100_000_000)?
+        }
+        settle(mut c, mut poller, mut seen, 5_000_000_000)?
+        c.take_desktop_events()
+        assert mapped_in(seen).len() == 1
+        let window = mapped_in(seen)[0]
+        let .Some(snapshot) = c.window_snapshot(window) else { fail std.NotFound {} }
+        assert snapshot.app_id == "foot" && snapshot.mapped
+        // Its first frame can come before the shell has printed anything.
+        let picture = c.capture_window(window, true)?
+        while distinct_colours(picture.canvas, 3) < 3 && std.sys.Clock.now() - start < 30_000_000_000 {
+            settle(mut c, mut poller, mut seen, 200_000_000)?
+            picture = c.capture_window(window, true)?
+        }
+        let colours = distinct_colours(picture.canvas, 100_000)
+        let fractional = c.desktop.objects.values_view().any({ o => o.fractional != 0 })
+        std.sys.Stdio.eprintln("foot with desktop protocols: ${picture.canvas.width}x${picture.canvas.height}, $colours colours, seq ${picture.damage_seq}, fractional scale bound: $fractional")
+        assert picture.canvas.width > 0 && picture.canvas.height > 0 && colours > 2 && fractional
+        let .Some(key) = evdev_key_from_name("a") else { fail std.NotFound {} }
+        c.inject_key(window, 1, key, true)?
+        c.inject_key(window, 2, key, false)?
+        let typed = std.sys.Clock.now()
+        while c.capture_window(window, true)?.canvas == picture.canvas && std.sys.Clock.now() - typed < 10_000_000_000 {
+            settle(mut c, mut poller, mut seen, 200_000_000)?
+        }
+        assert c.capture_window(window, true)?.canvas != picture.canvas
+
+        std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM)?
+        seen.clear()
+        let status: Option<std.sys.Exit> = .None
+        let asked = std.sys.Clock.now()
+        while (status is .None || c.server.client_count() > 0) && std.sys.Clock.now() - asked < 10_000_000_000 {
+            settle(mut c, mut poller, mut seen, 50_000_000)?
+            if status is .None { status = child.try_wait()? }
+        }
+        settle(mut c, mut poller, mut seen, 100_000_000)?
+        std.sys.Stdio.eprintln("foot with desktop protocols after SIGTERM: exited ${status.is_some()}, $seen")
+        assert status is .Some(_) && seen.contains(.WindowUnmapped { surface: window, client: snapshot.client_id })
+        assert seen.contains(.ClientDisconnected(snapshot.client_id))
+        assert c.windows().is_empty() && c.recs.is_empty() && c.buffers.is_empty() && c.pools.is_empty() && c.desktop.objects.is_empty()
+        assert c.desktop.xdg_outputs.is_empty() && c.outputs.is_empty() && c.held.is_empty() && c.sync_watches.is_empty()
     }
 }

@@ -264,3 +264,99 @@ priv fn straight_channel(c: u8, a: u8) -> u8 {
     let alpha = a.to_u32()
     std.num.min((c.to_u32() * 255 + alpha / 2) / alpha, 255).to_u8()
 }
+
+/// The `fstat` size of the file behind each plane, or the largest there is where the kernel does not tell.
+priv fn plane_sizes(desc: DmaBufDesc) -> Vec<u64> needs { ScmSys } fails { DmabufError } {
+    let sizes: Vec<u64> = []
+    for plane in desc.planes {
+        // Not a descriptor at all: [[check_planes]] says so.
+        let size = if plane.fd < 0 { 0 } else {
+            scm_fd_size(plane.fd) catch { std.os.Errno { code } => fail .ImportFailed { detail: "${std.sys.io_of(code, "")}" } }
+        }
+        sizes.push(if size == 0 { std.u64.MAX } else { size })
+    }
+    sizes
+}
+
+/// Checks a client's dmabuf against its [[plane_sizes]], before a backend sees it.
+///
+/// Only the first plane has as many rows as the image, of a width that follows from it: the others hold
+/// chroma or compression data, in shapes only the backend knows, and are checked for what holds for any.
+priv fn check_planes(desc: DmaBufDesc, sizes: Vec<u64>) fails { BufferDescError } {
+    let count = desc.planes.len()
+    if count == 0 || count > MAX_DMABUF_PLANES.to_u64() || sizes.len() != count { fail .PlaneCount }
+    DmaBufDesc { planes: [desc.planes[0]], ..desc.clone() }.validate([sizes[0]])?
+    for i in 1..count {
+        let plane = desc.planes[i]
+        if plane.fd < 0 || plane.stride == 0 { fail .InvalidPlane }
+        if plane.modifier != desc.planes[0].modifier { fail .InvalidModifier }
+        if plane.offset.to_u64() >= sizes[i] { fail .OutOfBounds }
+    }
+}
+
+/// What a [[BufferStore.Default]] holds.
+priv struct StoredBuffers {
+    shm: Map<u32, ShmBuffer>
+    next_shm: u32
+    /// The live [[DmabufId]]s.
+    gpu: Vec<u64>
+}
+
+/// Hands out handles for buffers of a [[ShmStore]], whose pixels stay there, and for dmabufs, which
+/// [[DmabufBackend]] holds. Dmabufs not released when the layer goes away are released with it.
+pub layer BufferStore.Default: BufferStore needs { ScmSys, DmabufBackend } {
+    let stored: std.sync.Shared<std.sync.Mutex<StoredBuffers>> = std.sync.Shared.new_mutex(StoredBuffers { shm: Map.new(), next_shm: 1, gpu: [] })
+    defer release_stored(stored)
+
+    fn import_shm(buffer: ShmBuffer) -> CompositorBuffer fails { ShmError } {
+        if buffer.destroyed { fail .BufferNotFound }
+        if buffer.width == 0 || buffer.height == 0 { fail .InvalidDimensions }
+        if buffer.stride.to_u64() < buffer.width.to_u64() * BYTES_PER_PIXEL { fail .InvalidStride }
+        let slot = std.sync.Shared.with_mutex(stored) { mut s =>
+            let next = s.next_shm
+            if next != 0 {
+                // 0 once the last one was handed out: no handle is used twice.
+                s.next_shm = next.wrapping_add(1)
+                s.shm.insert(next, buffer)
+            }
+            next
+        }
+        if slot == 0 { fail .MapFailed { detail: "every buffer slot was used" } }
+        .Shm { buffer_id: slot, width: buffer.width, height: buffer.height }
+    }
+    fn import_dmabuf(desc: DmaBufDesc) -> CompositorBuffer fails { BufferDescError, DmabufError } {
+        check_planes(desc, plane_sizes(desc)?)?
+        let planes: Vec<DmabufPlane> = []
+        for i in 0..desc.planes.len() {
+            let p = desc.planes[i]
+            planes.push(DmabufPlane { fd: p.fd, plane_idx: i.to_u32(), offset: p.offset, stride: p.stride, modifier: p.modifier })
+        }
+        let id = DmabufBackend.import_buffer(DmabufSpec { width: desc.width, height: desc.height, format: desc.fourcc, flags: 0, planes })?
+        std.sync.Shared.with_mutex(stored) { mut s => s.gpu.push(id.raw) }
+        .Gpu {
+            handle: GpuBufferId { raw: id.raw }, width: desc.width, height: desc.height, fourcc: desc.fourcc,
+            modifier: desc.planes[0].modifier, sync_mode: desc.sync_mode,
+        }
+    }
+    fn release(buffer: CompositorBuffer) {
+        match buffer {
+            .Shm { buffer_id, .. } => std.sync.Shared.with_mutex(stored) { mut s =>
+                s.shm.remove(buffer_id)
+                ()
+            }
+            .Gpu { handle, .. } => {
+                let live = std.sync.Shared.with_mutex(stored) { mut s =>
+                    let before = s.gpu.len()
+                    s.gpu.retain({ raw => raw != handle.raw })
+                    s.gpu.len() < before
+                }
+                if live { DmabufBackend.release_buffer(DmabufId { raw: handle.raw }) }
+            }
+        }
+    }
+}
+
+priv fn release_stored(stored: std.sync.Shared<std.sync.Mutex<StoredBuffers>>) needs { DmabufBackend } {
+    let left = std.sync.Shared.with_mutex(stored) { mut s => std.mem.replace(mut s.gpu, []) }
+    for raw in left { DmabufBackend.release_buffer(DmabufId { raw }) }
+}

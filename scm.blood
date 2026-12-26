@@ -27,6 +27,10 @@ pub shareable extern service ScmSys {
     priv fn dmabuf_read_linear(fd: i32, offset: u32, stride: u32, width: u32, height: u32, mut out: [u8]) -> i32 fails { std.os.Errno } = "bwl_scm_dmabuf_read_linear"
     @target(os: "linux")
     priv fn stat_rdev(path: std.ffi.CStr, mut rdev: u64) -> i32 fails { std.os.Errno } = "bwl_scm_stat_rdev"
+    @target(os: "linux")
+    priv fn fd_size(fd: i32, mut size: u64) -> i32 fails { std.os.Errno } = "bwl_scm_fd_size"
+    @target(os: "linux")
+    priv fn eventfd() -> i32 fails { std.os.Errno } = "bwl_scm_eventfd"
 }
 
 /// Result of one `recv_with_fds` call on a non-blocking Unix domain socket.
@@ -135,4 +139,23 @@ pub fn scm_stat_rdev(path: std.ffi.CStr) -> u64 needs { ScmSys } fails { std.os.
     let rdev: u64 = 0
     let _ = ScmSys.stat_rdev(path, mut rdev)?
     rdev
+}
+
+/// The size of the file behind `fd` by `fstat(2)`, or `0` where it has none to tell, as a pipe.
+pub fn scm_fd_size(fd: i32) -> u64 needs { ScmSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let size: u64 = 0
+    let _ = ScmSys.fd_size(fd, mut size)?
+    size
+}
+
+/// Creates a `CLOEXEC | NONBLOCK` eventfd at 0, for the kernel to signal a DRM timeline point on.
+pub fn scm_eventfd() -> std.os.Fd needs { ScmSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let raw: i32 = ScmSys.eventfd()?
+    std.os.from_raw(raw)
 }

@@ -467,6 +467,8 @@ priv fn overspend(p: TestPeer, what: QuotaExceeded) needs { ScmSys, std.sys.Net 
                 }?
             }
         }
+        // Takes acquire points, not requests: see [[fill_queue]].
+        .PendingCommits => ()
     }
 }
 
@@ -476,6 +478,7 @@ priv fn quota_for(what: QuotaExceeded) -> ClientQuota {
         .Surfaces => ClientQuota { max_surfaces: 3, ..DEFAULT_CLIENT_QUOTA }
         .DmabufPlanes => ClientQuota { max_dmabuf_planes: 2, ..DEFAULT_CLIENT_QUOTA }
         .PendingOutboundBytes => ClientQuota { max_pending_outbound_bytes: 20_000, ..DEFAULT_CLIENT_QUOTA }
+        .PendingCommits => ClientQuota { max_pending_commits: 4, ..DEFAULT_CLIENT_QUOTA }
     }
 }
 
@@ -587,7 +590,6 @@ test "worlds: a commit behind an acquire point waits with those after it, and no
         }
         peer_prepare(a, 20, 41, 101)?
         peer_turn(mut c, mut poller, mut seen)?
-        assert (try c.enqueue_commit(wa, acquire(-1))) is .Err(.InvalidInput(_))
         assert (try c.enqueue_commit(SurfaceId { raw: 999 }, acquire(70))) is .Err(.WindowNotFound(_))
         c.enqueue_commit(wa, acquire(70))?
 
@@ -813,6 +815,395 @@ test "worlds: a shown buffer has an opaque handle, and a dmabuf of unknown layou
         assert peer_read(mut p)?
         assert peer_count(p, 50, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_EVT_FAILED) == 1
     }
+}
+
+/// What the peer heard of outputs since its log was cleared: `wl_output`, `zxdg_output_v1` (object 60) and the
+/// scale to draw window 20 at.
+priv fn output_news(p: TestPeer) -> (u64, u64, u64) {
+    (
+        p.log.count({ e => e.obj == PEER_OUTPUT }), p.log.count({ e => e.obj == 60 }),
+        peer_count(p, 20, bwl.proto.wayland.WL_SURFACE_EVT_PREFERRED_BUFFER_SCALE),
+    )
+}
+
+@timeout(ms: 30000)
+test "worlds: a moved client hears nothing more of the outputs of the World it left" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Linear(.None)
+    } {
+        let dir = short_dir_open("wo")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let moved = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut moved)
+        let mate = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut mate)
+        for p in [moved.sock, mate.sock] {
+            let w = WireWriter.new()
+            bwl.proto.xdg_output_v1.encode_zxdg_output_manager_v1_get_xdg_output(mut w, D_XDG_OUTPUT, 60, PEER_OUTPUT)?
+            assert scm_send_raw(p, w.bytes, [])? == w.bytes.len()
+        }
+        map_window(mut c, mut poller, mut moved, mut seen)?
+        map_window(mut c, mut poller, mut mate, mut seen)?
+        let changed = screen(1, "a-1")
+        changed.scale_x120 = 240
+        c.apply_output_change(AGENT_A, .Updated(changed.clone()))?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut moved)? && peer_read(mut mate)?
+        assert peer_arg(moved, 20, bwl.proto.wayland.WL_SURFACE_EVT_PREFERRED_BUFFER_SCALE, 0)? == 2
+
+        c.rehome_client(ClientId { raw: 1 }, AGENT_B)?
+        assert c.outputs.len() == 1 && c.desktop.xdg_outputs.len() == 1
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut moved)? && peer_read(mut mate)?
+        moved.log.clear()
+        mate.log.clear()
+        changed.width = 1000
+        changed.scale_x120 = 360
+        c.apply_output_change(AGENT_A, .Updated(changed.clone()))?
+        c.apply_output_change(AGENT_A, .Added(screen(2, "a-2")))?
+        c.apply_output_change(AGENT_A, .Removed(2))?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut moved)? && peer_read(mut mate)?
+        assert moved.log.is_empty() && output_news(moved) == (0, 0, 0)
+        let heard = output_news(mate)
+        assert heard.0 > 0 && heard.1 > 0 && heard.2 == 1
+
+        // Its own World's changes do reach it, and the objects of the old one can still be let go.
+        let own = screen(1, "b-1")
+        own.scale_x120 = 360
+        c.apply_output_change(AGENT_B, .Updated(own))?
+        peer_send(moved) { mut w =>
+            try {
+                bwl.proto.xdg_output_v1.encode_zxdg_output_v1_destroy(mut w, 60)?
+                bwl.proto.wayland.encode_wl_output_release(mut w, PEER_OUTPUT)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut moved)? && output_news(moved) == (0, 0, 1)
+        // Moved back, it starts over: what it bound before it left stays silent.
+        c.rehome_client(ClientId { raw: 2 }, AGENT_B)?
+        c.rehome_client(ClientId { raw: 2 }, AGENT_A)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut mate)?
+        assert peer_arg(mate, PEER_REGISTRY, bwl.proto.wayland.WL_REGISTRY_EVT_GLOBAL, 0)? == first_output(c, AGENT_A)
+        mate.log.clear()
+        changed.width = 900
+        c.apply_output_change(AGENT_A, .Updated(changed.clone()))?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut mate)?
+        assert output_news(mate).0 == 0 && output_news(mate).1 == 0
+    }
+}
+
+priv fn acquire_at(timeline_id: u32, point: u64) -> CommitBlocker { .SyncobjAcquire { point: SyncPoint { timeline_id, point } } }
+
+/// Makes the roleless surfaces `first..end`.
+priv fn peer_surfaces(p: TestPeer, first: u32, end: u32) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w => try { for id in first..end { bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, id)? } } }?
+}
+
+@timeout(ms: 30000)
+test "worlds: a timeline's points lift the commits up to them and no later one" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Linear(.None)
+    } {
+        let dir = short_dir_open("wt")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        map_window(mut c, mut poller, mut p, mut seen)?
+        let window = last_window(c)
+        for i in 1..4u32 { peer_buffer(p, c"bwl-point", 30 + i * 10, 4, 4, 0xff00_0000 | i << 16)? }
+        for i in 1..3u32 {
+            peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_surface_attach(mut w, 20, .Some(31 + i * 10), 0, 0) }?
+            peer_turn(mut c, mut poller, mut seen)?
+            c.enqueue_commit(window, acquire_at(7, i.to_u64()))?
+        }
+        // Another surface waits for a point of another timeline.
+        peer_surfaces(p, 90, 91)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let other = id_of(c, 1, 90)
+        c.enqueue_commit(other, acquire_at(8, 1))?
+        c.notify_sync_point(7, 0)
+        c.notify_sync_point(9, 100)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert red_of(c, window)? == 0x10 && held_len(c, window) == 2
+        c.notify_sync_point(7, 1)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert red_of(c, window)? == 1 && held_len(c, window) == 1 && held_len(c, other) == 1
+        c.notify_sync_point(7, 1)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert red_of(c, window)? == 1
+        // A timeline may skip points.
+        c.notify_sync_point(7, 5)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert red_of(c, window)? == 2 && held_len(c, window) == 0 && held_len(c, other) == 1
+        c.notify_sync_point(8, 1)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.held.is_empty() && peer_read(mut p)?
+    }
+}
+
+/// Adds 1 to the eventfd `raw`, as the kernel does when its point is reached.
+priv fn signal(raw: i32) needs { std.sys.Fs } {
+    assert write_fd(raw, [1, 0, 0, 0, 0, 0, 0, 0])
+}
+
+@timeout(ms: 30000)
+test "worlds: a step sleeps until an acquire eventfd is signaled, then shows the commit and closes it" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Linear(.None)
+    } {
+        let dir = short_dir_open("we")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        map_window(mut c, mut poller, mut p, mut seen)?
+        let window = last_window(c)
+        peer_sync(p)?
+        peer_dmabuf(p, 40, 41, c"bwl-sync", 2, 1, [0xff11_0000, 0xff11_0000])?
+        peer_dmabuf(p, 42, 43, c"bwl-sync", 2, 1, [0xff22_0000, 0xff22_0000])?
+        peer_points(p, .Some(1), .Some(10))?
+        peer_draw(p, 20, 41)?
+        peer_points(p, .Some(2), .Some(11))?
+        peer_draw(p, 20, 43)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let wanted: Vec<u64> = []
+        for e in c.take_desktop_events() {
+            if e is .SyncAcquireWanted { commit_seq, .. } { wanted.push(commit_seq) }
+        }
+        assert wanted.len() == 2 && held_len(c, window) == 2
+        let before = open_count("anon_inode:[eventfd]")?
+
+        // What cannot be watched stays the caller's.
+        let spare = scm_eventfd()?
+        defer std.sys.Net.close_quiet(move spare)
+        for (seq, raw) in [(wanted[1] + 1, spare.borrow().raw_fd()), (wanted[0], -1)] {
+            let watched: Option<()> = try c.watch_sync_eventfd(mut poller, window, seq, raw)
+            assert watched is .None
+        }
+        let raws: Vec<i32> = []
+        for seq in wanted {
+            let raw = std.os.into_raw(move scm_eventfd()?)
+            c.watch_sync_eventfd(mut poller, window, seq, raw)?
+            raws.push(raw)
+        }
+        let twice: Option<()> = try c.watch_sync_eventfd(mut poller, window, wanted[0], spare.borrow().raw_fd())
+        assert twice is .None
+        assert open_count("anon_inode:[eventfd]")? == before + 3
+        let out: Vec<CompositorEvent> = []
+        c.step(mut poller, .Some(1_000_000), PEER_NOW_MS, mut out)?
+        assert out.is_empty() && red_of(c, window)? == 0x10
+
+        // One step, which would wait ten seconds, wakes and shows it. The second commit waits for its own point.
+        signal(raws[0])
+        let start = std.sys.Clock.now()
+        c.step(mut poller, .Some(10_000_000_000), PEER_NOW_MS, mut out)?
+        assert std.sys.Clock.now() - start < 5_000_000_000
+        assert red_of(c, window)? == 0x11 && held_len(c, window) == 1
+        assert out.any({ e => e is .WindowDamaged { .. } }) && !out.any({ e => e is .External { .. } })
+        assert c.sync_watches.len() == 1 && open_count("anon_inode:[eventfd]")? == before + 2
+        // A point reported otherwise ends the watch as well.
+        c.notify_sync_point(c.desktop.timelines[0].timeline_id, 2)
+        c.step(mut poller, .Some(0), PEER_NOW_MS, mut out)?
+        assert red_of(c, window)? == 0x22 && c.sync_watches.is_empty() && open_count("anon_inode:[eventfd]")? == before + 1
+
+        // One that breaks before it is signaled lifts nothing, and is not waited for again.
+        peer_surfaces(p, 90, 92)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let (first, second) = (id_of(c, 1, 90), id_of(c, 1, 91))
+        let seq = c.enqueue_commit(first, acquire_at(50, 1))?
+        let (read_end, write_end) = scm_pipe_nonblock()?
+        let ends = (std.os.into_raw(move read_end), std.os.into_raw(move write_end))
+        c.watch_sync_eventfd(mut poller, first, seq, ends.0)?
+        assert c.sync_watches.len() == 1
+        std.sys.Net.close_quiet(move std.os.from_raw(ends.1))
+        c.step(mut poller, .Some(1_000_000), PEER_NOW_MS, mut out)?
+        assert c.sync_watches.is_empty() && held_len(c, first) == 1 && out.is_empty()
+
+        // The end of the surface, of its World and of its client end a watch too.
+        for surface in [first, second] {
+            let seq = c.enqueue_commit(surface, acquire_at(50, 2))?
+            c.watch_sync_eventfd(mut poller, surface, seq, std.os.into_raw(move scm_eventfd()?))?
+        }
+        assert open_count("anon_inode:[eventfd]")? == before + 3
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_surface_destroy(mut w, 90) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.sync_watches.len() == 1 && open_count("anon_inode:[eventfd]")? == before + 2
+        c.remove_world(mut poller, AGENT_A)
+        assert c.sync_watches.is_empty() && open_count("anon_inode:[eventfd]")? == before + 1
+        let late = join_desktop(mut c, mut poller, short_dir_join(dir, "b"), mut seen)?
+        defer peer_close(mut late)
+        peer_surfaces(late, 90, 91)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let surface = id_of(c, 2, 90)
+        let seq = c.enqueue_commit(surface, acquire_at(50, 1))?
+        c.watch_sync_eventfd(mut poller, surface, seq, std.os.into_raw(move scm_eventfd()?))?
+        peer_close(mut late)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.sync_watches.is_empty() && open_count("anon_inode:[eventfd]")? == before + 1
+    }
+}
+
+@timeout(ms: 30000)
+test "worlds: the compositor closes the eventfds it still watches when it closes" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("wc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let before = open_count("anon_inode:[eventfd]")?
+        {
+            let c = open_worlds(short_dir_join(dir, ""), DEFAULT_CLIENT_QUOTA, mut poller)?
+            defer Compositor.close(move c, mut poller)
+            let seen: Vec<CompositorEvent> = []
+            let p = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+            defer peer_close(mut p)
+            peer_surfaces(p, 90, 91)?
+            peer_turn(mut c, mut poller, mut seen)?
+            let surface = id_of(c, 1, 90)
+            let seq = c.enqueue_commit(surface, acquire_at(1, 1))?
+            c.watch_sync_eventfd(mut poller, surface, seq, std.os.into_raw(move scm_eventfd()?))?
+            assert open_count("anon_inode:[eventfd]")? == before + 1
+        }
+        assert open_count("anon_inode:[eventfd]")? == before
+    }
+}
+
+/// How many commits the client numbered `client` has waiting.
+priv fn held_by(c: Compositor, client: u64) -> u64 {
+    let sum: u64 = 0
+    for rec in c.recs.values_view() {
+        if rec.client.raw == client { sum += held_len(c, rec.surface) }
+    }
+    sum
+}
+
+/// Opens the Worlds with `quota`, with a client in each of the agents' Worlds that has surfaces 90 to 92, and
+/// has the first run into it as `play` says: `spread` over two surfaces or all on one.
+priv fn fill_queue(quota: ClientQuota, spread: bool, limit: u64)
+    needs { std.sys.Poll, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, ScmSys, SocketIo, DmabufBackend }
+    fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound, CompositorError } {
+    let dir = short_dir_open("wh")?
+    defer short_dir_close(move dir)
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let c = open_worlds(short_dir_join(dir, ""), quota, mut poller)?
+    defer Compositor.close(move c, mut poller)
+    let seen: Vec<CompositorEvent> = []
+    let greedy = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+    defer peer_close(mut greedy)
+    let other = join_world(mut c, mut poller, short_dir_join(dir, "b"), mut seen)?
+    defer peer_close(mut other)
+    peer_surfaces(greedy, 90, 93)?
+    peer_surfaces(other, 90, 93)?
+    peer_turn(mut c, mut poller, mut seen)?
+    let mine = [id_of(c, 1, 90), id_of(c, 1, 91), id_of(c, 1, 92)]
+    let theirs = id_of(c, 2, 90)
+    for i in 0..limit { c.enqueue_commit(mine[if spread { i % 2 } else { 0 }], acquire_at(1, i + 1))? }
+    assert held_by(c, 1) == limit
+    // Refused on a surface with commits waiting; on one without, only where the client is at its limit.
+    let numbered = c.next_commit
+    assert (try c.enqueue_commit(mine[0], acquire_at(1, 9999))) is .Err(.InvalidInput(_))
+    assert (try c.enqueue_commit(mine[2], acquire_at(2, 1))).is_err() == spread
+    assert c.next_commit == numbered + (if spread { 0 } else { 1 })
+    // The other client has a queue of its own.
+    for i in 0..std.num.min(limit, 4) { c.enqueue_commit(theirs, acquire_at(3, i + 1))? }
+    // One that shows makes room for one.
+    c.notify_sync_point(1, 1)
+    c.drain_ready_commits(mut poller, mut seen)
+    c.enqueue_commit(mine[0], acquire_at(1, limit + 1))?
+
+    // A commit over the wire, on a surface that has to wait, is the client's own doing.
+    peer_commit(other, 91)?
+    peer_commit(greedy, 90)?
+    peer_turn(mut c, mut poller, mut seen)?
+    assert !still_open(mut greedy)? && peer_read(mut other)?
+    assert_peer_error(greedy, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_ERROR_NO_MEMORY)?
+    assert held_by(c, 1) == 0 && held_by(c, 2) == std.num.min(limit, 4)
+    c.notify_sync_point(3, 100)
+    peer_turn(mut c, mut poller, mut seen)?
+    assert c.held.is_empty() && c.commits.pending.is_empty() && peer_read(mut other)?
+}
+
+@timeout(ms: 60000)
+test "worlds: one surface has at most MAX_HELD_COMMITS commits waiting, and one client its quota over all of them" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        fill_queue(ClientQuota { max_pending_commits: 10_000, ..DEFAULT_CLIENT_QUOTA }, false, MAX_HELD_COMMITS)?
+        fill_queue(ClientQuota { max_pending_commits: 4, ..DEFAULT_CLIENT_QUOTA }, true, 4)?
+    }
+}
+
+@timeout(ms: 30000)
+test "worlds: a dmabuf too small for its image, or with rows too short, is refused before any backend sees it" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, TrustingBackend
+    } {
+        let dir = short_dir_open("wv")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_worlds(short_dir_join(dir, ""), DEFAULT_CLIENT_QUOTA, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        // Of 2 by 2 pixels, by stride and file length in words: exact, exact with padding, one row short, short rows.
+        let cases: Vec<(u32, u64, bool)> = [(8, 4, true), (16, 6, true), (8, 3, false), (16, 5, false), (4, 4, false)]
+        for i in 0..cases.len() {
+            let (stride, length, good) = cases[i]
+            let params = 200 + i.to_u32()
+            peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_v1_create_params(mut w, PEER_DMABUF, params) }?
+            peer_plane(p, params, 0, c"bwl-size", Vec.filled<u32>(length, 7), stride)?
+            peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_create(mut w, params, 2, 2, DRM_FORMAT_XRGB8888, 0) }?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)?
+            assert peer_count(p, params, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_EVT_CREATED) == if good { 1 } else { 0 }
+            assert peer_count(p, params, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_EVT_FAILED) == if good { 0 } else { 1 }
+        }
+        assert !is_open("bwl-size")? && c.buffers.len() == 2
+        // Not asked for, a refusal is an error.
+        peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_v1_create_params(mut w, PEER_DMABUF, 210) }?
+        peer_plane(p, 210, 0, c"bwl-size", [7, 7, 7], 8)?
+        peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_create_immed(mut w, 210, 211, 2, 2, DRM_FORMAT_XRGB8888, 0) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert !still_open(mut p)?
+        assert_peer_error(p, 210, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_WL_BUFFER)?
+    }
+}
+
+/// Takes any buffer, checking nothing, as a GPU driver may.
+priv layer TrustingBackend: DmabufBackend {
+    fn main_device() -> Option<u64> { .None }
+    fn supported_formats() -> Vec<DmabufFormat> { [DmabufFormat { format: DRM_FORMAT_XRGB8888, modifier: DRM_FORMAT_MOD_LINEAR }] }
+    fn import_buffer(_spec: DmabufSpec) -> DmabufId fails { DmabufError } { DmabufId { raw: 1 } }
+    fn readback_rgba(_id: DmabufId, _width: u32, _height: u32) -> Vec<u8> fails { DmabufError } { fail .UnsupportedFormat }
+    fn release_buffer(_id: DmabufId) {}
 }
 
 /// The requests the fuzzer shapes, one a line: the kind of the object, the opcode and a word for each argument.

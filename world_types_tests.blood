@@ -155,8 +155,137 @@ test "DmaBufDesc validates the full u32 offset, stride and height domain without
     desc.planes[0].offset = std.u32.MAX
     desc.planes[0].stride = std.u32.MAX
     desc.height = std.u32.MAX
-    let end: u64 = 0xffff_ffff_0000_0000
+    // offset + (height - 1) * stride + 256 * 4.
+    let end: u64 = 0xffff_fffe_0000_0401
     desc.validate([end])?
     assert (try desc.validate([end - 1])) == .Err(.OutOfBounds)
     assert (try desc.validate([0])) == .Err(.OutOfBounds)
+    // The widest image of a format of one byte a pixel, and one of four, whose rows no stride can hold.
+    desc.width = std.u32.MAX
+    assert (try desc.validate([std.u64.MAX])) == .Err(.InvalidPlane)
+    desc.fourcc = 0x2020_3852
+    let widest: u64 = 0xffff_ffff_0000_0000
+    desc.validate([widest])?
+    assert (try desc.validate([widest - 1])) == .Err(.OutOfBounds)
+}
+
+test "ClientQuota bounds the commits a client has waiting" {
+    let quota = ClientQuota { max_objects: 1, max_surfaces: 1, max_dmabuf_planes: 1 }
+    quota.check_usage(ClientUsage { pending_commits: 256 })?
+    assert (try quota.check_usage(ClientUsage { pending_commits: 257 })) == .Err(.PendingCommits)
+}
+
+test "CommitQueue lifts the points of one timeline up to the one signaled, in order" {
+    let q = CommitQueue.new()
+    let (a, b) = (SurfaceId { raw: 1 }, SurfaceId { raw: 2 })
+    for point in 1..4u64 {
+        q.enqueue(PendingCommit { surface: a, commit_seq: point, blocker: .SyncobjAcquire { point: SyncPoint { timeline_id: 5, point, eventfd: 40 } } })
+    }
+    q.enqueue(PendingCommit { surface: b, commit_seq: 9, blocker: .SyncobjAcquire { point: SyncPoint { timeline_id: 6, point: 1, eventfd: 40 } } })
+    q.mark_signaled_point(5, 0)
+    q.mark_signaled_point(7, std.u64.MAX)
+    assert q.drain_ready(a).is_empty() && q.drain_ready(b).is_empty()
+    q.mark_signaled_point(5, 1)
+    assert [c.commit_seq for c in q.drain_ready(a)] == [1] && q.drain_ready(b).is_empty()
+    // An older point says nothing new.
+    q.mark_signaled_point(5, 1)
+    assert q.drain_ready(a).is_empty()
+    q.mark_signaled_point(5, std.u64.MAX)
+    assert [c.commit_seq for c in q.drain_ready(a)] == [2, 3] && q.drain_ready(b).is_empty()
+}
+
+test "DmaBufDesc needs all of the last row, but nothing after it, and rows as long as the image" {
+    for fourcc in [DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888, 0x3033_4241, 0x3033_4258] {
+        let desc = measured_image()
+        desc.fourcc = fourcc
+        desc.planes[0].stride = 1100
+        desc.planes[0].offset = 12
+        let exact: u64 = 12 + 255 * 1100 + 1024
+        desc.validate([exact])?
+        assert (try desc.validate([exact - 1])) == .Err(.OutOfBounds)
+        desc.height = 1
+        desc.validate([12 + 1024])?
+        assert (try desc.validate([12 + 1023])) == .Err(.OutOfBounds) && (try desc.validate([11])) == .Err(.OutOfBounds)
+        desc.planes[0].stride = 1023
+        assert (try desc.validate([exact])) == .Err(.InvalidPlane)
+    }
+    // Of another format only a byte a pixel is certain.
+    let desc = measured_image()
+    desc.fourcc = 0x2020_3852
+    desc.planes[0].stride = 256
+    desc.validate([65536])?
+    assert (try desc.validate([65535])) == .Err(.OutOfBounds)
+    desc.planes[0].stride = 255
+    assert (try desc.validate([65536])) == .Err(.InvalidPlane)
+}
+
+test "BufferStore.Default hands out handles, checks dmabufs by their files, and keeps nothing past its end" {
+    provide { std.sys.Net.Live, std.sys.SystemFs, std.os.Libc, bwl.ScmSys, DmabufBackend.Linear(.None) } {
+        provide { BufferStore.Default } {
+            let shm = ShmStore.new()
+            defer ShmStore.close(move shm)
+            let pool = shm.create_pool_bytes(Vec.filled<u8>(64, 1))?
+            let id = shm.create_buffer(pool, 0, 2, 2, 8, 0)?
+            let .Some(buffer) = shm.get_buffer(id) else { fail std.NotFound {} }
+            let first = BufferStore.import_shm(buffer)?
+            let second = BufferStore.import_shm(buffer)?
+            assert first is .Shm { width: 2, height: 2, .. } && first != second
+            BufferStore.release(first)
+            BufferStore.release(first)
+            assert BufferStore.import_shm(buffer)? != second
+            assert (try BufferStore.import_shm(ShmBuffer { stride: 7, ..buffer })) == .Err(.InvalidStride)
+            assert (try BufferStore.import_shm(ShmBuffer { height: 0, ..buffer })) == .Err(.InvalidDimensions)
+            assert (try BufferStore.import_shm(ShmBuffer { destroyed: true, ..buffer })) == .Err(.BufferNotFound)
+
+            let kept = std.os.into_raw(move memfd_from_bytes(c"bwl-store-kept", Vec.filled<u8>(20, 9), false)?)
+            let desc = DmaBufDesc {
+                width: 2, height: 2, fourcc: DRM_FORMAT_XRGB8888, sync_mode: .ExplicitSyncobj,
+                planes: [DmaBufPlaneDesc { fd: kept, offset: 4, stride: 8, modifier: DRM_FORMAT_MOD_LINEAR }],
+            }
+            let gpu = BufferStore.import_dmabuf(desc)?
+            let left = BufferStore.import_dmabuf(desc)?
+            assert gpu is .Gpu { width: 2, height: 2, fourcc: DRM_FORMAT_XRGB8888, modifier: DRM_FORMAT_MOD_LINEAR, sync_mode: .ExplicitSyncobj, .. }
+            assert gpu != left
+            let bad: Vec<(u32, u32, u64, i32, BufferDescError)> = [
+                (8, 8, DRM_FORMAT_MOD_LINEAR, 0, .OutOfBounds), (4, 7, DRM_FORMAT_MOD_LINEAR, 0, .InvalidPlane),
+                (4, 8, DRM_FORMAT_MOD_INVALID, 0, .InvalidModifier), (4, 8, DRM_FORMAT_MOD_LINEAR, -1, .InvalidPlane),
+            ]
+            for (offset, stride, modifier, broken, why) in bad {
+                let fd = if broken < 0 { -1 } else { desc.planes[0].fd }
+                let wrong = DmaBufDesc { planes: [DmaBufPlaneDesc { fd, offset, stride, modifier }], ..desc.clone() }
+                let taken: Option<CompositorBuffer> = try BufferStore.import_dmabuf(wrong)
+                assert taken is .None && (try check_planes(wrong, [20])) == .Err(why)
+            }
+            // A format only the backend knows to refuse.
+            let odd: Option<CompositorBuffer> = try BufferStore.import_dmabuf(DmaBufDesc { fourcc: 0x3231_564e, ..desc.clone() })
+            assert odd is .None
+            // The store has descriptors of its own, for as long as a handle lives and once per release.
+            std.os.close_quiet(move std.os.from_raw(kept))
+            assert open_count("/memfd:bwl-store-kept (deleted)")? == 2
+            BufferStore.release(gpu)
+            BufferStore.release(gpu)
+            assert open_count("/memfd:bwl-store-kept (deleted)")? == 1
+        }
+        assert !is_open("bwl-store-kept")?
+    }
+}
+
+test "check_planes leaves the shape of further planes to the backend, but not their place" {
+    // NV12: half as many rows of chroma as of luma, right behind it.
+    let nv12 = DmaBufDesc {
+        width: 4, height: 4, fourcc: 0x3231_564e, sync_mode: .ImplicitLegacy,
+        planes: [
+            DmaBufPlaneDesc { fd: 3, offset: 0, stride: 4, modifier: DRM_FORMAT_MOD_LINEAR },
+            DmaBufPlaneDesc { fd: 3, offset: 16, stride: 4, modifier: DRM_FORMAT_MOD_LINEAR },
+        ],
+    }
+    check_planes(nv12, [24, 24])?
+    assert (try check_planes(nv12, [24, 16])) == .Err(.OutOfBounds) && (try check_planes(nv12, [15, 24])) == .Err(.OutOfBounds)
+    assert (try check_planes(nv12, [24])) == .Err(.PlaneCount)
+    assert (try check_planes(DmaBufDesc { planes: [], ..nv12.clone() }, [])) == .Err(.PlaneCount)
+    nv12.planes[1].stride = 0
+    assert (try check_planes(nv12, [24, 24])) == .Err(.InvalidPlane)
+    nv12.planes[1].stride = 4
+    nv12.planes[1].modifier = 1
+    assert (try check_planes(nv12, [24, 24])) == .Err(.InvalidModifier)
 }

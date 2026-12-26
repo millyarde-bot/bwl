@@ -103,6 +103,7 @@ pub struct ClientQuota {
     pub max_surfaces: u32
     pub max_pending_outbound_bytes: u64 = MAX_TX_BACKLOG
     pub max_dmabuf_planes: u32
+    pub max_pending_commits: u32 = 256
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -111,6 +112,7 @@ pub struct ClientUsage {
     pub surfaces: u32 = 0
     pub pending_outbound_bytes: u64 = 0
     pub dmabuf_planes: u32 = 0
+    pub pending_commits: u32 = 0
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -119,6 +121,7 @@ pub enum QuotaExceeded {
     Surfaces
     PendingOutboundBytes
     DmabufPlanes
+    PendingCommits
 }
 
 pub fn ClientQuota.check_usage(quota: ClientQuota, usage: ClientUsage) fails { QuotaExceeded } {
@@ -126,6 +129,7 @@ pub fn ClientQuota.check_usage(quota: ClientQuota, usage: ClientUsage) fails { Q
     if usage.surfaces > quota.max_surfaces { fail .Surfaces }
     if usage.pending_outbound_bytes > quota.max_pending_outbound_bytes { fail .PendingOutboundBytes }
     if usage.dmabuf_planes > quota.max_dmabuf_planes { fail .DmabufPlanes }
+    if usage.pending_commits > quota.max_pending_commits { fail .PendingCommits }
 }
 
 /// DRM timeline point. The poller owns the eventfd, not the queue; release points need no watch.
@@ -174,6 +178,18 @@ pub fn CommitQueue.mark_signaled(mut q: CommitQueue, eventfd: i32) {
         for entry in mut fifo {
             if entry.blocker is .SyncobjAcquire { point } {
                 if point.eventfd == eventfd { entry.ready = true }
+            }
+        }
+    }
+}
+
+/// Unblocks acquire commits on `timeline_id` whose target point is at or below `signaled_point`.
+pub fn CommitQueue.mark_signaled_point(mut q: CommitQueue, timeline_id: u32, signaled_point: u64) {
+    let queues = q.pending.values_view_mut()
+    for fifo in mut queues {
+        for entry in mut fifo {
+            if entry.blocker is .SyncobjAcquire { point } {
+                if point.timeline_id == timeline_id && point.point <= signaled_point { entry.ready = true }
             }
         }
     }
@@ -234,21 +250,34 @@ pub enum BufferDescError {
     OutOfBounds
 }
 
+priv fn min_plane_row_bytes(fourcc: u32, width: u32) -> u64 {
+    // 32-bit 4 bpp single-plane formats (XR24, AR24, XB24, AB24, AB30, XB30).
+    if fourcc == 0x34325258 || fourcc == 0x34325241 || fourcc == 0x34324258 || fourcc == 0x34324241 || fourcc == 0x30334241 || fourcc == 0x30334258 {
+        width.to_u64() * 4
+    } else {
+        width.to_u64()
+    }
+}
+
 /// One fstat size per plane. The backend additionally checks format and modifier support.
 pub fn DmaBufDesc.validate(desc: DmaBufDesc, file_sizes: [u64]) fails { BufferDescError } {
     if desc.width == 0 || desc.height == 0 { fail .ZeroSize }
     let n = desc.planes.len()
     if n == 0 || n > MAX_DMABUF_PLANES.to_u64() || file_sizes.len != n { fail .PlaneCount }
+    let min_row = min_plane_row_bytes(desc.fourcc, desc.width)
     for i in 0..n {
         let plane = desc.planes[i]
-        if plane.fd < 0 || plane.stride == 0 { fail .InvalidPlane }
+        if plane.fd < 0 || plane.stride.to_u64() < min_row { fail .InvalidPlane }
         if plane.modifier == DRM_FORMAT_MOD_INVALID || plane.modifier != desc.planes[0].modifier {
             fail .InvalidModifier
         }
-        // Subtract only after checking offset. Even a full u32 by u32 product fits in u64.
+        // Check offset, then (height - 1) * stride, then last-row min_row with zero u64 overflow.
         let offset = plane.offset.to_u64()
         let size = file_sizes[i]
-        if offset > size || plane.stride.to_u64() * desc.height.to_u64() > size - offset { fail .OutOfBounds }
+        if offset > size { fail .OutOfBounds }
+        let avail = size - offset
+        let rows_bytes = (desc.height.to_u64() - 1) * plane.stride.to_u64()
+        if rows_bytes > avail || min_row > avail - rows_bytes { fail .OutOfBounds }
     }
 }
 

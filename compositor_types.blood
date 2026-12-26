@@ -117,8 +117,8 @@ pub enum DesktopEvent {
     PopupGrabbed { popup: SurfaceId, root: SurfaceId }
     /// A valid token of the World names `surface` as the window to focus.
     ActivationRequested { surface: SurfaceId, client: ClientId }
-    /// The commit `commit_seq` waits for `point` on the timeline `fd` holds. Watch it with an eventfd, hand
-    /// that to [[Compositor.arm_acquire]] and report it with [[Compositor.notify_sync_eventfd]]. `fd` is the
+    /// The commit `commit_seq` waits for `point` on the timeline `fd` holds. Have the
+    /// kernel signal an eventfd then and hand it to [[Compositor.watch_sync_eventfd]]. `fd` is the
     /// compositor's and open until the next step.
     SyncAcquireWanted { surface: SurfaceId, commit_seq: u64, timeline: u32, fd: i32, point: u64 }
     /// A buffer is no longer shown: signal `point` once the owner's own use of it has ended.

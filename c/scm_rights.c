@@ -25,6 +25,8 @@ enum {
     BWL_MSG_CMSG_CLOEXEC = 0x40000000,
     BWL_MFD_CLOEXEC = 1,
     BWL_MFD_ALLOW_SEALING = 2,
+    BWL_EFD_CLOEXEC = 02000000,
+    BWL_EFD_NONBLOCK = 04000,
     BWL_F_DUPFD_CLOEXEC = 1030,
     BWL_F_ADD_SEALS = 1033,
     BWL_F_SEAL_SEAL = 1,
@@ -117,6 +119,7 @@ extern int *__errno_location(void);
 extern ssize_t sendmsg(int fd, const struct bwl_msghdr *msg, int flags);
 extern ssize_t recvmsg(int fd, struct bwl_msghdr *msg, int flags);
 extern int memfd_create(const char *name, unsigned int flags);
+extern int eventfd(unsigned int initval, int flags);
 extern int fcntl(int fd, int cmd, ...);
 extern ssize_t write(int fd, const void *buf, size_t count);
 extern int ftruncate(int fd, int64_t length);
@@ -531,4 +534,21 @@ int32_t bwl_scm_stat_rdev(const char *path, uint64_t *rdev_out) {
     }
     *rdev_out = st.st_rdev;
     return 0;
+}
+
+int32_t bwl_scm_fd_size(int32_t fd, uint64_t *size_out) {
+    if (size_out == nullptr) {
+        *__errno_location() = BWL_EINVAL;
+        return -1;
+    }
+    struct bwl_stat st;
+    if (fstat(fd, &st) < 0) {
+        return -1;
+    }
+    *size_out = st.st_size > 0 ? (uint64_t)st.st_size : 0;
+    return 0;
+}
+
+int32_t bwl_scm_eventfd(void) {
+    return eventfd(0, BWL_EFD_CLOEXEC | BWL_EFD_NONBLOCK);
 }

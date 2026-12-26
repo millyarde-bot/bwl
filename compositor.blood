@@ -65,6 +65,9 @@ priv const NS_PER_MS: u64 = 1_000_000
 /// Marks the poll tokens of clipboard transfers. Client tokens stay below it.
 priv const TRANSFER_TOKEN_BASE: u64 = 0xC000_0000_0000_0000u64
 
+/// Marks the poll tokens of acquire eventfds.
+priv const SYNC_TOKEN_BASE: u64 = 0xE000_0000_0000_0000u64
+
 /// A pipe reported writable has room for at least one page.
 priv const TRANSFER_CHUNK: u64 = 4096
 
@@ -196,6 +199,15 @@ priv struct HeldCommit {
     /// A parent applied a commit since. What it would have shown of this one then shows as soon as it can.
     parent_committed: bool
     side: SideChange
+}
+
+/// An eventfd that says when a waiting commit may show. The watch owns it.
+@derive(Copy)
+priv struct SyncWatch {
+    id: u64
+    surface: SurfaceId
+    commit_seq: u64
+    fd: i32
 }
 
 /// A surface as `WindowDamaged` last covered it: its own `damage_seq` and its size, zero without content.
@@ -401,6 +413,9 @@ pub linear struct Compositor {
     priv held: Map<u64, Vec<HeldCommit>>
     priv commits: CommitQueue
     priv next_commit: u64
+    /// The eventfds of commits in `commits`, at most one each.
+    priv sync_watches: Vec<SyncWatch>
+    priv next_watch: u64
     /// Every live surface by `SurfaceId`.
     priv recs: Map<u64, SurfaceRec>
     /// The current `SurfaceId` of each slot.
@@ -482,6 +497,8 @@ priv fn Compositor.over(move server: Server, config: CompositorConfig) -> Compos
         held: Map.new(),
         commits: CommitQueue.new(),
         next_commit: 1,
+        sync_watches: [],
+        next_watch: 0,
         recs: Map.new(),
         slots: Map.new(),
         pools: Map.new(),
@@ -632,15 +649,15 @@ pub fn Compositor.apply_output_change(mut c: Compositor, world: WorldId, change:
             }
             c.worlds[at].outputs[i].desc = output.clone()
             let name = c.worlds[at].outputs[i].name
-            c.update_xdg_outputs(name, output)
+            c.update_xdg_outputs(world, name, output)
             for bound in c.outputs.clone() {
-                if bound.name == name {
+                if bound.name == name && c.homes.lookup(bound.client.raw) == .Some(world) {
                     let version = c.object_version(bound.client, bound.obj)
                     c.emit(bound.client) { mut w => try put_output(mut w, bound.obj, version, output) }
                 }
             }
             for rec in c.recs.values() {
-                if rec.output == name { c.send_scale(rec) }
+                if rec.output == name && c.homes.lookup(rec.client.raw) == .Some(world) { c.send_scale(rec) }
             }
         }
         .Removed(id) => {
@@ -762,6 +779,11 @@ pub fn Compositor.rehome_client(mut c: Compositor, client: ClientId, target: Wor
         c.fire_surface_frames(rec.surface)
     }
     c.enter_world(client, to)
+    // Its layer surfaces got their new output only now.
+    c.place_surfaces(target)
+    // What it bound of the old World's outputs is inert from here on, once every surface has left them.
+    c.outputs.retain({ o => o.client != client || !removed.any({ g => g.name == o.name }) })
+    c.desktop.xdg_outputs.retain({ o => o.client != client || !removed.any({ g => g.name == o.name }) })
     if c.newest_window(client, .None) is .Some(window) && c.spoofs_focus(client) {
         c.focus_window(window)
     }
@@ -922,15 +944,77 @@ pub fn Compositor.notify_vblank(mut c: Compositor, world: WorldId, now_ms: u32) 
 
 /// Commits the state the client requested for `surface` since its last commit, as `wl_surface.commit` does,
 /// but shows it only once `blocker` is lifted. Commits after it wait too, those of other surfaces do not.
-/// [[Compositor.notify_sync_eventfd]] lifts a blocker, whose descriptor stays the caller's to poll and close.
-pub fn Compositor.enqueue_commit(mut c: Compositor, surface: SurfaceId, blocker: CommitBlocker) fails { CompositorError } {
-    if blocker is .SyncobjAcquire { point } && point.eventfd < 0 {
-        fail .InvalidInput { detail: "an acquire point nobody can signal" }
-    }
+/// Returns the commit's number.
+///
+/// [[Compositor.notify_sync_point]] lifts a blocker, and so does [[Compositor.watch_sync_eventfd]] by itself, or
+/// [[Compositor.notify_sync_eventfd]] for a descriptor the caller polls and closes. Fails when the surface or its
+/// client has as many commits waiting as it may.
+pub fn Compositor.enqueue_commit(mut c: Compositor, surface: SurfaceId, blocker: CommitBlocker) -> u64 fails { CompositorError } {
+    let .Some(rec) = c.recs.lookup(surface.raw) else { fail .WindowNotFound { surface } }
     if c.held_count(surface) >= MAX_HELD_COMMITS { fail .InvalidInput { detail: "too many commits wait" } }
-    if c.surfaces.get_view(surface) is .None { fail .WindowNotFound { surface } }
+    c.server.quota.check_usage(ClientUsage { pending_commits: c.client_held_count(rec.client) + 1 }) catch {
+        e => fail .InvalidInput { detail: "over the client quota: $e" },
+    }
     let seq = c.number_commit(surface, .None)
     c.hold_commit(surface, seq, blocker) catch { e => fail .InvalidInput { detail: "commit refused: $e" } }
+    seq
+}
+
+/// Lifts the blockers on `timeline_id` up to `signaled_point`. The next step shows what they held back, unless
+/// [[Compositor.drain_ready_commits]] does before.
+pub fn Compositor.notify_sync_point(mut c: Compositor, timeline_id: u32, signaled_point: u64) {
+    c.commits.mark_signaled_point(timeline_id, signaled_point)
+}
+
+/// Has [[Compositor.step]] wait for `eventfd` and show the commit `commit_seq` of `surface`, and what waits for
+/// the same timeline up to its point, once that is readable. This is the whole answer to `SyncAcquireWanted`.
+///
+/// The descriptor is the compositor's from now on, unless this fails: it is closed when it was signaled, or when
+/// the commit is gone or no longer needs it. `poller` must be the one given to [[Compositor.step]]. Fails when the
+/// commit does not wait or is watched already.
+pub fn Compositor.watch_sync_eventfd(mut c: Compositor, mut poller: std.sys.Poller, surface: SurfaceId, commit_seq: u64, eventfd: i32)
+    needs { std.sys.Poll } fails { std.sys.IoError, CompositorError } {
+    if eventfd < 0 { fail CompositorError.InvalidInput { detail: "not an eventfd" } }
+    if c.acquire_of(surface, commit_seq) is .None { fail CompositorError.InvalidInput { detail: "commit $commit_seq does not wait" } }
+    if c.sync_watches.any({ w => w.surface == surface && w.commit_seq == commit_seq }) {
+        fail CompositorError.InvalidInput { detail: "commit $commit_seq is watched already" }
+    }
+    let id = c.next_watch
+    std.sys.Poll.register(mut poller, eventfd, std.sys.Token { raw: SYNC_TOKEN_BASE + id }, std.sys.Interest.of(.Readable))?
+    c.next_watch += 1
+    c.sync_watches.push(SyncWatch { id, surface, commit_seq, fd: eventfd })
+}
+
+/// The acquire point the commit `commit_seq` of `surface` is in the queue with.
+priv fn Compositor.acquire_of(c: Compositor, surface: SurfaceId, commit_seq: u64) -> Option<SyncPoint> {
+    let .Some(fifo) = c.commits.pending.get_view(surface) else { return .None }
+    for entry in fifo.view_of() {
+        if entry.commit_seq == commit_seq && entry.blocker is .SyncobjAcquire { point } { return .Some(point) }
+    }
+    .None
+}
+
+/// Handles the readiness of an acquire eventfd. Returns whether `event` was one's.
+priv fn Compositor.advance_sync(mut c: Compositor, mut poller: std.sys.Poller, event: std.sys.PollEvent) -> bool
+    needs { std.sys.Poll, SocketIo } {
+    let raw = event.token.raw
+    if raw < SYNC_TOKEN_BASE || raw - SYNC_TOKEN_BASE >= c.next_watch { return false }
+    let id = raw - SYNC_TOKEN_BASE
+    let .Some(i) = c.sync_watches.find_index({ w => w.id == id }) else { return true }
+    let .Some(watch) = c.sync_watches.try_remove(i) else { return true }
+    end_transfer(mut poller, watch.fd)
+    // An eventfd neither hangs up nor fails. What does will never tell: the commit waits for [[Compositor.notify_sync_point]].
+    let told = event.readable && !event.hangup && !event.error
+    if told && c.acquire_of(watch.surface, watch.commit_seq) is .Some(point) { c.notify_sync_point(point.timeline_id, point.point) }
+    true
+}
+
+/// Closes the eventfds of commits that wait no more, however that came.
+priv fn Compositor.reap_watches(mut c: Compositor, mut poller: std.sys.Poller) needs { std.sys.Poll, SocketIo } {
+    if c.sync_watches.is_empty() { return }
+    for watch in std.mem.replace(mut c.sync_watches, []) {
+        if c.acquire_of(watch.surface, watch.commit_seq).is_some() { c.sync_watches.push(watch) } else { end_transfer(mut poller, watch.fd) }
+    }
 }
 
 /// Lifts the blockers that wait for `eventfd`. The next step shows what they held back, unless
@@ -942,6 +1026,7 @@ pub fn Compositor.notify_sync_eventfd(mut c: Compositor, eventfd: i32) {
 /// Shows the commits nothing blocks any more, in the order they were made, adding what that did to `out`.
 pub fn Compositor.drain_ready_commits(mut c: Compositor, mut poller: std.sys.Poller, mut out: Vec<CompositorEvent>)
     needs { std.sys.Poll, SocketIo, std.sys.Fs, DmabufBackend } {
+    defer c.reap_watches(mut poller)
     if c.held.is_empty() { return }
     let ready: Vec<PendingCommit> = []
     for raw in c.held.keys() {
@@ -963,6 +1048,15 @@ priv fn Compositor.held_count(c: Compositor, surface: SurfaceId) -> u64 {
         .Some(waiting) => waiting.len()
         .None => 0
     }
+}
+
+/// How many commits of all surfaces of `client` wait.
+priv fn Compositor.client_held_count(c: Compositor, client: ClientId) -> u32 {
+    let sum: u64 = 0
+    for raw in c.held.keys_view() {
+        if c.recs.lookup(raw) is .Some(rec) && rec.client == client { sum += c.held_count(SurfaceId { raw }) }
+    }
+    std.num.min(sum, std.u32.MAX.to_u64() - 1).to_u32()
 }
 
 priv fn Compositor.take_held(mut c: Compositor, surface: SurfaceId, seq: u64) -> Option<HeldCommit> {
@@ -999,6 +1093,7 @@ priv fn Compositor.commit_surface(mut c: Compositor, rec: SurfaceRec, mut out: V
     c.check_shell_commit(rec)?
     let blocker = c.stamp_commit(rec)?
     if waiting > 0 || blocker != .None {
+        c.check_quota(ClientUsage { pending_commits: c.client_held_count(rec.client) + 1 })?
         let seq = c.next_commit - 1
         if (try c.hold_commit(rec.surface, seq, blocker)) is .Err(e) { fail surface_fault(rec, e) }
         if blocker is .SyncobjAcquire { point } { c.want_acquire(rec.surface, seq, point) }
@@ -1196,13 +1291,15 @@ priv fn Compositor.turn(mut c: Compositor, mut poller: std.sys.Poller, timeout_n
             .MessageReady { client, .. } => c.pump_client(mut poller, client, mut out)
             .External(ready) => {
                 // A descriptor nobody has served yet is ready again in every turn of a clipboard read.
-                if !c.advance_transfer(mut poller, ready) && !out.contains(.External(ready)) {
+                if !c.advance_transfer(mut poller, ready) && !c.advance_sync(mut poller, ready) && !out.contains(.External(ready)) {
                     out.push(.External(ready))
                 }
             }
         }
     }
     c.events = move events
+    // What an eventfd let through shows in the step it woke.
+    c.drain_ready_commits(mut poller, mut out)
     c.return_keymaps()
     c.tick_idle(.None)
     if stepped is .Err(e) {
@@ -1214,7 +1311,8 @@ priv fn Compositor.turn(mut c: Compositor, mut poller: std.sys.Poller, timeout_n
 pub fn Compositor.close(move c: Compositor, mut poller: std.sys.Poller) needs { std.sys.Poll, SocketIo, std.sys.Fs, DmabufBackend } {
     let paths: Vec<str> = []
     for world in c.world_ids() { paths.append_move(c.server.socket_paths(world)) }
-    let Compositor { server, shm, transfers, buffers, params, desktop, .. } = move c
+    let Compositor { server, shm, transfers, buffers, params, desktop, sync_watches, .. } = move c
+    for watch in sync_watches { end_transfer(mut poller, watch.fd) }
     for t in desktop.timelines { SocketIo.close_fd(t.drm_syncobj_fd) }
     for t in transfers {
         end_transfer(mut poller, t.fd)
@@ -2465,7 +2563,7 @@ priv fn Compositor.send_feedback(mut c: Compositor, at: Target, id: u32) needs {
 }
 
 priv fn Compositor.on_dmabuf_params(mut c: Compositor, at: Target, q: bwl.proto.linux_dmabuf_v1.ZwpLinuxBufferParamsV1Request)
-    needs { SocketIo, DmabufBackend } fails { Fault } {
+    needs { SocketIo, ScmSys, DmabufBackend } fails { Fault } {
     match q {
         .Destroy => {
             if c.params.remove(at.tag) is .Some(rec) { close_planes(rec.planes) }
@@ -2532,7 +2630,7 @@ priv fn Compositor.planes_of(c: Compositor, client: ClientId) -> u32 {
 /// Uses up the parameters `at` and has [[DmabufBackend]] import what they describe. Their descriptors are
 /// closed either way.
 priv fn Compositor.import_dmabuf(mut c: Compositor, at: Target, width: i32, height: i32, format: u32, flags: u32)
-    -> Result<BufferKind, DmabufError> needs { SocketIo, DmabufBackend } fails { Fault } {
+    -> Result<BufferKind, DmabufError> needs { SocketIo, ScmSys, DmabufBackend } fails { Fault } {
     let .Some(rec) = c.params.remove(at.tag) else { fail bad_object(at.object) }
     c.params.insert(at.tag, ParamsRec { client: rec.client, planes: [], used: true })
     if rec.used { fail already_used(at) }
@@ -2548,6 +2646,19 @@ priv fn Compositor.import_dmabuf(mut c: Compositor, at: Target, width: i32, heig
     let modifier = rec.planes[0].modifier
     if modifier == DRM_FORMAT_MOD_INVALID || rec.planes.any({ p => p.modifier != modifier }) { return .Err(.UnsupportedFormat) }
     let spec = DmabufSpec { width: width.to_u32(), height: height.to_u32(), format, flags, planes: rec.planes.clone() }
+    spec.planes.sort_by({ a, b => a.plane_idx.cmp(b.plane_idx) })
+    let desc = DmaBufDesc {
+        width: spec.width, height: spec.height, fourcc: format, sync_mode: .ImplicitLegacy,
+        planes: [DmaBufPlaneDesc { fd: p.fd, offset: p.offset, stride: p.stride, modifier: p.modifier } for p in spec.planes],
+    }
+    let sized = try plane_sizes(desc)
+    let sizes = match move sized {
+        .Ok(found) => found
+        .Err(e) => return .Err(e)
+    }
+    if (try check_planes(desc, sizes)) is .Err(e) {
+        return .Err(if e is .InvalidPlane { .InvalidPlane } else { .ImportFailed { detail: "$e" } })
+    }
     match (try DmabufBackend.import_buffer(spec)) {
         .Ok(id) => .Ok(.Dmabuf { id, width: spec.width, height: spec.height, fourcc: format, modifier, planes: count.to_u32() })
         .Err(e) => .Err(e)
@@ -4209,6 +4320,7 @@ priv fn Compositor.forget_client(mut c: Compositor, mut poller: std.sys.Poller, 
     if c.home(client) is .Some(home) { c.settle(home) }
     c.cursors.remove(client.raw)
     c.homes.remove(client.raw)
+    c.reap_watches(mut poller)
     out.push(.ClientDisconnected(client))
 }
 
@@ -4693,8 +4805,8 @@ priv fn Compositor.release_points(mut c: Compositor, surface: SurfaceId, points:
     }
 }
 
-/// Answers `SyncAcquireWanted`: the commit shows once [[Compositor.notify_sync_eventfd]] reports `eventfd`, which
-/// stays the owner's. Fails when the commit no longer waits, as after its surface is gone.
+/// Answers `SyncAcquireWanted` for an owner that polls `eventfd` itself: the commit shows once
+/// [[Compositor.notify_sync_eventfd]] reports it. [[Compositor.watch_sync_eventfd]] leaves that to the compositor. Fails when the commit no longer waits, as after its surface is gone.
 pub fn Compositor.arm_acquire(mut c: Compositor, surface: SurfaceId, commit_seq: u64, eventfd: i32) fails { CompositorError } {
     if eventfd < 0 { fail .InvalidInput { detail: "not an eventfd" } }
     let armed = false
@@ -5017,10 +5129,10 @@ priv fn put_xdg_output(mut w: WireWriter, obj: u32, version: u32, desc: OutputDe
     if version < 3 { bwl.proto.xdg_output_v1.encode_zxdg_output_v1_done(mut w, obj)? }
 }
 
-/// Tells of a change of the output `name`, before its `wl_output`s do.
-priv fn Compositor.update_xdg_outputs(mut c: Compositor, name: u32, desc: OutputDescriptor) needs { SocketIo } {
+/// Tells the clients of `world` of a change of its output `name`, before its `wl_output`s do.
+priv fn Compositor.update_xdg_outputs(mut c: Compositor, world: WorldId, name: u32, desc: OutputDescriptor) needs { SocketIo } {
     for o in c.desktop.xdg_outputs.clone() {
-        if o.name != name { continue }
+        if o.name != name || c.homes.lookup(o.client.raw) != .Some(world) { continue }
         let version = c.object_version(o.client, o.obj)
         c.emit(o.client) { mut w => try put_xdg_output(mut w, o.obj, version, desc) }
     }
