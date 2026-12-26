@@ -1,0 +1,224 @@
+namespace bwl
+
+test "syncobj imports are client-local and commits consume only valid pairs" {
+    let client = ClientId { raw: 3 }
+    let surface = SurfaceId { raw: 1 }
+    let a = SyncTimelineState { client, timeline_id: 7, drm_syncobj_fd: 10 }
+    let b = SyncTimelineState { client: ClientId { raw: 4 }, timeline_id: 7, drm_syncobj_fd: 11 }
+    let live: Vec<SyncTimelineState> = []
+    a.register(mut live)?
+    b.register(mut live)?
+    assert (try a.register(mut live)) == .Err(.DuplicateTimeline)
+    let s = SurfaceSyncState { client }
+    assert (try s.set_acquire(b, 5)) == .Err(.InvalidTimeline)
+    assert (try s.set_release(a, 0)) == .Err(.InvalidPoint)
+    assert (try s.commit(surface, 1, .Unsupported)) == .Err(.UnsupportedBuffer)
+    assert (try s.commit(surface, 1, .Supported)) == .Err(.NoAcquirePoint)
+    s.set_acquire(a, 6)?
+    assert (try s.commit(surface, 1, .None)) == .Err(.NoBuffer)
+    assert (try s.commit(surface, 1, .Supported)) == .Err(.NoReleasePoint)
+    s.set_release(a, 6)?
+    assert (try s.commit(surface, 1, .Supported)) == .Err(.ConflictingPoints)
+    s.set_acquire(a, 5)?
+    assert a.pending_for(s) == s && b.pending_for(s).acquire_point.is_none()
+    let c = s.commit(surface, 1, .Supported)?
+    assert c.blocker == .SyncobjAcquire { point: SyncPoint { timeline_id: 7, point: 5 } }
+    assert c.release_point == .Some(SyncPoint { timeline_id: 7, point: 6 })
+    assert s == SurfaceSyncState { client }
+    assert s.commit(surface, 2, .None)?.blocker is .None
+}
+
+test "layer shell positions a bar, launcher, notification, sidebar and full background" {
+    let bar = LayerSurfaceState {
+        surface: SurfaceId { raw: 1 }, level: .Top, width: 0, height: 32, exclusive_zone: 32,
+        anchor: LayerAnchor { top: true, left: true, right: true }, margins: LayerMargins { top: 4, left: 8, right: 12 },
+    }
+    let rail = LayerSurfaceState {
+        surface: SurfaceId { raw: 2 }, level: .Bottom, width: 60, height: 0, exclusive_zone: 60,
+        anchor: LayerAnchor { top: true, left: true, bottom: true },
+    }
+    let launcher = LayerSurfaceState { surface: SurfaceId { raw: 3 }, level: .Overlay, width: 400, height: 200, keyboard: .Exclusive }
+    let note = LayerSurfaceState {
+        surface: SurfaceId { raw: 4 }, level: .Overlay, width: 200, height: 80, exclusive_zone: 40,
+        anchor: LayerAnchor { top: true, right: true }, margins: LayerMargins { top: 10, right: 15 },
+    }
+    let background = LayerSurfaceState {
+        surface: SurfaceId { raw: 5 }, level: .Background, width: 0, height: 0, exclusive_zone: -1,
+        anchor: LayerAnchor { top: true, bottom: true, left: true, right: true },
+    }
+    assert bar.valid_size() && rail.valid_size() && background.valid_size()
+    let layout = arrange_layers(1000, 800, [launcher, rail, note, background, bar])
+    assert layout.usable == Rect { x: 60, y: 36, width: 940, height: 764 }
+    assert layout.rects.get(bar.surface)? == Rect { x: 8, y: 4, width: 980, height: 32 }
+    assert layout.rects.get(rail.surface)? == Rect { x: 0, y: 36, width: 60, height: 764 }
+    assert layout.rects.get(launcher.surface)? == Rect { x: 330, y: 318, width: 400, height: 200 }
+    assert layout.rects.get(note.surface)? == Rect { x: 785, y: 46, width: 200, height: 80 }
+    assert layout.rects.get(background.surface)? == Rect { x: 0, y: 0, width: 1000, height: 800 }
+}
+
+test "layer fuzz: extreme signed margins and reservations never invert the usable area" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let w = random.below(2147483648).to_i32()
+    let h = random.below(2147483648).to_i32()
+    let edge = (random.below(4294967296).to_i64() - 2147483648).to_i32()
+    let panel = LayerSurfaceState {
+        surface: SurfaceId { raw: seed }, level: .Top, width: std.u32.MAX, height: 0,
+        anchor: LayerAnchor { right: true, top: true, bottom: true }, exclusive_zone: std.i32.MAX,
+        margins: LayerMargins { right: edge, top: std.i32.MIN, bottom: std.i32.MIN },
+    }
+    let area = arrange_layers(w, h, [panel]).usable
+    assert area.width >= 0 && area.width <= w && area.height == h
+    assert area.x == 0 && area.y == 0
+}
+
+test "session lock rejects competitors and survives the owning connection" {
+    let s: SessionLockState = .Unlocked
+    let owner = ClientId { raw: 11 }
+    let other = ClientId { raw: 12 }
+    let item = LockSurface { output: 4, surface: SurfaceId { raw: 44 } }
+    assert s.begin(owner) && !s.begin(other)
+    assert !s.unlock(owner) && !s.confirm(other) && !s.add_surface(other, item)
+    assert s.add_surface(owner, item) && !s.add_surface(owner, item)
+    assert s.confirm(owner) && !s.unlock(other)
+    s.disconnect(other)
+    assert s == .Locked { client: owner, lock_surfaces: [item] }
+    s.disconnect(owner)
+    assert s is .Finished && !s.begin(other) && !s.unlock(owner)
+    assert s.recover(other) && s.confirm(other) && s.unlock(other)
+    assert s is .Unlocked
+}
+
+test "activation cannot cross Worlds, replay, replace or outlive a grant" {
+    let a = WorldId { raw: 1 }
+    let b = WorldId { raw: 2 }
+    let store = ActivationTokenStore {}
+    assert store.mint(a, "one", 0, 100) && !store.mint(b, "one", 1, 200)
+    assert !store.consume("one", b, 5) && !store.consume("one", a, 6)
+    assert store.mint(b, "two", 10, 11) && !store.consume("two", b, 11)
+    assert store.mint(a, "three", 10, 30) && store.consume("three", a, 29)
+    assert !store.consume("three", a, 29)
+}
+
+test "pointer constraints always release on focus loss and only persistent ones reactivate" {
+    let surface = SurfaceId { raw: 1 }
+    let kinds: Vec<PointerConstraintKind> = [.Locked, .Confined]
+    for kind in kinds {
+        for persistent in [true, false] {
+            let request = PointerConstraintState { surface, seat: 1, kind, persistent }
+            let held = request.on_focus_change(.Some(surface))
+            let lost = held.on_focus_change(.Some(SurfaceId { raw: 2 }))
+            assert held.active && !lost.active && !held.on_focus_change(.None).active
+            assert lost.on_focus_change(.Some(surface)).active == persistent
+        }
+    }
+}
+
+test "shortcut inhibitors are seat-specific and cleared on unmap and lock" {
+    let keys = KeyboardShortcutsInhibitState {}
+    let a = SurfaceId { raw: 1 }
+    let b = SurfaceId { raw: 2 }
+    assert keys.inhibit(a, 1) && !keys.inhibit(a, 1)
+    assert keys.inhibit(a, 2) && keys.inhibit(b, 1)
+    keys.release(a, 1)
+    assert !keys.inhibited(a, 1) && keys.inhibited(a, 2)
+    keys.unmap(a)
+    assert !keys.inhibited(a, 2) && keys.inhibited(b, 1)
+    keys.session_lock()
+    assert !keys.inhibited(b, 1)
+}
+
+test "idle time excludes overlapping inhibitors and handles clock regression and input-only timers" {
+    let idle = IdleState { last_ms: 10, timeout_ms: 100 }
+    assert idle.update(40, 1, false) == .None
+    assert idle.update(80, 2, false) == .None
+    assert idle.update(220, 1, false) == .None
+    assert idle.update(300, 0, false) == .None
+    assert idle.update(1, 0, false) == .None
+    assert idle.update(369, 0, false) == .None
+    assert idle.update(370, 0, false) == .Idled
+    assert idle.update(400, 0, false) == .None
+    assert idle.update(400, 0, true) == .Resumed
+    let input = IdleState { last_ms: 0, timeout_ms: 100, input_only: true }
+    assert input.update(std.u64.MAX, 4, false) == .Idled
+}
+
+test "surface extras default to unmodified pixels and cursor surfaces preserve signed hotspots" {
+    let extra = SurfaceExtras {}
+    assert extra.alpha_multiplier_u32 == std.u32.MAX && extra.tearing_hint == .Vsync
+    assert extra.fractional_scale_x120.is_none() && extra.opaque_regions.is_empty()
+    assert extra.buffer_transform == .Normal && extra.single_pixel_rgba.is_none()
+    let cursor: CursorImageState = .Surface { surface_id: SurfaceId { raw: 20 }, hotspot_x: -1, hotspot_y: 1 }
+    assert cursor is .Surface { hotspot_x, .. } && hotspot_x == -1
+    let named: CursorImageState = .Named { shape: .DndAsk }
+    assert named != .Hidden
+}
+
+test "primary selection cannot be read, replaced or cleared from another World" {
+    let world = WorldId { raw: 1 }
+    let other = WorldId { raw: 2 }
+    let selection = PrimarySelectionState.new(world)
+    let source = SelectionSource { client_id: 1, source_obj: 21, mime_types: ["text/plain"] }
+    assert selection.replace(world, .Some(source.clone())).is_none()
+    assert selection.selection(other).is_none()
+    assert selection.replace(other, .None).is_none()
+    selection.disconnect(other, ClientId { raw: 1 })
+    assert selection.selection(world) == .Some(source.clone())
+    assert selection.replace(world, .None) == .Some(source.clone())
+    assert selection.replace(world, .Some(source.clone())).is_none()
+    selection.disconnect(world, ClientId { raw: 1 })
+    assert selection.selection(world).is_none()
+}
+
+test "drag resets on leave, rejects stale offers, negotiates Ask and finishes only once" {
+    let client = ClientId { raw: 2 }
+    let a = SurfaceId { raw: 5 }
+    let b = SurfaceId { raw: 6 }
+    let drag = DragSessionState {
+        client, source: SurfaceId { raw: 1 }, source_obj: .Some(55), icon: .Some(SurfaceId { raw: 4 }),
+        offered_mimes: ["text/plain"], actions: [.Ask, .Move],
+    }
+    let item = DraggedToplevel { surface: SurfaceId { raw: 77 }, x_offset: -2, y_offset: 4 }
+    assert drag.attach(item) && !drag.attach(item)
+    drag.unmap(item.surface)
+    assert drag.attach(item)
+    assert drag.enter(a, client)
+    assert !drag.accept(a, .Some("image/png"), .Move)
+    assert !drag.accept(a, .Some("text/plain"), .Copy)
+    assert drag.accept(a, .Some("text/plain"), .Move)
+    assert drag.enter(b, client) && drag.accepted_mime.is_none() && drag.action == .None
+    assert !drag.accept(a, .Some("text/plain"), .Move)
+    assert drag.accept(b, .Some("text/plain"), .Ask)
+    assert drag.perform_drop() && drag.phase == .Dropped && !drag.perform_drop()
+    assert !drag.finish(b, .Ask) && !drag.finish(a, .Move)
+    assert drag.finish(b, .Move) && !drag.finish(b, .Move)
+    drag.cancel()
+    assert drag.phase == .Finished && drag.action == .Move
+}
+
+test "internal drags stay within the client and incomplete negotiation cancels the grab" {
+    let client = ClientId { raw: 3 }
+    let source = SurfaceId { raw: 1 }
+    let target = SurfaceId { raw: 2 }
+    let drag = DragSessionState { client, source, source_obj: .None }
+    assert !drag.enter(target, ClientId { raw: 4 })
+    assert drag.enter(target, client) && drag.perform_drop() && drag.phase == .Finished
+    let offered = DragSessionState { client, source, source_obj: .Some(7) }
+    assert offered.enter(target, client) && !offered.perform_drop()
+    assert offered.phase == .Cancelled && !offered.enter(target, client)
+}
+
+test "presentation resolves only callbacks for the given commit, in order, exactly once" {
+    let q = PresentationFeedbackQueue {}
+    let a = SurfaceId { raw: 1 }
+    let b = SurfaceId { raw: 2 }
+    q.request(a, 9, 1)
+    q.request(b, 9, 2)
+    q.request(a, 9, 3)
+    q.request(a, 10, 4)
+    let stamp: PresentationResult = .Presented { tv_sec: 1, tv_nsec: 3, refresh_ns: 16666667, seq: 800, flags: 1 }
+    assert q.resolve(a, 9, stamp) == [PresentationEvent { feedback_obj: 1, result: stamp }, PresentationEvent { feedback_obj: 3, result: stamp }]
+    assert q.resolve(a, 9, stamp).is_empty()
+    assert q.discard_surface(a) == [PresentationEvent { feedback_obj: 4, result: .Discarded }]
+    assert q.resolve(b, 9, .Discarded) == [PresentationEvent { feedback_obj: 2, result: .Discarded }]
+    assert q.discard_surface(b).is_empty()
+}

@@ -33,6 +33,13 @@ pub struct CompositorConfig {
     pub client_quota: ClientQuota = DEFAULT_CLIENT_QUOTA
     /// Where [[Compositor.add_world]] puts a socket whose name has no slash, such as `XDG_RUNTIME_DIR`.
     pub socket_dir: str = ""
+    /// Offer every World the desktop protocols its [[GlobalScopePolicy]] allows: layer shell, session lock,
+    /// activation, pointer constraints, presentation time and the rest. The owner must then empty
+    /// [[Compositor.take_desktop_events]] after every step and answer what is asked of it there.
+    pub desktop_protocols: bool = false
+    /// With `desktop_protocols`, offer `linux-drm-syncobj-v1` too. For an owner that has a DRM device: a commit
+    /// waits until the owner answers [[DesktopEvent]]'s `SyncAcquireWanted`.
+    pub explicit_sync: bool = false
 }
 
 /// Snapshot of a mapped or tracked toplevel window managed by `Compositor`.
@@ -93,4 +100,77 @@ pub struct CapturedWindow {
     pub origin_x: i32
     pub origin_y: i32
     pub canvas: PixelCanvas
+}
+
+/// What the desktop protocols ask of or tell the owner, from [[Compositor.take_desktop_events]].
+@derive(std.Eq, std.Show)
+pub enum DesktopEvent {
+    /// The client wants to be moved, or resized by the `edges` of `xdg_toplevel.resize_edge`, with the pointer.
+    MoveRequested { surface: SurfaceId, serial: u32 }
+    ResizeRequested { surface: SurfaceId, serial: u32, edges: u32 }
+    /// `output` is the ID of the output asked for, if one was.
+    FullscreenRequested { surface: SurfaceId, enabled: bool, output: Option<u32> }
+    MaximizeRequested { surface: SurfaceId, enabled: bool }
+    MinimizeRequested { surface: SurfaceId }
+    WindowMenuRequested { surface: SurfaceId, serial: u32, x: i32, y: i32 }
+    /// A popup wants all input until it is dismissed: see [[Compositor.dismiss_popups]].
+    PopupGrabbed { popup: SurfaceId, root: SurfaceId }
+    /// A valid token of the World names `surface` as the window to focus.
+    ActivationRequested { surface: SurfaceId, client: ClientId }
+    /// The commit `commit_seq` waits for `point` on the timeline `fd` holds. Watch it with an eventfd, hand
+    /// that to [[Compositor.arm_acquire]] and report it with [[Compositor.notify_sync_eventfd]]. `fd` is the
+    /// compositor's and open until the next step.
+    SyncAcquireWanted { surface: SurfaceId, commit_seq: u64, timeline: u32, fd: i32, point: u64 }
+    /// A buffer is no longer shown: signal `point` once the owner's own use of it has ended.
+    SyncReleaseDue { surface: SurfaceId, timeline: u32, fd: i32, point: u64 }
+    LayerMapped { surface: SurfaceId, client: ClientId, output: u32, name: str, state: LayerSurfaceState }
+    LayerUnmapped { surface: SurfaceId, client: ClientId }
+    LayerConfigured { surface: SurfaceId, rect: Rect }
+    /// What is left of an output for ordinary windows.
+    UsableAreaChanged { world: WorldId, output: u32, usable: Rect }
+    /// The content of a layer surface, lock surface, cursor or drag image, or of its tree, changed.
+    ShellDamaged { surface: SurfaceId }
+    /// Blank every output of the World, then call [[Compositor.confirm_session_lock]].
+    SessionLockRequested { world: WorldId, client: ClientId }
+    SessionLockSurfaceMapped { world: WorldId, surface: SurfaceId, output: u32 }
+    SessionUnlocked { world: WorldId }
+    /// The client that locked is gone. The session stays locked: see [[Compositor.allow_lock_recovery]].
+    SessionLockOrphaned { world: WorldId }
+    ConstraintActivated { surface: SurfaceId, kind: PointerConstraintKind }
+    /// `hint` is where a client that had locked the pointer drew it last, in `surface`.
+    ConstraintReleased { surface: SurfaceId, kind: PointerConstraintKind, hint: Option<(Fixed, Fixed)> }
+    ShortcutsInhibited { surface: SurfaceId, active: bool }
+    CursorChanged { client: ClientId, image: CursorImageState }
+    /// Pointer input now moves the drag, until its button is released.
+    DragStarted { world: WorldId, client: ClientId, icon: Option<SurfaceId> }
+    /// `toplevel` follows the pointer, held at the offset.
+    DragToplevelAttached { world: WorldId, toplevel: DraggedToplevel }
+    DragEnded { world: WorldId, dropped: bool }
+}
+
+/// What the next configure of a window says about it.
+@derive(Copy, std.Eq, std.Show)
+pub struct WindowStates {
+    pub activated: bool = true
+    pub maximized: bool = false
+    pub fullscreen: bool = false
+    pub resizing: bool = false
+}
+
+/// A mapped layer surface and where [[arrange_layers]] puts it.
+@derive(std.Eq, std.Show)
+pub struct LayerSnapshot {
+    pub client: ClientId
+    pub output: u32
+    pub name: str
+    pub state: LayerSurfaceState
+    pub rect: Rect
+}
+
+/// A pointer lock or confinement in force.
+@derive(std.Eq, std.Show)
+pub struct ConstraintSnapshot {
+    pub state: PointerConstraintState
+    pub area: InputRegion
+    pub hint: Option<(Fixed, Fixed)>
 }

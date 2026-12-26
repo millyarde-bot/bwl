@@ -96,6 +96,8 @@ priv struct PointerFocus {
     surface_obj: u32
     sx: Fixed
     sy: Fixed
+    /// The serial of the enter.
+    entered: u32 = 0
 }
 
 /// Pressed keys and modifiers of one virtual keyboard.
@@ -305,6 +307,35 @@ pub fn SeatState.focus_keyboard(mut s: SeatState, client_id: u64, surface_id: u6
     }
 }
 
+/// Takes the keyboard and text-input focus from everyone. Pressed keys and modifiers stay what they are.
+pub fn SeatState.clear_keyboard_focus(mut s: SeatState, mut out: Vec<SeatAction>) {
+    for focus in std.mem.replace(mut s.keyboard_focus, []) { s.leave_keyboard(focus, mut out) }
+}
+
+/// Takes the pointer out of the surfaces of `only`, or of everyone's.
+pub fn SeatState.clear_pointer_focus(mut s: SeatState, only: Option<u64>, mut out: Vec<SeatAction>) {
+    for focus in std.mem.replace(mut s.pointer_focus, []) {
+        if only is .Some(client_id) && focus.client_id != client_id {
+            s.pointer_focus.push(focus)
+            continue
+        }
+        let serial = s.next_serial()
+        for p in s.pointers {
+            if p.client_id == focus.client_id {
+                out.push(.PointerLeave { client_id: p.client_id, pointer_obj: p.obj, serial, surface_obj: focus.surface_obj })
+                out.push(.PointerFrame { client_id: p.client_id, pointer_obj: p.obj })
+            }
+        }
+    }
+}
+
+/// Whether the pointer is in a surface of `client_id` and `serial` is from its enter or later, as a request to
+/// change the cursor must show.
+pub fn SeatState.may_set_cursor(s: SeatState, client_id: u64, serial: u32) -> bool {
+    let .Some(at) = s.pointer_focus.find_index({ f => f.client_id == client_id }) else { return false }
+    serial.wrapping_sub(s.pointer_focus[at].entered) < SERIAL_HALF_RANGE && s.last_serial.wrapping_sub(serial) < SERIAL_HALF_RANGE
+}
+
 /// Presses or releases an evdev key on a surface, focusing it first. Pressing a pressed key or
 /// releasing a released one sends nothing. A modifier key does not change the modifiers by itself:
 /// follow it with [[SeatState.send_modifiers]].
@@ -343,6 +374,12 @@ pub fn SeatState.send_modifiers(mut s: SeatState, client_id: u64, mods: Modifier
             out.push(.KeyboardModifiers { client_id: target, keyboard_obj: k.obj, serial, mods })
         }
     }
+}
+
+/// Tells `client_id` its modifiers again, as after a new keymap.
+pub fn SeatState.repeat_modifiers(mut s: SeatState, client_id: u64, mut out: Vec<SeatAction>) {
+    let at = s.key_state_at(client_id)
+    s.send_modifiers(client_id, s.key_states[at].mods, mut out)
 }
 
 /// Moves the pointer to `(sx, sy)` of a surface, entering it first.
@@ -520,7 +557,8 @@ priv fn SeatState.shares_focus(s: SeatState, holder: u64, client_id: u64) -> boo
     s.policy == .SingleActive || holder == client_id
 }
 
-priv fn SeatState.sees_selection(s: SeatState, client_id: u64) -> bool {
+/// Whether `client_id` is told of selections and may make them: everyone, or who has the focus.
+pub fn SeatState.sees_selection(s: SeatState, client_id: u64) -> bool {
     s.policy == .PerClientSpoofed || s.keyboard_focus.find_index({ f => f.client_id == client_id }).is_some()
 }
 
@@ -586,11 +624,10 @@ priv fn SeatState.enter_pointer(mut s: SeatState, target: PointerFocus, mut out:
                 }
             }
         }
-        s.pointer_focus[at] = target
-    } else {
-        s.pointer_focus.push(target)
+        s.pointer_focus.try_remove(at)
     }
     let serial = s.next_serial()
+    s.pointer_focus.push(PointerFocus { entered: serial, ..target })
     for p in s.pointers {
         if p.client_id == client_id {
             out.push(.PointerEnter {

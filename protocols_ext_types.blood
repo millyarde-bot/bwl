@@ -1,0 +1,652 @@
+/// Desktop protocol state, local to one World unless the World is named explicitly.
+/// No wire objects, clocks or file descriptors are owned here.
+namespace bwl
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SyncobjProtocolError {
+    InvalidTimeline
+    DuplicateTimeline
+    InvalidPoint
+    NoSurface
+    SurfaceExists
+    UnsupportedBuffer
+    NoBuffer
+    NoAcquirePoint
+    NoReleasePoint
+    ConflictingPoints
+}
+
+/// The backend retains the import while pending points reference it, even after object destruction.
+@derive(Copy, std.Eq, std.Show)
+pub struct SyncTimelineState {
+    pub client: ClientId
+    pub timeline_id: u32
+    pub drm_syncobj_fd: i32
+}
+
+pub fn SyncTimelineState.register(t: SyncTimelineState, mut live: Vec<SyncTimelineState>) fails { SyncobjProtocolError } {
+    if t.drm_syncobj_fd < 0 || t.timeline_id == 0 { fail .InvalidTimeline }
+    for other in live {
+        if other.client == t.client && other.timeline_id == t.timeline_id { fail .DuplicateTimeline }
+    }
+    live.push(t)
+}
+
+/// A timeline can serve many surfaces. Keep the pending points on each surface, not in two
+/// independently mutable copies. Repeated set requests replace that side of the pair.
+@derive(Copy, std.Eq, std.Show)
+pub struct SurfaceSyncState {
+    pub client: ClientId
+    pub acquire_point: Option<SyncPoint> = .None
+    pub release_point: Option<SyncPoint> = .None
+}
+
+pub fn SyncTimelineState.pending_for(t: SyncTimelineState, s: SurfaceSyncState) -> SurfaceSyncState {
+    let pending = SurfaceSyncState { client: t.client }
+    if t.client == s.client {
+        if s.acquire_point is .Some(p) && p.timeline_id == t.timeline_id { pending.acquire_point = .Some(p) }
+        if s.release_point is .Some(p) && p.timeline_id == t.timeline_id { pending.release_point = .Some(p) }
+    }
+    pending
+}
+
+priv fn SyncTimelineState.checked_point(t: SyncTimelineState, client: ClientId, point: u64) -> SyncPoint fails { SyncobjProtocolError } {
+    if t.client != client || t.timeline_id == 0 || t.drm_syncobj_fd < 0 { fail .InvalidTimeline }
+    if point == 0 { fail .InvalidPoint }
+    SyncPoint { timeline_id: t.timeline_id, point }
+}
+
+pub fn SurfaceSyncState.set_acquire(mut s: SurfaceSyncState, t: SyncTimelineState, point: u64) fails { SyncobjProtocolError } {
+    s.acquire_point = .Some(t.checked_point(s.client, point)?)
+}
+
+pub fn SurfaceSyncState.set_release(mut s: SurfaceSyncState, t: SyncTimelineState, point: u64) fails { SyncobjProtocolError } {
+    s.release_point = .Some(t.checked_point(s.client, point)?)
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SyncAttachment {
+    None
+    Unsupported
+    Supported
+}
+
+/// Only for surfaces with a live syncobj role. The poller sets the acquire eventfd before enqueue.
+pub fn SurfaceSyncState.commit(mut s: SurfaceSyncState, surface: SurfaceId, commit_seq: u64, attachment: SyncAttachment) -> PendingCommit fails { SyncobjProtocolError } {
+    if attachment == .None {
+        if s.acquire_point.is_some() || s.release_point.is_some() { fail .NoBuffer }
+        return PendingCommit { surface, commit_seq }
+    }
+    if attachment == .Unsupported { fail .UnsupportedBuffer }
+    let .Some(a) = s.acquire_point else { fail .NoAcquirePoint }
+    let .Some(r) = s.release_point else { fail .NoReleasePoint }
+    if a.point == 0 || r.point == 0 { fail .InvalidPoint }
+    if a.timeline_id == r.timeline_id && a.point >= r.point { fail .ConflictingPoints }
+    s.acquire_point = .None
+    s.release_point = .None
+    PendingCommit { surface, commit_seq, blocker: .SyncobjAcquire { point: a }, release_point: .Some(r) }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LayerLevel {
+    Background
+    Bottom
+    Top
+    Overlay
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct LayerAnchor {
+    pub top: bool = false
+    pub bottom: bool = false
+    pub left: bool = false
+    pub right: bool = false
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LayerKeyboardInteractivity {
+    None
+    Exclusive
+    OnDemand
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct LayerMargins {
+    pub top: i32 = 0
+    pub bottom: i32 = 0
+    pub left: i32 = 0
+    pub right: i32 = 0
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct LayerSurfaceState {
+    pub surface: SurfaceId
+    pub level: LayerLevel
+    pub anchor: LayerAnchor = LayerAnchor {}
+    pub width: u32
+    pub height: u32
+    pub margins: LayerMargins = LayerMargins {}
+    pub exclusive_zone: i32 = 0
+    pub keyboard: LayerKeyboardInteractivity = .None
+}
+
+pub fn LayerSurfaceState.valid_size(s: LayerSurfaceState) -> bool {
+    (s.width != 0 || (s.anchor.left && s.anchor.right)) && (s.height != 0 || (s.anchor.top && s.anchor.bottom))
+}
+
+pub struct LayerArrangement {
+    pub usable: Rect
+    /// SurfaceTable keys are compositor-assigned, not client object numbers.
+    pub rects: Map<SurfaceId, Rect>
+}
+
+priv fn layer_coord(n: i64) -> i32 {
+    std.num.clamp(n, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+}
+
+priv fn layer_axis(origin: i32, span: i32, size: u32, start: bool, end: bool, before: i32, after: i32) -> (i32, i32) {
+    let lo = origin.to_i64() + (if start { before.to_i64() } else { 0 })
+    let hi = origin.to_i64() + span.to_i64() - (if end { after.to_i64() } else { 0 })
+    let length = if size == 0 { std.num.max(0, hi - lo) } else { size.to_i64() }
+    let pos = if start == end { lo + (hi - lo - length) / 2 } else if start { lo } else { hi - length }
+    (layer_coord(pos), layer_coord(length))
+}
+
+priv fn LayerSurfaceState.place(s: LayerSurfaceState, bounds: Rect) -> Rect {
+    let a = s.anchor
+    let m = s.margins
+    let x = layer_axis(bounds.x, bounds.width, s.width, a.left, a.right, m.left, m.right)
+    let y = layer_axis(bounds.y, bounds.height, s.height, a.top, a.bottom, m.top, m.bottom)
+    Rect { x: x.0, y: y.0, width: x.1, height: y.1 }
+}
+
+/// v4: a single edge, optionally with both perpendicular edges. Corners are non-exclusive.
+priv fn LayerSurfaceState.reserves(s: LayerSurfaceState) -> bool {
+    let a = s.anchor
+    s.exclusive_zone > 0 && ((a.top != a.bottom) != (a.left != a.right))
+}
+
+priv fn layer_inset(zone: i32, margin: i32, span: i32) -> i32 {
+    std.num.clamp(zone.to_i64() + margin.to_i64(), 0, span.to_i64()).to_i32()
+}
+
+priv fn LayerSurfaceState.reserve(s: LayerSurfaceState, mut area: Rect) {
+    let a = s.anchor
+    let m = s.margins
+    if a.top != a.bottom {
+        let n = layer_inset(s.exclusive_zone, if a.top { m.top } else { m.bottom }, area.height)
+        if a.top { area.y += n }
+        area.height -= n
+    } else {
+        let n = layer_inset(s.exclusive_zone, if a.left { m.left } else { m.right }, area.width)
+        if a.left { area.x += n }
+        area.width -= n
+    }
+}
+
+/// Pass mapped surfaces of one output in stable creation order. Higher layers reserve first;
+/// ordinary surfaces use the final usable area, while zone -1 ignores every reservation.
+pub fn arrange_layers(output_w: i32, output_h: i32, surfaces: [LayerSurfaceState]) -> LayerArrangement {
+    let full = Rect { x: 0, y: 0, width: std.num.max(0, output_w), height: std.num.max(0, output_h) }
+    let result = LayerArrangement { usable: full, rects: Map.new() }
+    let order: Vec<LayerLevel> = [.Overlay, .Top, .Bottom, .Background]
+    for level in order {
+        for s in surfaces {
+            if s.level != level || !s.reserves() { continue }
+            result.rects.insert(s.surface, s.place(result.usable))
+            s.reserve(mut result.usable)
+        }
+    }
+    for s in surfaces {
+        if s.reserves() { continue }
+        let area = if s.exclusive_zone == -1 { full } else { result.usable }
+        result.rects.insert(s.surface, s.place(area))
+    }
+    move result
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct LockSurface {
+    pub output: u32
+    pub surface: SurfaceId
+}
+
+/// Finished means the lock client died. Keep blanking the outputs and grabbing input until a
+/// compositor-approved recovery client has locked and explicitly unlocked the session.
+@derive(std.Eq, std.Show)
+pub enum SessionLockState {
+    Unlocked
+    Locking { client: ClientId, lock_surfaces: Vec<LockSurface> = [] }
+    Locked { client: ClientId, lock_surfaces: Vec<LockSurface> }
+    Finished
+}
+
+pub fn SessionLockState.begin(mut s: SessionLockState, client: ClientId) -> bool {
+    if !(s is .Unlocked) { return false }
+    s = .Locking { client }
+    true
+}
+
+pub fn SessionLockState.recover(mut s: SessionLockState, client: ClientId) -> bool {
+    if !(s is .Finished) { return false }
+    s = .Locking { client }
+    true
+}
+
+/// Add a surface during setup or on output hotplug. The compositor must blank uncovered outputs.
+pub fn SessionLockState.add_surface(mut s: SessionLockState, owner: ClientId, item: LockSurface) -> bool {
+    match s {
+        .Locking { client, lock_surfaces } | .Locked { client, lock_surfaces } => {
+            if client != owner { return false }
+            for old in lock_surfaces {
+                if old.output == item.output || old.surface == item.surface { return false }
+            }
+            let updated = lock_surfaces.clone()
+            updated.push(item)
+            if s is .Locked { s = .Locked { client, lock_surfaces: move updated } }
+            else { s = .Locking { client, lock_surfaces: move updated } }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Called only after a locked frame or compositor-owned blank has reached every output.
+pub fn SessionLockState.confirm(mut s: SessionLockState, owner: ClientId) -> bool {
+    let .Locking { client, lock_surfaces } = s else { return false }
+    if client != owner { return false }
+    s = .Locked { client, lock_surfaces: move lock_surfaces }
+    true
+}
+
+pub fn SessionLockState.unlock(mut s: SessionLockState, owner: ClientId) -> bool {
+    let .Locked { client, .. } = s else { return false }
+    if client != owner { return false }
+    s = .Unlocked
+    true
+}
+
+pub fn SessionLockState.disconnect(mut s: SessionLockState, owner: ClientId) {
+    match s {
+        .Locking { client, .. } | .Locked { client, .. } => {
+            if client == owner { s = .Finished }
+        }
+        _ => {}
+    }
+}
+
+priv struct ActivationGrant {
+    token: str
+    source: WorldId
+    expires_ms: u64
+}
+
+pub struct ActivationTokenStore {
+    priv grants: Vec<ActivationGrant> = []
+}
+
+pub fn ActivationTokenStore.expire(mut store: ActivationTokenStore, now_ms: u64) {
+    store.grants.retain({ grant => grant.expires_ms > now_ms })
+}
+
+/// Supply a fresh opaque token from compositor entropy. Never overwrite another grant on collision.
+pub fn ActivationTokenStore.mint(mut store: ActivationTokenStore, source: WorldId, token: str, now_ms: u64, expires_ms: u64) -> bool {
+    store.expire(now_ms)
+    if token.is_empty() || expires_ms <= now_ms { return false }
+    for grant in store.grants {
+        if grant.token == token { return false }
+    }
+    store.grants.push(ActivationGrant { token: token.clone(), source, expires_ms })
+    true
+}
+
+/// Even an attempt in the wrong World burns the grant. True authorizes focus in target only.
+pub fn ActivationTokenStore.consume(mut store: ActivationTokenStore, token: str, target: WorldId, now_ms: u64) -> bool {
+    let accepted = false
+    for grant in store.grants {
+        if grant.token == token { accepted = grant.source == target && now_ms < grant.expires_ms }
+    }
+    store.grants.retain({ grant => grant.token != token && grant.expires_ms > now_ms })
+    accepted
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PointerConstraintKind {
+    Locked
+    Confined
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct PointerConstraintState {
+    pub surface: SurfaceId
+    pub seat: u32
+    pub kind: PointerConstraintKind
+    pub persistent: bool
+    pub active: bool = false
+    pub exhausted: bool = false
+}
+
+/// The caller emits unlocked/unconfined on the falling edge. A one-shot never reacquires.
+/// Pass None on leave, unmap, takeover or lock, even if a relative pointer remains bound.
+pub fn PointerConstraintState.on_focus_change(s: PointerConstraintState, focus: Option<SurfaceId>) -> PointerConstraintState {
+    let next = s
+    next.active = !s.exhausted && focus == .Some(s.surface)
+    if s.active && !next.active && !s.persistent { next.exhausted = true }
+    next
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct RelativePointerMotion {
+    pub time_us: u64
+    pub dx: Fixed
+    pub dy: Fixed
+    pub dx_unaccel: Fixed
+    pub dy_unaccel: Fixed
+}
+
+pub struct KeyboardShortcutsInhibitState {
+    priv entries: Vec<(SurfaceId, u32)> = []
+}
+
+pub fn KeyboardShortcutsInhibitState.inhibited(s: KeyboardShortcutsInhibitState, surface: SurfaceId, seat: u32) -> bool {
+    s.entries.contains((surface, seat))
+}
+
+pub fn KeyboardShortcutsInhibitState.inhibit(mut s: KeyboardShortcutsInhibitState, surface: SurfaceId, seat: u32) -> bool {
+    if s.inhibited(surface, seat) { return false }
+    s.entries.push((surface, seat))
+    true
+}
+
+pub fn KeyboardShortcutsInhibitState.release(mut s: KeyboardShortcutsInhibitState, surface: SurfaceId, seat: u32) {
+    s.entries.retain({ entry => entry != (surface, seat) })
+}
+
+pub fn KeyboardShortcutsInhibitState.unmap(mut s: KeyboardShortcutsInhibitState, surface: SurfaceId) {
+    s.entries.retain({ entry => entry.0 != surface })
+}
+
+pub fn KeyboardShortcutsInhibitState.session_lock(mut s: KeyboardShortcutsInhibitState) { s.entries.clear() }
+
+/// One notification per timeout and seat. Feed monotonic times; the v2 input-only variant
+/// ignores inhibitors. Time spent under overlapping inhibitors is excluded exactly once.
+@derive(Copy, std.Eq, std.Show)
+pub struct IdleState {
+    pub timeout_ms: u32
+    pub input_only: bool = false
+    pub inhibitors: u32 = 0
+    pub last_ms: u64
+    pub elapsed_ms: u64 = 0
+    pub idle: bool = false
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum IdleEvent {
+    None
+    Idled
+    Resumed
+}
+
+pub fn IdleState.update(mut s: IdleState, now_ms: u64, inhibitors: u32, activity: bool) -> IdleEvent {
+    let now = std.num.max(now_ms, s.last_ms)
+    let limit = s.timeout_ms.to_u64()
+    if activity { s.elapsed_ms = 0 }
+    else if (s.input_only || s.inhibitors == 0) && s.elapsed_ms < limit {
+        s.elapsed_ms += std.num.min(limit - s.elapsed_ms, now - s.last_ms)
+    }
+    s.last_ms = now
+    s.inhibitors = inhibitors
+    let was_idle = s.idle
+    s.idle = !activity && (s.input_only || inhibitors == 0) && s.elapsed_ms >= limit
+    if was_idle == s.idle { return .None }
+    if s.idle { .Idled } else { .Resumed }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TearingHint {
+    Vsync
+    Async
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BufferTransform {
+    Normal
+    Rotate90
+    Rotate180
+    Rotate270
+    Flipped
+    Flipped90
+    Flipped180
+    Flipped270
+}
+
+@derive(std.Eq, std.Show)
+pub struct SurfaceExtras {
+    pub fractional_scale_x120: Option<u32> = .None
+    pub tearing_hint: TearingHint = .Vsync
+    pub alpha_multiplier_u32: u32 = std.u32.MAX
+    pub single_pixel_rgba: Option<(u32, u32, u32, u32)> = .None
+    pub buffer_transform: BufferTransform = .Normal
+    pub opaque_regions: Vec<Rect> = []
+}
+
+/// One primary selection per World, independent of the seat's regular clipboard. Return the
+/// previous source on replacement so the caller can send cancelled to its owning connection.
+pub struct PrimarySelectionState {
+    priv world: WorldId
+    priv source: Option<SelectionSource> = .None
+}
+
+pub fn PrimarySelectionState.new(world: WorldId) -> PrimarySelectionState { PrimarySelectionState { world } }
+
+pub fn PrimarySelectionState.selection(s: PrimarySelectionState, world: WorldId) -> Option<SelectionSource> {
+    if world != s.world { return .None }
+    s.source.clone()
+}
+
+pub fn PrimarySelectionState.replace(mut s: PrimarySelectionState, world: WorldId, move source: Option<SelectionSource>) -> Option<SelectionSource> {
+    if world != s.world { return .None }
+    std.mem.replace(mut s.source, move source)
+}
+
+pub fn PrimarySelectionState.disconnect(mut s: PrimarySelectionState, world: WorldId, client: ClientId) {
+    if world != s.world { return }
+    if s.source is .Some(owner) && owner.client_id == client.raw { s.source = .None }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DragAction {
+    None
+    Copy
+    Move
+    Ask
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DragPhase {
+    Dragging
+    Dropped
+    Finished
+    Cancelled
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct DraggedToplevel {
+    pub surface: SurfaceId
+    pub x_offset: i32
+    pub y_offset: i32
+}
+
+/// Per-seat drag. A null source object denotes an internal, same-client-only drag.
+@derive(std.Eq, std.Show)
+pub struct DragSessionState {
+    pub client: ClientId
+    pub source: SurfaceId
+    pub source_obj: Option<u32>
+    pub icon: Option<SurfaceId> = .None
+    pub target: Option<SurfaceId> = .None
+    pub offered_mimes: Vec<str> = []
+    pub accepted_mime: Option<str> = .None
+    pub actions: Vec<DragAction> = [.Copy]
+    pub action: DragAction = .None
+    pub toplevel: Option<DraggedToplevel> = .None
+    pub phase: DragPhase = .Dragging
+}
+
+pub fn DragSessionState.attach(mut s: DragSessionState, item: DraggedToplevel) -> bool {
+    if s.phase != .Dragging || s.source_obj.is_none() || s.toplevel.is_some() { return false }
+    s.toplevel = .Some(item)
+    true
+}
+
+pub fn DragSessionState.unmap(mut s: DragSessionState, surface: SurfaceId) {
+    if s.toplevel is .Some(item) && item.surface == surface { s.toplevel = .None }
+    if s.target == .Some(surface) && s.phase == .Dragging { s.leave() }
+}
+
+pub fn DragSessionState.leave(mut s: DragSessionState) {
+    if s.phase != .Dragging { return }
+    s.target = .None
+    s.accepted_mime = .None
+    s.action = .None
+}
+
+pub fn DragSessionState.enter(mut s: DragSessionState, target: SurfaceId, client: ClientId) -> bool {
+    if s.phase != .Dragging { return false }
+    s.leave()
+    if s.source_obj.is_none() && client != s.client { return false }
+    s.target = .Some(target)
+    true
+}
+
+/// Reject stale offers and actions not supported by the source. None revokes acceptance.
+pub fn DragSessionState.accept(mut s: DragSessionState, target: SurfaceId, move mime: Option<str>, action: DragAction) -> bool {
+    if s.phase != .Dragging || s.target != .Some(target) || s.source_obj.is_none() { return false }
+    if mime is .Some(name) && !s.offered_mimes.contains(name) { return false }
+    if action != .None && !s.actions.contains(action) { return false }
+    s.action = if mime.is_some() { action } else { .None }
+    s.accepted_mime = move mime
+    true
+}
+
+pub fn DragSessionState.cancel(mut s: DragSessionState) {
+    if s.phase != .Dragging { return }
+    s.leave()
+    s.toplevel = .None
+    s.phase = .Cancelled
+}
+
+/// Button release terminates the grab even if negotiation failed. A successful transfer can
+/// outlive the grab; wait for wl_data_offer.finish before retiring its source.
+pub fn DragSessionState.perform_drop(mut s: DragSessionState) -> bool {
+    if s.phase != .Dragging { return false }
+    if s.target.is_none() || (s.source_obj.is_some() && (s.accepted_mime.is_none() || s.action == .None)) {
+        s.cancel()
+        return false
+    }
+    s.phase = if s.source_obj.is_some() { .Dropped } else { .Finished }
+    true
+}
+
+pub fn DragSessionState.finish(mut s: DragSessionState, target: SurfaceId, action: DragAction) -> bool {
+    if s.phase != .Dropped || s.target != .Some(target) { return false }
+    if action == .Ask || action == .None || !s.actions.contains(action) { return false }
+    if s.action != .Ask && s.action != action { return false }
+    s.action = action
+    s.phase = .Finished
+    true
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CursorShape {
+    Default
+    ContextMenu
+    Help
+    Pointer
+    Progress
+    Wait
+    Cell
+    Crosshair
+    Text
+    VerticalText
+    Alias
+    Copy
+    Move
+    NoDrop
+    NotAllowed
+    Grab
+    Grabbing
+    EResize
+    NResize
+    NeResize
+    NwResize
+    SResize
+    SeResize
+    SwResize
+    WResize
+    EwResize
+    NsResize
+    NeswResize
+    NwseResize
+    ColResize
+    RowResize
+    AllScroll
+    ZoomIn
+    ZoomOut
+    DndAsk
+    AllResize
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CursorImageState {
+    Hidden
+    Surface { surface_id: SurfaceId, hotspot_x: i32, hotspot_y: i32 }
+    Named { shape: CursorShape }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PresentationResult {
+    Presented { tv_sec: u64, tv_nsec: u32, refresh_ns: u32, seq: u64, flags: u32 }
+    Discarded
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct PresentationEvent {
+    pub feedback_obj: u32
+    pub result: PresentationResult
+}
+
+@derive(Copy)
+priv struct FeedbackRequest {
+    surface: SurfaceId
+    commit_seq: u64
+    feedback_obj: u32
+}
+
+/// Resolve by commit, not by surface alone: a superseded frame must not consume later feedback.
+pub struct PresentationFeedbackQueue {
+    priv pending: Vec<FeedbackRequest> = []
+}
+
+pub fn PresentationFeedbackQueue.request(mut q: PresentationFeedbackQueue, surface: SurfaceId, commit_seq: u64, feedback_obj: u32) {
+    q.pending.push(FeedbackRequest { surface, commit_seq, feedback_obj })
+}
+
+priv fn PresentationFeedbackQueue.drain(mut q: PresentationFeedbackQueue, surface: SurfaceId, seq: Option<u64>, result: PresentationResult) -> Vec<PresentationEvent> {
+    let events: Vec<PresentationEvent> = []
+    for item in q.pending {
+        if item.surface == surface && (seq.is_none() || seq == .Some(item.commit_seq)) {
+            events.push(PresentationEvent { feedback_obj: item.feedback_obj, result })
+        }
+    }
+    q.pending.retain({ item => item.surface != surface || (seq.is_some() && seq != .Some(item.commit_seq)) })
+    move events
+}
+
+pub fn PresentationFeedbackQueue.resolve(mut q: PresentationFeedbackQueue, surface: SurfaceId, commit_seq: u64, result: PresentationResult) -> Vec<PresentationEvent> {
+    q.drain(surface, .Some(commit_seq), result)
+}
+
+pub fn PresentationFeedbackQueue.discard_surface(mut q: PresentationFeedbackQueue, surface: SurfaceId) -> Vec<PresentationEvent> {
+    q.drain(surface, .None, .Discarded)
+}
