@@ -204,6 +204,16 @@ test "screencopy: ext rejects wrong dimensions but a pending frame outlives its 
 
         peer_send(p) { mut w => try bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_destroy(mut w, 42) }?
         c.apply_output_change(HUMAN, .Updated(OutputDescriptor { width: 3, height: 2, ..screen(1, "human-1") }))?
+        // In-flight pending frame must fail with BUFFER_CONSTRAINTS (1) when the output resizes.
+        sc_submit(p, 44)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let resized = sc_request(mut c)?
+        assert c.has_screencopy(resized.frame)
+        c.apply_output_change(HUMAN, .Updated(OutputDescriptor { width: 5, height: 2, ..screen(1, "human-1") }))?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_arg(p, 44, 4, 0)? == 1 && !c.has_screencopy(resized.frame)
+        peer_send(p) { mut w => try bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_destroy(mut w, 44) }?
+        c.apply_output_change(HUMAN, .Updated(OutputDescriptor { width: 3, height: 2, ..screen(1, "human-1") }))?
         sc_submit(p, 43)?
         peer_turn(mut c, mut poller, mut seen)?
         let request = sc_request(mut c)?

@@ -4835,6 +4835,15 @@ pub fn Compositor.focus_surface(mut c: Compositor, surface: SurfaceId) needs { S
     c.with_seat(ClientId { raw: client }) { mut seat, mut out => seat.focus_keyboard(client, surface.raw, obj, mut out) }
 }
 
+/// Clears keyboard focus on `world` when no window, layer or lock surface holds it.
+pub fn Compositor.leave_keyboard(mut c: Compositor, world: WorldId) needs { SocketIo } fails { CompositorError } {
+    let at = c.known_world(world)?
+    let actions: Vec<SeatAction> = []
+    c.worlds[at].seat.clear_keyboard_focus(mut actions)
+    c.send_actions(actions)
+    c.settle(at)
+}
+
 /// Says that the pointer of `world` is over no surface.
 pub fn Compositor.leave_pointer(mut c: Compositor, world: WorldId) needs { SocketIo } fails { CompositorError } {
     let at = c.known_world(world)?
@@ -7596,7 +7605,7 @@ pub fn Compositor.complete_screencopy_rgba(mut c: Compositor, frame: ScreencopyF
     if rgba.len() != bytes * r.height.to_u64() { fail .InvalidInput { detail: "wrong capture pixel count" } }
     let .Some((b, red_first, fd)) = c.capture_target(f) else {
         c.fail_screencopy(frame)
-        return
+        fail .InvalidInput { detail: "capture buffer unavailable" }
     }
     let row: Vec<u8> = Vec.with_capacity(bytes)
     for y in 0..b.height.to_u64() {
