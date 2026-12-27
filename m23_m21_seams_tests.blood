@@ -1,0 +1,254 @@
+/// Real socket and descriptor tests for freeze, Stage discovery and utterance delivery.
+namespace bwl
+
+@timeout(ms: 30000)
+test "freeze: 500 resizes and vblanks coalesce while capture stays live" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ms")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_world(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        let w = map_window(mut c, mut poller, mut p, mut seen)?
+        let surface = last_window(c)
+        let client = c.windows()[0].client_id
+        c.set_window_visible(surface, true)?
+        peer_request_frame(p, w.surface, 70)?
+        let before = c.ping_client(client, 1)
+        assert before.is_some()
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_count(p, 70, 0) == 0
+        p.log.clear()
+        assert !c.set_world_suspended(WorldId { raw: 400 }, true)
+        assert c.set_world_suspended(HUMAN, true) && c.world_suspended(HUMAN)
+        assert !c.client_unresponsive(client, 1000000, 1)
+        for i in 1..=500u32 {
+            assert c.resize_window(surface, i, 100)?.is_none()
+            c.notify_vblank(HUMAN, 5000 + i)
+            c.set_world_clipboard(HUMAN, TEXT, [1])
+            assert c.ping_client(client, i.to_u64()).is_none()
+        }
+        assert (try c.inject_key(surface, 1, 30, true)) is .Err(.WorldFrozen(world)) && world == HUMAN
+        assert (try c.read_world_clipboard(mut poller, HUMAN, TEXT, 500)) is .Err(.WorldFrozen(_))
+        assert (try c.lease_enter(surface)) is .Err(.WorldFrozen(_))
+        assert (try c.lease_commit_text(surface, "abc")) is .Err(.WorldFrozen(_))
+        assert red_of(c, surface)? == 16 && last_window(c) == surface
+        peer_turn_at(mut c, mut poller, 6500)?
+        assert peer_read(mut p)? && p.rx.is_empty() && p.log.is_empty()
+        assert c.set_world_suspended(HUMAN, false) && !c.world_suspended(HUMAN)
+        assert c.set_world_suspended(HUMAN, false)
+        let after = c.ping_client(client, 9000)
+        assert after.is_some() && after != before
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        assert peer_count(p, w.xdg, 0) == 1 && peer_count(p, w.toplevel, 0) == 1
+        assert peer_arg(p, w.toplevel, 0, 0)? == 500 && peer_arg(p, w.toplevel, 0, 1)? == 100
+        assert peer_count(p, 70, 0) == 1 && peer_count(p, PEER_DATA_DEVICE, 5) == 1
+    }
+}
+
+priv fn stage_names(p: TestPeer) -> Vec<u32> fails { WireError } {
+    [g.0 for g in live_globals(p)? if g.1 == "wl_output"]
+}
+
+@timeout(ms: 30000)
+test "Stage: discover and capture only after binding a manager; hotplug stays private" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ms")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let path = short_dir_join(dir, "human")
+        let stage = OutputDescriptor { id: 2, name: "Stage", width: 4, height: 2, synthetic: true, capture_only: true }
+        c.apply_output_change(HUMAN, .Added(stage.clone()))?
+        let bar = join_world(mut c, mut poller, path, mut seen)?
+        defer peer_close(mut bar)
+        let p = join_world(mut c, mut poller, path, mut seen)?
+        defer peer_close(mut p)
+        assert stage_names(bar)?.len() == 1 && stage_names(p)?.len() == 1
+        let ordinary = bar.log.len()
+        bind_as(p, DESKTOP_GLOBAL_BASE + 20, "zwlr_screencopy_manager_v1", 3, SC_WLR)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && stage_names(p)?.len() == 2
+        bind_as(p, stage_names(p)?[1], "wl_output", 4, 25)?
+        let fd = memfd_from_bytes(c"stage", Vec.filled<u8>(256, 91), false)?
+        defer std.sys.Net.close_quiet(move fd)
+        sc_buffer(p, fd, 4, 2, 16, 0, 0)?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output(mut w, SC_WLR, 50, 0, 25)?
+                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_copy(mut w, 50, 31)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        let request = sc_request(mut c)?
+        assert request.output == 2 && request.world == HUMAN
+        c.complete_screencopy_rgba(request.frame, PixelCanvas.new_solid(4, 2, 11, 22, 33, 255).rgba, 1, 0, [])?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_count(p, 50, 2) == 1
+        let bytes = Vec.filled<u8>(4, 0)
+        scm_pread_exact(fd.borrow().raw_fd(), mut bytes.slice_mut(0, 4), 0)?
+        assert bytes[0] == 33 && bytes[1] == 22 && bytes[2] == 11
+        bind_as(p, DESKTOP_GLOBAL_BASE + 21, "ext_output_image_capture_source_manager_v1", 1, SC_SOURCE)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && stage_names(p)?.len() == 2
+        c.apply_output_change(HUMAN, .Removed(2))?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && stage_names(p)?.len() == 1
+        c.apply_output_change(HUMAN, .Added(stage))?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && stage_names(p)?.len() == 2
+        assert peer_read(mut bar)? && bar.log.len() == ordinary && stage_names(bar)?.len() == 1
+    }
+}
+
+@timeout(ms: 30000)
+test "lease: preedit, clear and commit do not disturb real focus or selection" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ms")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let path = short_dir_join(dir, "desk")
+        let a = join_world(mut c, mut poller, path, mut seen)?
+        defer peer_close(mut a)
+        let b = join_world(mut c, mut poller, path, mut seen)?
+        defer peer_close(mut b)
+        map_window(mut c, mut poller, mut b, mut seen)?
+        let target = last_window(c)
+        map_window(mut c, mut poller, mut a, mut seen)?
+        let real = last_window(c)
+        c.focus_surface(real)?
+        c.set_world_clipboard(WorldId { raw: 4 }, TEXT, [65])
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && peer_read(mut b)?
+        assert peer_count(a, PEER_DATA_DEVICE, 5) > 0
+        a.log.clear()
+        b.log.clear()
+        assert c.lease_enter(target)? == .Entered
+        assert !c.lease_has_text_input(target)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut b)? && peer_count(b, PEER_KEYBOARD, 1) == 1 && peer_count(b, PEER_TEXT_INPUT, 0) == 1
+        assert peer_read(mut a)? && a.log.is_empty()
+        peer_send(b) { mut w =>
+            try {
+                bwl.proto.text_input_v3.encode_zwp_text_input_v3_enable(mut w, PEER_TEXT_INPUT)?
+                bwl.proto.text_input_v3.encode_zwp_text_input_v3_commit(mut w, PEER_TEXT_INPUT)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.lease_has_text_input(target)
+        assert (try c.lease_preedit(target, "a\0b")) is .Err(.InvalidInput(_))
+        assert c.lease_preedit(target, "łódź")? && c.lease_preedit(target, "")?
+        c.inject_key(real, 1, 30, true)?
+        c.inject_key(real, 2, 30, false)?
+        assert c.lease_commit_text(target, "Łódź")?
+        c.lease_leave(target)
+        assert !c.lease_has_text_input(target) && !c.lease_commit_text(target, "late")?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && a.log.len() == 2 && peer_count(a, PEER_KEYBOARD, 3) == 2
+        assert peer_read(mut b)? && peer_count(b, PEER_KEYBOARD, 2) == 1 && peer_count(b, PEER_KEYBOARD, 3) == 0
+        assert peer_count(b, PEER_DATA_DEVICE, 5) == 0 && peer_count(b, 22, 0) == 0
+        let ops: Vec<u16> = []
+        for e in b.log {
+            if e.obj != PEER_TEXT_INPUT { continue }
+            ops.push(e.opcode)
+            let r = WireReader.begin(e.frame, 0, 0)?
+            let event = bwl.proto.text_input_v3.decode_zwp_text_input_v3_event(e.opcode, mut r, e.frame, [])?
+            match event {
+                .Some(.PreeditString { text, cursor_begin, cursor_end }) => {
+                    let expected = if ops.len() == 2 { "łódź" } else { "" }
+                    assert text == .Some(expected.clone()) && cursor_begin == expected.len().to_i32() && cursor_end == cursor_begin
+                }
+                .Some(.CommitString(text)) => assert text == .Some("Łódź")
+                .Some(.Done(serial)) => assert serial == 1
+                .Some(.Enter(obj)) | .Some(.Leave(obj)) => assert obj == 20
+                _ => assert false
+            }
+        }
+        assert ops == [0, 2, 5, 2, 5, 3, 5, 1]
+    }
+}
+
+@timeout(ms: 30000)
+test "lease: reject same-client conflicts and held keys; restore plain keymap and modifiers" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ms")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let path = short_dir_join(dir, "desk")
+        let a = join_world(mut c, mut poller, path, mut seen)?
+        defer peer_close(mut a)
+        let b = join_world(mut c, mut poller, path, mut seen)?
+        defer peer_close(mut b)
+        map_window(mut c, mut poller, mut b, mut seen)?
+        let target = last_window(c)
+        map_window(mut c, mut poller, mut a, mut seen)?
+        let real = last_window(c)
+        let other = peer_toplevel(a, 40, "second")?
+        peer_buffer(a, c"lease", 45, 4, 4, 0xff00_0011)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)?
+        peer_show(a, other.surface, other.xdg, 46)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let conflict = last_window(c)
+        c.inject_modifiers(real, ModifierState { depressed: 1, latched: 0, locked: 2, group: 0 })?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && peer_read(mut b)?
+        a.log.clear()
+        b.log.clear()
+        assert c.lease_enter(conflict)? == .SameClientConflict
+        assert !c.lease_commit_keymap(conflict, "wrong")?
+        assert c.lease_enter(target)? == .Entered
+        c.inject_key(real, 1, 30, true)?
+        assert !c.lease_commit_keymap(target, "blocked")?
+        c.inject_key(real, 2, 30, false)?
+        let first = b.fds.len()
+        assert c.lease_commit_keymap(target, "aŁ🚀")?
+        c.lease_leave(target)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && a.log.len() == 2 && peer_count(a, PEER_KEYBOARD, 3) == 2
+        assert peer_read(mut b)? && b.fds.len() == first + 2
+        let map = peer_text(b.fds[first])?
+        assert map.contains("U0061") && map.contains("U0141") && map.contains("U1F680")
+        assert peer_text(b.fds[first + 1])? == "$MINIMAL_XKB_KEYMAP\0"
+        assert peer_count(b, PEER_KEYBOARD, 0) == 2 && peer_count(b, PEER_KEYBOARD, 3) == 6
+        assert peer_arg(b, PEER_KEYBOARD, 4, 1)? == 1 && peer_arg(b, PEER_KEYBOARD, 4, 3)? == 2
+        let n: u32 = 0
+        for e in b.log {
+            if e.obj != PEER_KEYBOARD || e.opcode != 3 { continue }
+            let r = WireReader.begin(e.frame, 0, 0)?
+            r.read_u32(e.frame)?
+            r.read_u32(e.frame)?
+            assert r.read_u32(e.frame)? == UNICODE_KEYCODE_FIRST + n / 2
+            assert r.read_u32(e.frame)? == 1 - n % 2
+            n += 1
+        }
+    }
+}

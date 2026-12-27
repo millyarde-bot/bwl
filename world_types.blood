@@ -36,6 +36,8 @@ pub struct OutputDescriptor {
     pub physical_w_mm: u32 = 0
     pub physical_h_mm: u32 = 0
     pub synthetic: bool = false
+    /// Visible only to clients that bound a capture manager. Never a default desktop output.
+    pub capture_only: bool = false
 }
 
 @derive(std.Eq, std.Show)

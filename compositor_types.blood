@@ -81,9 +81,17 @@ pub enum CompositorEvent {
 pub enum CompositorError {
     Io { detail: str }
     WindowNotFound { surface: SurfaceId }
+    WorldFrozen { world: WorldId }
     NoCommittedBuffer { surface: SurfaceId }
     Shm { detail: str }
     InvalidInput { detail: str }
+}
+
+/// A conflicting lease would redirect the real keyboard within the same connection.
+@derive(Copy, std.Eq, std.Show)
+pub enum LeaseEnterOutcome {
+    Entered
+    SameClientConflict
 }
 
 /// Bounding box of a window's committed layer tree without pixel compositing.

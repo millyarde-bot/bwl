@@ -54,7 +54,8 @@ pub enum SeatAction {
     PointerFrame { client_id: u64, pointer_obj: u32 }
     TextInputEnter { client_id: u64, text_input_obj: u32, surface_obj: u32 }
     TextInputLeave { client_id: u64, text_input_obj: u32, surface_obj: u32 }
-    /// `commit_string(text)` followed by `done(serial)`.
+    /// Both preedit and commit are followed by done(serial).
+    TextInputPreedit { client_id: u64, text_input_obj: u32, text: str, cursor_begin: i32, cursor_end: i32, serial: u32 }
     TextInputCommit { client_id: u64, text_input_obj: u32, text: str, serial: u32 }
     /// A new `wl_data_offer` with these types, made the selection; no types means `selection(null)`.
     ClipboardOffer { client_id: u64, data_device_obj: u32, mime_types: Vec<str> }
@@ -133,6 +134,8 @@ pub struct SeatState {
     priv text_inputs: Vec<TextInput>
     /// At most one entry a client, and at most one in all under `SingleActive`.
     priv keyboard_focus: Vec<KeyboardFocus>
+    /// One temporary text target per connection. Never used for selection or physical input.
+    priv leases: Vec<KeyboardFocus>
     /// Bounded as `keyboard_focus` is.
     priv pointer_focus: Vec<PointerFocus>
     priv key_states: Vec<KeyState>
@@ -149,6 +152,7 @@ pub fn SeatState.new(policy: FocusPolicy) -> SeatState {
         data_devices: [],
         text_inputs: [],
         keyboard_focus: [],
+        leases: [],
         pointer_focus: [],
         key_states: [],
         clipboard: ClipboardState { contents: Map.new(), source: .None },
@@ -169,8 +173,7 @@ pub fn SeatState.next_serial(mut s: SeatState) -> u32 {
 pub fn SeatState.register_keyboard(mut s: SeatState, client_id: u64, keyboard_obj: u32, mut out: Vec<SeatAction>) {
     let object = SeatObject { client_id, obj: keyboard_obj }
     s.keyboards.push(object)
-    if s.keyboard_focus.find_index({ f => f.client_id == client_id }) is .Some(at) {
-        let focus = s.keyboard_focus[at]
+    if seat_wire_focus(s, client_id) is .Some(focus) {
         s.enter_keyboard(object, focus.surface_obj, mut out)
     }
 }
@@ -205,9 +208,8 @@ pub fn SeatState.unregister_pointer(mut s: SeatState, client_id: u64, pointer_ob
 /// Adds a disabled `zwp_text_input_v3`. If its client already has the keyboard focus, the object is
 /// entered at once.
 pub fn SeatState.register_text_input(mut s: SeatState, client_id: u64, text_input_obj: u32, mut out: Vec<SeatAction>) {
-    let focused = match s.keyboard_focus.find_index({ f => f.client_id == client_id }) {
-        .Some(at) => {
-            let focus = s.keyboard_focus[at]
+    let focused = match seat_wire_focus(s, client_id) {
+        .Some(focus) => {
             out.push(.TextInputEnter { client_id, text_input_obj, surface_obj: focus.surface_obj })
             Option<(u64, u32)>.Some((focus.surface_id, focus.surface_obj))
         }
@@ -248,6 +250,7 @@ pub fn SeatState.remove_client(mut s: SeatState, client_id: u64) -> bool {
     s.data_devices.retain({ d => d.client_id != client_id })
     s.text_inputs.retain({ t => t.client_id != client_id })
     s.keyboard_focus.retain({ f => f.client_id != client_id })
+    s.leases.retain({ f => f.client_id != client_id })
     s.pointer_focus.retain({ f => f.client_id != client_id })
     s.key_states.retain({ k => k.client_id != .Some(client_id) })
     let owned = match s.clipboard.source {
@@ -263,6 +266,7 @@ pub fn SeatState.remove_client(mut s: SeatState, client_id: u64) -> bool {
 /// Forgets a destroyed surface. No `leave` is sent: the client destroyed the object it would name.
 pub fn SeatState.remove_surface(mut s: SeatState, surface_id: u64) {
     s.keyboard_focus.retain({ f => f.surface_id != surface_id })
+    s.leases.retain({ f => f.surface_id != surface_id })
     s.pointer_focus.retain({ f => f.surface_id != surface_id })
     for i in 0..s.text_inputs.len() {
         if s.text_inputs[i].focused_surface is .Some(focused) {
@@ -273,19 +277,54 @@ pub fn SeatState.remove_surface(mut s: SeatState, surface_id: u64) {
     }
 }
 
+/// The target to enter on a newly bound keyboard or text input.
+priv fn seat_wire_focus(s: SeatState, client_id: u64) -> Option<KeyboardFocus> {
+    if s.leases.find_index({ f => f.client_id == client_id }) is .Some(i) { return .Some(s.leases[i]) }
+    let .Some(i) = s.keyboard_focus.find_index({ f => f.client_id == client_id }) else { return .None }
+    .Some(s.keyboard_focus[i])
+}
+
+priv fn seat_leased(s: SeatState, client_id: u64, surface_id: u64) -> bool {
+    s.leases.any({ f => f.client_id == client_id && f.surface_id == surface_id })
+}
+
+/// Spoof an enter without granting any real focus privileges.
+pub fn SeatState.lease_focus(mut s: SeatState, client_id: u64, surface_id: u64, surface_obj: u32, mut out: Vec<SeatAction>) -> bool {
+    if s.leases.find_index({ f => f.client_id == client_id }) is .Some(i) { return s.leases[i].surface_id == surface_id }
+    if s.policy == .SingleActive && s.keyboard_focus.any({ f => f.client_id == client_id && f.surface_id != surface_id }) { return false }
+    s.leases.push(KeyboardFocus { client_id, surface_id, surface_obj })
+    if !s.keyboard_focus.any({ f => f.client_id == client_id && f.surface_id == surface_id }) {
+        s.enter_target(client_id, surface_id, surface_obj, mut out)
+    }
+    true
+}
+
+/// End a lease without leaving a surface that now has real focus.
+pub fn SeatState.lease_unfocus(mut s: SeatState, client_id: u64, surface_id: u64, surface_obj: u32, mut out: Vec<SeatAction>) {
+    if !seat_leased(s, client_id, surface_id) { return }
+    s.leases.retain({ f => f.client_id != client_id })
+    if s.keyboard_focus.any({ f => f.client_id == client_id && f.surface_id == surface_id }) { return }
+    s.leave_keyboard(KeyboardFocus { client_id, surface_id, surface_obj }, mut out)
+    if seat_wire_focus(s, client_id) is .Some(real) { s.enter_target(client_id, real.surface_id, real.surface_obj, mut out) }
+}
+
 /// Gives `client_id` the keyboard and text-input focus on a surface; does nothing if it has it.
 ///
 /// The previous focus is left first: anyone's under `SingleActive`, only this client's own under
 /// `PerClientSpoofed`. Under `SingleActive` a client gaining focus is offered the selection just
 /// before the enter, as `wl_data_device.selection` requires.
 pub fn SeatState.focus_keyboard(mut s: SeatState, client_id: u64, surface_id: u64, surface_obj: u32, mut out: Vec<SeatAction>) {
+    if s.leases.find_index({ f => f.client_id == client_id && f.surface_id != surface_id }) is .Some(i) {
+        let old = s.leases[i]
+        s.lease_unfocus(client_id, old.surface_id, old.surface_obj, mut out)
+    }
     let previous = s.keyboard_focus.find_index({ f => s.shares_focus(f.client_id, client_id) })
     let gained = if previous is .Some(at) {
         let old = s.keyboard_focus[at]
         if old.client_id == client_id && old.surface_id == surface_id {
             return
         }
-        s.leave_keyboard(old, mut out)
+        if !seat_leased(s, old.client_id, old.surface_id) { s.leave_keyboard(old, mut out) }
         s.keyboard_focus[at] = KeyboardFocus { client_id, surface_id, surface_obj }
         old.client_id != client_id
     } else {
@@ -295,6 +334,10 @@ pub fn SeatState.focus_keyboard(mut s: SeatState, client_id: u64, surface_id: u6
     if gained && s.policy == .SingleActive {
         s.publish_selection(mut out)
     }
+    if !seat_leased(s, client_id, surface_id) { s.enter_target(client_id, surface_id, surface_obj, mut out) }
+}
+
+priv fn SeatState.enter_target(mut s: SeatState, client_id: u64, surface_id: u64, surface_obj: u32, mut out: Vec<SeatAction>) {
     for i in 0..s.keyboards.len() {
         let keyboard = s.keyboards[i]
         if keyboard.client_id == client_id {
@@ -311,11 +354,16 @@ pub fn SeatState.focus_keyboard(mut s: SeatState, client_id: u64, surface_id: u6
 
 /// Takes the keyboard and text-input focus from everyone. Pressed keys and modifiers stay what they are.
 pub fn SeatState.clear_keyboard_focus(mut s: SeatState, mut out: Vec<SeatAction>) {
+    for lease in s.leases.clone() { s.lease_unfocus(lease.client_id, lease.surface_id, lease.surface_obj, mut out) }
     for focus in std.mem.replace(mut s.keyboard_focus, []) { s.leave_keyboard(focus, mut out) }
 }
 
 /// Takes the keyboard and text-input focus from one surface that is still there, if it has it.
 pub fn SeatState.leave_surface(mut s: SeatState, surface_id: u64, mut out: Vec<SeatAction>) {
+    if s.leases.find_index({ f => f.surface_id == surface_id }) is .Some(i) {
+        let lease = s.leases[i]
+        s.lease_unfocus(lease.client_id, surface_id, lease.surface_obj, mut out)
+    }
     let .Some(at) = s.keyboard_focus.find_index({ f => f.surface_id == surface_id }) else { return }
     if s.keyboard_focus.try_remove(at) is .Some(focus) { s.leave_keyboard(focus, mut out) }
 }
@@ -349,7 +397,7 @@ pub fn SeatState.may_set_cursor(s: SeatState, client_id: u64, serial: u32) -> bo
 /// follow it with [[SeatState.send_modifiers]].
 pub fn SeatState.send_key(mut s: SeatState, client_id: u64, surface_id: u64, surface_obj: u32, time_ms: u32, key: u32, pressed: bool, mut out: Vec<SeatAction>) {
     s.focus_keyboard(client_id, surface_id, surface_obj, mut out)
-    let at = s.key_state_at(client_id)
+    let at = seat_key_state_at(mut s, client_id)
     let held = s.key_states[at].pressed.find_index({ k => k == key })
     if held.is_some() == pressed {
         return
@@ -372,7 +420,7 @@ pub fn SeatState.send_key(mut s: SeatState, client_id: u64, surface_id: u64, sur
 /// Sets the modifiers of `client_id`'s keyboard, which is the whole seat's under `SingleActive`, and
 /// tells whoever has that keyboard's focus. An unfocused client learns them when it is entered.
 pub fn SeatState.send_modifiers(mut s: SeatState, client_id: u64, mods: ModifierState, mut out: Vec<SeatAction>) {
-    let at = s.key_state_at(client_id)
+    let at = seat_key_state_at(mut s, client_id)
     s.key_states[at].mods = mods
     let .Some(focus_at) = s.keyboard_focus.find_index({ f => s.shares_focus(f.client_id, client_id) }) else { return }
     let target = s.keyboard_focus[focus_at].client_id
@@ -392,7 +440,7 @@ pub fn SeatState.clear_modifiers(mut s: SeatState, client_id: u64, mods: Modifie
 
 /// Tells `client_id` its modifiers again, as after a new keymap.
 pub fn SeatState.repeat_modifiers(mut s: SeatState, client_id: u64, mut out: Vec<SeatAction>) {
-    let at = s.key_state_at(client_id)
+    let at = seat_key_state_at(mut s, client_id)
     s.send_modifiers(client_id, s.key_states[at].mods, mut out)
 }
 
@@ -486,6 +534,23 @@ pub fn SeatState.text_input_commit(mut s: SeatState, client_id: u64, text_input_
 /// surface returns false. `text` must hold no NUL, which a Wayland string cannot carry.
 pub fn SeatState.inject_utf8_text(mut s: SeatState, client_id: u64, surface_id: u64, surface_obj: u32, text: str, mut out: Vec<SeatAction>) -> bool {
     s.focus_keyboard(client_id, surface_id, surface_obj, mut out)
+    s.lease_commit(client_id, text, mut out)
+}
+
+/// A preedit replaces the previous one, so send just the longest legal UTF-8 prefix.
+pub fn SeatState.lease_preedit(s: SeatState, client_id: u64, text: str, mut out: Vec<SeatAction>) -> bool {
+    let .Some(at) = s.text_inputs.find_index({ t => t.client_id == client_id && t.enabled }) else { return false }
+    let input = s.text_inputs[at]
+    let end = text.floor_char_boundary(std.num.min(TEXT_COMMIT_MAX_BYTES, text.len()))
+    out.push(.TextInputPreedit {
+        client_id, text_input_obj: input.obj, text: text[0..end].clone(), serial: input.commit_serial,
+        cursor_begin: end.to_i32(), cursor_end: end.to_i32(),
+    })
+    true
+}
+
+/// Commit to the enabled text input, without changing focus.
+pub fn SeatState.lease_commit(s: SeatState, client_id: u64, text: str, mut out: Vec<SeatAction>) -> bool {
     let .Some(at) = s.text_inputs.find_index({ t => t.client_id == client_id && t.enabled }) else { return false }
     let input = s.text_inputs[at]
     let start: u64 = 0
@@ -585,7 +650,7 @@ priv fn SeatState.key_owner(s: SeatState, client_id: u64) -> Option<u64> {
 }
 
 /// Index of the pressed keys and modifiers `client_id` types with, created on first use.
-priv fn SeatState.key_state_at(mut s: SeatState, client_id: u64) -> u64 {
+priv fn seat_key_state_at(mut s: SeatState, client_id: u64) -> u64 {
     let owner = s.key_owner(client_id)
     if s.key_states.find_index({ k => k.client_id == owner }) is .Some(at) {
         return at
@@ -597,7 +662,7 @@ priv fn SeatState.key_state_at(mut s: SeatState, client_id: u64) -> u64 {
 priv fn SeatState.enter_keyboard(mut s: SeatState, keyboard: SeatObject, surface_obj: u32, mut out: Vec<SeatAction>) {
     let client_id = keyboard.client_id
     let keyboard_obj = keyboard.obj
-    let at = s.key_state_at(client_id)
+    let at = seat_key_state_at(mut s, client_id)
     let keys = s.key_states[at].pressed.clone()
     let mods = s.key_states[at].mods
     let entered = s.next_serial()
@@ -1113,6 +1178,11 @@ priv const HEX_DIGITS: str = "0123456789ABCDEF"
 /// Fails with `.InvalidInput` for more than [[UNICODE_KEYCODE_COUNT]] codepoints, and for one that is no
 /// character or lies below U+00A0, where ASCII has keys already and the rest are control characters.
 pub fn xkb_keymap_with_unicode(codepoints: [u32]) -> str fails { CompositorError } {
+    build_unicode_keymap(codepoints, false)?
+}
+
+/// The temporary lease map also assigns dedicated keys to printable ASCII, independent of Shift.
+priv fn build_unicode_keymap(codepoints: [u32], ascii: bool) -> str fails { CompositorError } {
     if codepoints.len() > UNICODE_KEYCODE_COUNT {
         fail .InvalidInput { detail: "${codepoints.len()} codepoints in a keymap of at most $UNICODE_KEYCODE_COUNT" }
     }
@@ -1121,7 +1191,8 @@ pub fn xkb_keymap_with_unicode(codepoints: [u32]) -> str fails { CompositorError
     let symbols = ""
     for i in 0..codepoints.len() {
         let codepoint = codepoints[i]
-        if codepoint < 0xa0 || codepoint > 0x10ffff || codepoint >= 0xd800 && codepoint <= 0xdfff {
+        let printable = ascii && (codepoint >= 32 && codepoint <= 126 || codepoint == 9 || codepoint == 10)
+        if !printable && codepoint < 0xa0 || codepoint > 0x10ffff || codepoint >= 0xd800 && codepoint <= 0xdfff {
             fail .InvalidInput { detail: "codepoint $codepoint cannot be typed by a keymap" }
         }
         // XKB cuts key names to four characters.
@@ -1138,6 +1209,8 @@ pub fn xkb_keymap_with_unicode(codepoints: [u32]) -> str fails { CompositorError
 
 /// The XKB name of a character's keysym: `U` and at least four upper-case hex digits.
 priv fn unicode_keysym(codepoint: u32) -> str {
+    if codepoint == 9 { return "Tab" }
+    if codepoint == 10 { return "Return" }
     let digits: u32 = if codepoint > 0xfffff { 6 } else if codepoint > 0xffff { 5 } else { 4 }
     let name = "U"
     for i in 0..digits {

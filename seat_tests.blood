@@ -657,6 +657,7 @@ priv fn client_of(action: SeatAction) -> u64 {
         .PointerFrame { client_id, .. } => client_id
         .TextInputEnter { client_id, .. } => client_id
         .TextInputLeave { client_id, .. } => client_id
+        .TextInputPreedit { client_id, .. } => client_id
         .TextInputCommit { client_id, .. } => client_id
         .ClipboardOffer { client_id, .. } => client_id
         .ClipboardSourceCancelled { client_id, .. } => client_id
