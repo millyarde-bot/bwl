@@ -345,3 +345,290 @@ test "world_client_pids preserves unknown PID 0 and distinct PIDs, and frozen re
         assert c.world_client_pids(AGENT_B) == [4242, 7777]
     } }
 }
+
+priv const DESK: WorldId = WorldId { raw: 4 }
+
+priv fn peer_enable_text(p: TestPeer) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w =>
+        try {
+            bwl.proto.text_input_v3.encode_zwp_text_input_v3_enable(mut w, PEER_TEXT_INPUT)?
+            bwl.proto.text_input_v3.encode_zwp_text_input_v3_commit(mut w, PEER_TEXT_INPUT)?
+        }
+    }?
+}
+
+/// Commits `surface` without a buffer, which unmaps it.
+priv fn peer_unmap(p: TestPeer, surface: u32) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w =>
+        try {
+            bwl.proto.wayland.encode_wl_surface_attach(mut w, surface, .None, 0, 0)?
+            bwl.proto.wayland.encode_wl_surface_commit(mut w, surface)?
+        }
+    }?
+}
+
+/// How many keyboard enters and leaves, then text-input enters and leaves, the peer read.
+priv fn focus_events(p: TestPeer) -> (u64, u64, u64, u64) {
+    (peer_count(p, PEER_KEYBOARD, 1), peer_count(p, PEER_KEYBOARD, 2), peer_count(p, PEER_TEXT_INPUT, 0), peer_count(p, PEER_TEXT_INPUT, 1))
+}
+
+/// Shows a second window, 40, of a client whose first is mapped.
+priv fn map_second(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, mut seen: Vec<CompositorEvent>) -> SurfaceId
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
+    let w = peer_toplevel(p, 40, "second")?
+    peer_buffer(p, c"second", 45, 4, 4, 0xff00_0011)?
+    peer_turn(mut c, mut poller, mut seen)?
+    assert peer_read(mut p)?
+    peer_show(p, w.surface, w.xdg, 46)?
+    peer_turn(mut c, mut poller, mut seen)?
+    assert peer_read(mut p)?
+    last_window(c)
+}
+
+@timeout(ms: 30000)
+test "lease: unmapping the leased window leaves its keyboard and text input, and not the real focus" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("mu")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        for role_destroyed in [false, true] {
+            let path = short_dir_join(dir, "desk")
+            let a = join_world(mut c, mut poller, path, mut seen)?
+            defer peer_close(mut a)
+            let b = join_world(mut c, mut poller, path, mut seen)?
+            defer peer_close(mut b)
+            map_window(mut c, mut poller, mut b, mut seen)?
+            let target = last_window(c)
+            map_window(mut c, mut poller, mut a, mut seen)?
+            let real = last_window(c)
+            c.focus_surface(real)?
+            assert c.lease_enter(target)? == .Entered
+            peer_enable_text(b)?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut a)? && peer_read(mut b)? && c.lease_has_text_input(target)
+            a.log.clear()
+            b.log.clear()
+            if role_destroyed {
+                peer_send(b) { mut w => try bwl.proto.xdg_shell.encode_xdg_toplevel_destroy(mut w, 22) }?
+            } else {
+                peer_unmap(b, 20)?
+            }
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut b)? && focus_events(b) == (0, 1, 0, 1)
+            assert peer_arg(b, PEER_KEYBOARD, 2, 1)? == 20 && peer_arg(b, PEER_TEXT_INPUT, 1, 0)? == 20
+            c.lease_leave(target)
+            assert !c.lease_has_text_input(target)
+            c.inject_key(real, 1, 30, true)?
+            c.inject_key(real, 2, 30, false)?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut b)? && focus_events(b) == (0, 1, 0, 1)
+            assert peer_read(mut a)? && a.log.len() == 2 && peer_count(a, PEER_KEYBOARD, 3) == 2
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "lease: a window that is both leased and focused is left once when it unmaps" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("mb")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let path = short_dir_join(dir, "desk")
+        let a = join_world(mut c, mut poller, path, mut seen)?
+        defer peer_close(mut a)
+        let b = join_world(mut c, mut poller, path, mut seen)?
+        defer peer_close(mut b)
+        map_window(mut c, mut poller, mut b, mut seen)?
+        let target = last_window(c)
+        map_window(mut c, mut poller, mut a, mut seen)?
+        let real = last_window(c)
+        c.focus_surface(real)?
+        assert c.lease_enter(target)? == .Entered
+        peer_enable_text(b)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && peer_read(mut b)? && c.lease_has_text_input(target)
+        a.log.clear()
+        b.log.clear()
+        c.focus_surface(target)?
+        peer_unmap(b, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut b)? && focus_events(b) == (0, 1, 0, 1)
+        assert !seat_leased(c.worlds[3].seat, 2, target.raw) && c.worlds[3].seat.keyboard_focus.is_empty()
+    }
+}
+
+@timeout(ms: 30000)
+test "lease: PerClientSpoofed refuses a sibling of the focused or leased window" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("mc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        map_window(mut c, mut poller, mut p, mut seen)?
+        let sibling = last_window(c)
+        let real = map_second(mut c, mut poller, mut p, mut seen)?
+        assert real != sibling
+        peer_enable_text(p)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        p.log.clear()
+        assert c.lease_enter(sibling)? == .SameClientConflict
+        assert !c.lease_has_text_input(sibling) && !c.lease_commit_text(sibling, "stolen")?
+        c.inject_key(real, 1, 30, true)?
+        c.inject_key(real, 2, 30, false)?
+        assert c.inject_text(real, "kept")?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && focus_events(p) == (0, 0, 0, 0)
+        assert peer_count(p, PEER_KEYBOARD, 3) == 2 && peer_count(p, PEER_TEXT_INPUT, 3) == 1
+        // The focused window itself may be leased, and without real focus a lease guards its client alike.
+        p.log.clear()
+        assert c.lease_enter(real)? == .Entered
+        c.lease_leave(real)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && p.log.is_empty()
+        c.leave_keyboard(AGENT_A)?
+        assert c.lease_enter(sibling)? == .Entered && c.lease_enter(real)? == .SameClientConflict
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && focus_events(p) == (1, 1, 1, 1) && peer_arg(p, PEER_KEYBOARD, 1, 1)? == 20
+    }
+}
+
+@timeout(ms: 30000)
+test "freeze: lease_leave ends the lease without a byte, and the thaw tells the client" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("mf")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let path = short_dir_join(dir, "desk")
+        let a = join_world(mut c, mut poller, path, mut seen)?
+        defer peer_close(mut a)
+        let b = join_world(mut c, mut poller, path, mut seen)?
+        defer peer_close(mut b)
+        map_window(mut c, mut poller, mut b, mut seen)?
+        let target = last_window(c)
+        map_window(mut c, mut poller, mut a, mut seen)?
+        let real = last_window(c)
+        c.focus_surface(real)?
+        assert c.lease_enter(target)? == .Entered
+        peer_enable_text(b)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && peer_read(mut b)? && c.lease_has_text_input(target)
+        a.log.clear()
+        b.log.clear()
+        assert c.set_world_suspended(DESK, true)
+        c.lease_leave(target)
+        c.lease_leave(target)
+        assert !seat_leased(c.worlds[3].seat, 2, target.raw) && !c.lease_has_text_input(target)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut b)? && b.log.is_empty() && b.rx.is_empty()
+        assert peer_read(mut a)? && a.log.is_empty() && a.rx.is_empty()
+        assert c.set_world_suspended(DESK, false)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut b)? && focus_events(b) == (0, 1, 0, 1)
+        assert peer_read(mut a)? && focus_events(a) == (0, 0, 0, 0)
+        assert c.lease_enter(target)? == .Entered
+        // The surface goes before the thaw: no event may name it.
+        assert c.set_world_suspended(DESK, true)
+        c.lease_leave(target)
+        peer_send(b) { mut w =>
+            try {
+                bwl.proto.xdg_shell.encode_xdg_toplevel_destroy(mut w, 22)?
+                bwl.proto.xdg_shell.encode_xdg_surface_destroy(mut w, 21)?
+                bwl.proto.wayland.encode_wl_surface_destroy(mut w, 20)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.set_world_suspended(DESK, false)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut b)? && focus_events(b) == (1, 1, 1, 1)
+    }
+}
+
+@timeout(ms: 30000)
+test "freeze: a leased or focused window that unmaps is left at the thaw, then its heir is entered" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("mh")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let path = short_dir_join(dir, "desk")
+        let a = join_world(mut c, mut poller, path, mut seen)?
+        defer peer_close(mut a)
+        let b = join_world(mut c, mut poller, path, mut seen)?
+        defer peer_close(mut b)
+        map_window(mut c, mut poller, mut b, mut seen)?
+        let target = last_window(c)
+        map_window(mut c, mut poller, mut a, mut seen)?
+        let real = last_window(c)
+        c.focus_surface(real)?
+        assert c.lease_enter(target)? == .Entered
+        peer_enable_text(b)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && peer_read(mut b)? && c.lease_has_text_input(target)
+        a.log.clear()
+        b.log.clear()
+        assert c.set_world_suspended(DESK, true)
+        peer_unmap(b, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut b)? && focus_events(b) == (0, 0, 0, 0)
+        assert !seat_leased(c.worlds[3].seat, 2, target.raw)
+        assert c.set_world_suspended(DESK, false)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut b)? && focus_events(b) == (0, 1, 0, 1)
+        assert peer_read(mut a)? && focus_events(a) == (0, 0, 0, 0)
+
+        let p = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        map_window(mut c, mut poller, mut p, mut seen)?
+        map_second(mut c, mut poller, mut p, mut seen)?
+        p.log.clear()
+        assert c.set_world_suspended(AGENT_A, true)
+        peer_unmap(p, 40)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && focus_events(p) == (0, 0, 0, 0)
+        assert c.set_world_suspended(AGENT_A, false)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && focus_events(p) == (1, 1, 1, 1)
+        assert peer_arg(p, PEER_KEYBOARD, 2, 1)? == 40 && peer_arg(p, PEER_KEYBOARD, 1, 1)? == 20
+        let (Option.Some(left), Option.Some(entered)) = (peer_index(p, PEER_KEYBOARD, 2), peer_index(p, PEER_KEYBOARD, 1)) else {
+            std.test.fail_msg("no focus events")
+            return
+        }
+        assert left < entered
+    }
+}

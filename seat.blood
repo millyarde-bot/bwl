@@ -263,7 +263,8 @@ pub fn SeatState.remove_client(mut s: SeatState, client_id: u64) -> bool {
     owned
 }
 
-/// Forgets a destroyed surface. No `leave` is sent: the client destroyed the object it would name.
+/// Forgets a destroyed surface. No `leave` is sent: the client destroyed the object it would name. For one that
+/// only lost its content, call [[SeatState.leave_surface]] first.
 pub fn SeatState.remove_surface(mut s: SeatState, surface_id: u64) {
     s.keyboard_focus.retain({ f => f.surface_id != surface_id })
     s.leases.retain({ f => f.surface_id != surface_id })
@@ -288,10 +289,11 @@ priv fn seat_leased(s: SeatState, client_id: u64, surface_id: u64) -> bool {
     s.leases.any({ f => f.client_id == client_id && f.surface_id == surface_id })
 }
 
-/// Spoof an enter without granting any real focus privileges.
+/// Spoof an enter without granting any real focus privileges. Refused, under either policy, while another
+/// surface of the same client has the focus or a lease: the client's keyboards can be in one surface only.
 pub fn SeatState.lease_focus(mut s: SeatState, client_id: u64, surface_id: u64, surface_obj: u32, mut out: Vec<SeatAction>) -> bool {
     if s.leases.find_index({ f => f.client_id == client_id }) is .Some(i) { return s.leases[i].surface_id == surface_id }
-    if s.policy == .SingleActive && s.keyboard_focus.any({ f => f.client_id == client_id && f.surface_id != surface_id }) { return false }
+    if s.keyboard_focus.any({ f => f.client_id == client_id && f.surface_id != surface_id }) { return false }
     s.leases.push(KeyboardFocus { client_id, surface_id, surface_obj })
     if !s.keyboard_focus.any({ f => f.client_id == client_id && f.surface_id == surface_id }) {
         s.enter_target(client_id, surface_id, surface_obj, mut out)

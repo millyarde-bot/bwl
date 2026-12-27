@@ -439,6 +439,62 @@ test "random operations keep every client's enters and leaves paired" {
     }
 }
 
+test "a lease is refused while a sibling has the focus or a lease, under either policy" {
+    for policy in [FocusPolicy.SingleActive, FocusPolicy.PerClientSpoofed] {
+        let s = two_clients(policy)
+        let out: Vec<SeatAction> = []
+        s.focus_keyboard(1, 100, 20, mut out)
+        out.clear()
+        assert !s.lease_focus(1, 101, 21, mut out) && out.is_empty()
+        assert s.lease_focus(1, 100, 20, mut out) && out.is_empty()
+        assert s.lease_focus(2, 200, 20, mut out) && out.len() > 0
+        out.clear()
+        assert !s.lease_focus(2, 201, 21, mut out) && out.is_empty()
+        s.leave_surface(200, mut out)
+        assert out.len() == 2 && out.all({ action => is_leave(action) && client_of(action) == 2 })
+    }
+}
+
+test "random leases and focus changes keep each client's enters and leaves paired" {
+    for policy in [FocusPolicy.SingleActive, FocusPolicy.PerClientSpoofed] {
+        verify.property(seed: 47, trials: 200) { mut t =>
+            let s = two_clients(policy)
+            let seen: Vec<Entered> = Vec.filled(3, Entered {})
+            let ok = true
+            for _ in 0..30 {
+                let client = 1 + t.pick(2)
+                let slot = t.pick(2)
+                let surface = client * 100 + slot
+                let obj = 20 + slot.to_u32()
+                let out: Vec<SeatAction> = []
+                match t.pick(6) {
+                    0 => s.focus_keyboard(client, surface, obj, mut out)
+                    1 => {
+                        if !s.lease_focus(client, surface, obj, mut out) { ok = ok && out.is_empty() }
+                    }
+                    2 => s.lease_unfocus(client, surface, obj, mut out)
+                    3 => s.leave_surface(surface, mut out)
+                    4 => s.clear_keyboard_focus(mut out)
+                    _ => {
+                        s.remove_surface(surface)
+                        let c = seen[client]
+                        seen[client] = Entered { keyboard: without(c.keyboard, obj), text_input: without(c.text_input, obj) }
+                    }
+                }
+                for action in out { ok = ok && track(mut seen, action) }
+                for id in [1u64, 2] {
+                    let wire: Option<u32> = match seat_wire_focus(s, id) {
+                        .Some(focus) => .Some(focus.surface_obj)
+                        .None => .None
+                    }
+                    ok = ok && seen[id].keyboard == wire && seen[id].text_input == wire
+                }
+            }
+            ok
+        }
+    }
+}
+
 test "the keymap has every section and key the seat can send" {
     for section in ["xkb_keymap", "xkb_keycodes", "xkb_types", "xkb_compat", "xkb_symbols"] {
         assert MINIMAL_XKB_KEYMAP.contains(section)

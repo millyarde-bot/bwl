@@ -161,6 +161,10 @@ priv struct WorldOutput {
 priv struct WorldState {
     suspended: bool = false
     deferred_selection: bool = false
+    /// Leaves its clients are told of when it thaws.
+    deferred_leaves: Vec<SeatAction> = []
+    /// A client's focus was to move while the World was frozen: thawing gives it to its newest window.
+    deferred_focus: bool = false
     config: WorldConfig
     seat: SeatState
     /// Surfaces are on the first one.
@@ -720,6 +724,13 @@ pub fn Compositor.set_world_suspended(mut c: Compositor, world: WorldId, suspend
         if c.frame_wait_ms(rec.surface).is_some() { c.present_on_timer(rec) }
         c.send_frame_done(rec)
     }
+    let leaves = std.mem.replace(mut c.worlds[at].deferred_leaves, [])
+    leaves.retain({ leave => c.leave_stands(at, leave) })
+    c.send_actions(leaves)
+    if c.worlds[at].deferred_focus {
+        c.worlds[at].deferred_focus = false
+        c.restore_focus(at)
+    }
     if c.worlds[at].deferred_selection {
         c.worlds[at].deferred_selection = false
         let actions: Vec<SeatAction> = []
@@ -728,6 +739,34 @@ pub fn Compositor.set_world_suspended(mut c: Compositor, world: WorldId, suspend
     }
     c.settle_selections(at)
     true
+}
+
+/// Whether the client still has both objects a deferred leave names.
+priv fn Compositor.leave_stands(c: Compositor, at: u64, leave: SeatAction) -> bool {
+    let (client, surface, bound) = match leave {
+        .KeyboardLeave { client_id, keyboard_obj, surface_obj, .. } =>
+            (client_id, surface_obj, c.worlds[at].seat.keyboards_of(client_id).contains(keyboard_obj))
+        .TextInputLeave { client_id, text_input_obj, surface_obj } =>
+            (client_id, surface_obj, c.worlds[at].seat.text_inputs.any({ t => t.client_id == client_id && t.obj == text_input_obj }))
+        _ => return false
+    }
+    bound && c.recs.values_view().any({ rec => rec.client.raw == client && rec.surface_obj == surface })
+}
+
+/// Takes the keyboard and text-input focus, real or leased, from a surface that is still there. A frozen client
+/// is told when its World thaws.
+priv fn Compositor.leave_surface(mut c: Compositor, at: u64, surface: SurfaceId) needs { SocketIo } {
+    let actions: Vec<SeatAction> = []
+    c.worlds[at].seat.leave_surface(surface.raw, mut actions)
+    c.send_leaves(at, move actions)
+}
+
+priv fn Compositor.send_leaves(mut c: Compositor, at: u64, move actions: Vec<SeatAction>) needs { SocketIo } {
+    if c.worlds[at].suspended {
+        c.worlds[at].deferred_leaves.append_move(move actions)
+    } else {
+        c.send_actions(actions)
+    }
 }
 
 /// The outputs of the World. Surfaces default to the first non-capture output.
@@ -1777,12 +1816,13 @@ pub fn Compositor.lease_enter(mut c: Compositor, surface: SurfaceId) -> LeaseEnt
     .Entered
 }
 
+/// Ends the lease of `surface`, if it has one. In a frozen World the client is told when it thaws.
 pub fn Compositor.lease_leave(mut c: Compositor, surface: SurfaceId) needs { SocketIo } {
     let .Some(rec) = c.recs.lookup(surface.raw) else { return }
     let .Some(at) = c.home(rec.client) else { return }
     let actions: Vec<SeatAction> = []
     c.worlds[at].seat.lease_unfocus(rec.client.raw, surface.raw, rec.surface_obj, mut actions)
-    c.send_actions(actions)
+    c.send_leaves(at, move actions)
 }
 
 pub fn Compositor.lease_has_text_input(c: Compositor, surface: SurfaceId) -> bool {
@@ -3219,6 +3259,8 @@ priv fn Compositor.after_commit(mut c: Compositor, surface: SurfaceId, move outc
     }
     if outcome.unmapped {
         let _ = c.release_commit_gate(surface)
+        // Whatever its role: only windows are refocused below.
+        c.lease_leave(surface)
         c.put_rec(SurfaceRec { announced: false, output: 0, ..rec })
         if rec.announced {
             out.push(.WindowUnmapped { surface, client: rec.client })
@@ -3250,7 +3292,18 @@ priv fn Compositor.announce_window(mut c: Compositor, rec: SurfaceRec, mut out: 
     }
 }
 
+/// Gives a window the focus of its client. In a frozen World the client only loses the focus it had, and
+/// [[Compositor.restore_focus]] follows when the World thaws.
 priv fn Compositor.focus_window(mut c: Compositor, rec: SurfaceRec) needs { SocketIo } {
+    let .Some(at) = c.home(rec.client) else { return }
+    if c.worlds[at].suspended {
+        if seat_wire_focus(c.worlds[at].seat, rec.client.raw) is .Some(old) {
+            if old.surface_id == rec.surface.raw { return }
+            c.leave_surface(at, SurfaceId { raw: old.surface_id })
+        }
+        c.worlds[at].deferred_focus = true
+        return
+    }
     c.with_seat(rec.client) { mut seat, mut out => seat.focus_keyboard(rec.client.raw, rec.surface.raw, rec.surface_obj, mut out) }
 }
 
@@ -3259,7 +3312,11 @@ priv fn Compositor.refocus(mut c: Compositor, gone: SurfaceRec) needs { SocketIo
     let heir: Option<SurfaceRec> = if c.spoofs_focus(gone.client) { c.newest_window(gone.client, .Some(gone.surface)) } else { .None }
     match heir {
         .Some(rec) => c.focus_window(rec)
-        .None => c.with_seat(gone.client) { mut seat, mut _out => seat.remove_surface(gone.surface.raw) }
+        .None => {
+            // A destroyed surface has no focus left here, so nothing names it.
+            if c.home(gone.client) is .Some(at) { c.leave_surface(at, gone.surface) }
+            c.with_seat(gone.client) { mut seat, mut _out => seat.remove_surface(gone.surface.raw) }
+        }
     }
 }
 
@@ -3867,6 +3924,12 @@ priv fn Compositor.renew_surface(mut c: Compositor, rec: SurfaceRec, mut out: Ve
                 apply_extra(mut c.surfaces.surfaces[i], h.change.extra)
             }
         }
+    }
+    // The `wl_surface` lives on, so the client is told that the focus left it. A layer's own focus ends in retire_surface.
+    if rec.role == .Layer {
+        c.lease_leave(rec.surface)
+    } else if c.home(rec.client) is .Some(at) {
+        c.leave_surface(at, rec.surface)
     }
     c.retire_surface(rec.surface, mut out)
     if c.desktop.objects.contains(rec.slot) {
