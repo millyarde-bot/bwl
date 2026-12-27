@@ -373,6 +373,10 @@ test "desktop: a layer surface is configured, reserves its room, maps, adopts po
         assert events.contains(.UsableAreaChanged { world: HUMAN, output: 1, usable }) && events.contains(.ShellDamaged { surface: bar })
         assert c.usable_area(HUMAN, 1) == .Some(usable) && c.layer_surfaces(HUMAN)[0].rect.height == 32 && c.layer_surfaces(AGENT_A).is_empty()
         assert mapped_in(seen).is_empty() && c.windows().is_empty()
+        assert (try c.capture_window(bar, false)).is_err()
+        let bar_cap = c.capture_surface(bar, false)?
+        assert bar_cap.canvas.width == 8 && bar_cap.canvas.height == 4
+        assert bar_cap.canvas.rgba[0] == 0 && bar_cap.canvas.rgba[1] == 0 && bar_cap.canvas.rgba[2] == 255 && bar_cap.canvas.rgba[3] == 255
         // It asked for the keyboard, and takes input like a window.
         assert peer_arg(h, PEER_KEYBOARD, bwl.proto.wayland.WL_KEYBOARD_EVT_ENTER, 1)? == 40
         c.inject_pointer_move(bar, 1, Fixed.from_int(1), Fixed.from_int(1))?

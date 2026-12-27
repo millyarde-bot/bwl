@@ -1408,8 +1408,19 @@ pub fn Compositor.window_snapshot(c: Compositor, surface: SurfaceId) -> Option<W
 /// surface's, and never positive.
 pub fn Compositor.capture_window(c: Compositor, surface: SurfaceId, include_popups: bool) -> CapturedWindow
     needs { ScmSys, DmabufBackend } fails { CompositorError } {
+    c.capture_items(surface, include_popups, true)?
+}
+
+/// Captures any committed surface tree (toplevel, layer-shell, or session-lock) as RGBA8 pixels.
+pub fn Compositor.capture_surface(c: Compositor, surface: SurfaceId, include_popups: bool) -> CapturedWindow
+    needs { ScmSys, DmabufBackend } fails { CompositorError } {
+    c.capture_items(surface, include_popups, false)?
+}
+
+priv fn Compositor.capture_items(c: Compositor, surface: SurfaceId, include_popups: bool, require_toplevel: bool) -> CapturedWindow
+    needs { ScmSys, DmabufBackend } fails { CompositorError } {
     let .Some(rec) = c.recs.lookup(surface.raw) else { fail .WindowNotFound { surface } }
-    let (items, bounds) = c.window_items(surface, include_popups)?
+    let (items, bounds) = c.surface_items(surface, include_popups, require_toplevel)?
     let WindowBounds { origin_x, origin_y, width, height } = bounds
     try {
         // Checked before moving the layers: within the limit, no moved coordinate can overflow.
@@ -1501,8 +1512,13 @@ priv struct WindowItem {
 /// `buffer` is its [[BufferRef]], which for a dmabuf the store does not know.
 priv fn Compositor.window_items(c: Compositor, surface: SurfaceId, include_popups: bool) -> (Vec<WindowItem>, WindowBounds)
     fails { CompositorError } {
+    c.surface_items(surface, include_popups, true)?
+}
+
+priv fn Compositor.surface_items(c: Compositor, surface: SurfaceId, include_popups: bool, require_toplevel: bool) -> (Vec<WindowItem>, WindowBounds)
+    fails { CompositorError } {
     let .Some(state) = c.surfaces.get_view(surface) else { fail .WindowNotFound { surface } }
-    if state.toplevel is .None { fail .WindowNotFound { surface } }
+    if require_toplevel && state.toplevel is .None { fail .WindowNotFound { surface } }
     let .Some(root) = state.committed_buffer else { fail .NoCommittedBuffer { surface } }
     let .Some((root_w, root_h)) = c.buffer_size(root) else { fail .NoCommittedBuffer { surface } }
     let extent = surface_extent(state, root_w, root_h)
