@@ -1,0 +1,339 @@
+/// Wire-level capture tests, including a real client and fd-backed, padded SHM buffers.
+namespace bwl
+
+priv const SC_WLR: u32 = 120
+priv const SC_SOURCE: u32 = 121
+priv const SC_COPY: u32 = 122
+
+priv fn sc_request(mut c: Compositor) -> ScreencopyRequest fails { std.NotFound } {
+    let events = c.take_desktop_events()
+    let requests = [r for e in events if e is .ScreencopyCopyRequested(r)]
+    assert requests.len() == 1
+    requests.get(0)?
+}
+
+priv fn sc_buffer(p: TestPeer, fd: std.os.Fd, width: i32, height: i32, stride: i32, offset: i32, format: u32)
+    needs { ScmSys } fails { std.os.Errno } {
+    let raw = fd.borrow().raw_fd()
+    peer_send(p) { mut w =>
+        try {
+            bwl.proto.wayland.encode_wl_shm_create_pool(mut w, PEER_SHM, 30, raw, 256)?
+            bwl.proto.wayland.encode_wl_shm_pool_create_buffer(mut w, 30, 31, offset, width, height, stride, format)?
+            bwl.proto.wayland.encode_wl_shm_pool_destroy(mut w, 30)?
+        }
+    }?
+}
+
+priv fn sc_session(p: TestPeer, output: u32) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w =>
+        try {
+            bwl.proto.ext_image_capture_source_v1.encode_ext_output_image_capture_source_manager_v1_create_source(mut w, SC_SOURCE, 40, output)?
+            bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_manager_v1_create_session(mut w, SC_COPY, 41, 40, 1)?
+            bwl.proto.ext_image_capture_source_v1.encode_ext_image_capture_source_v1_destroy(mut w, 40)?
+        }
+    }?
+}
+
+priv fn sc_submit(p: TestPeer, frame: u32) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w =>
+        try {
+            bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_session_v1_create_frame(mut w, 41, frame)?
+            bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_attach_buffer(mut w, frame, 31)?
+            bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_damage_buffer(mut w, frame, 0, 0, 1, 1)?
+            bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_capture(mut w, frame)?
+        }
+    }?
+}
+
+@timeout(ms: 30000)
+test "screencopy: grim writes a PNG from the private compositor" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("sc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        c.apply_output_change(HUMAN, .Updated(OutputDescriptor { width: 4, height: 2, ..screen(1, "human-1") }))?
+        assert std.sys.which("grim", .BinaryOnly).is_some()
+        let child = spawn_client(std.path.parent(short_dir_join(dir, "human"))?, "human", ["grim", "-t", "png", "-"])?
+        defer std.sys.IoChild.abort(move child)
+        let start = std.sys.Clock.now()
+        let status: Option<std.sys.Exit> = .None
+        let served = false
+        while status is .None && std.sys.Clock.now() - start < 10_000_000_000 {
+            c.step(mut poller, .Some(20_000_000), 0, mut seen)?
+            for e in c.take_desktop_events() {
+                if e is .ScreencopyCopyRequested(request) {
+                    assert request.world == HUMAN && request.output == 1
+                    c.complete_screencopy_rgba(request.frame, PixelCanvas.new_solid(4, 2, 255, 0, 0, 255).rgba, 1, 0, [])?
+                    served = true
+                }
+            }
+            status = child.try_wait()?
+        }
+        let png = std.bytes.Bytes.new()
+        while child.read_stdout_within(mut png, 1_000_000_000)? > 0 {}
+        assert served && status is .Some(.Code { code: 0 })
+        let data = png.view_of()
+        assert data.len() > 57
+        let sig: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        for i in 0..sig.len() { assert data[i] == sig[i] }
+        assert data[19] == 4 && data[23] == 2
+        assert data[data.len() - 8] == 73 && data[data.len() - 5] == 68
+    }
+}
+
+@timeout(ms: 30000)
+test "screencopy: wlr and ext preserve padding, convert every format, timestamp, damage and stop" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("sc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        c.apply_output_change(HUMAN, .Updated(OutputDescriptor { width: 4, height: 2, ..screen(1, "human-1") }))?
+        for format in [1u32, 0, bwl.proto.wayland.WL_SHM_FORMAT_ABGR8888, bwl.proto.wayland.WL_SHM_FORMAT_XBGR8888] {
+            let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+            defer peer_close(mut p)
+            let fd = memfd_from_bytes(c"sc", Vec.filled<u8>(256, 91), false)?
+            defer std.sys.Net.close_quiet(move fd)
+            sc_buffer(p, fd, 4, 2, 23, 5, format)?
+            for mode in 0..3 {
+                let frame = 50 + mode.to_u32()
+                if mode == 2 {
+                    sc_session(p, PEER_OUTPUT)?
+                    sc_submit(p, frame)?
+                } else {
+                    peer_send(p) { mut w =>
+                        try {
+                            if mode == 0 {
+                                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output(mut w, SC_WLR, frame, 1, PEER_OUTPUT)?
+                                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_copy(mut w, frame, 31)?
+                            } else {
+                                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output_region(mut w, SC_WLR, frame, 1, PEER_OUTPUT, -1, -2, 6, 8)?
+                                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_copy_with_damage(mut w, frame, 31)?
+                            }
+                        }
+                    }?
+                }
+                peer_turn(mut c, mut poller, mut seen)?
+                let request = sc_request(mut c)?
+                assert request.world == HUMAN && request.output == 1 && request.overlay_cursor && request.with_damage == (mode != 0)
+                assert request.r#region == Rect { x: 0, y: 0, width: 4, height: 2 }
+                assert (try c.complete_screencopy_rgba(request.frame, [], 0, 0, [])).is_err()
+                let damage: Vec<Rect> = if mode == 1 { [Rect { x: 1, y: 0, width: 2, height: 1 }] } else { [] }
+                let rgba = PixelCanvas.new_solid(4, 2, 11, 22, 33, 44).rgba
+                c.complete_screencopy_rgba(request.frame, rgba, 0x1234_5678_89ab_cdef, 987, damage)?
+                c.fail_screencopy(request.frame)
+                peer_turn(mut c, mut poller, mut seen)?
+                assert peer_read(mut p)?
+                let bytes = Vec.filled<u8>(256, 0)
+                scm_pread_exact(fd.borrow().raw_fd(), mut bytes.slice_mut(0, 256), 0)?
+                let expected = Vec.filled<u8>(256, 91)
+                for y in 0..2 {
+                    for x in 0..4 {
+                        let i = 5 + y * 23 + x * 4
+                        expected[i] = if format > 1 { 11 } else { 33 }
+                        expected[i + 1] = 22
+                        expected[i + 2] = if format > 1 { 33 } else { 11 }
+                        expected[i + 3] = if format == 1 || format == bwl.proto.wayland.WL_SHM_FORMAT_XBGR8888 { 255 } else { 44 }
+                    }
+                }
+                assert bytes == expected
+                assert peer_arg(p, frame, 2, 0)? == 0x1234_5678 && peer_arg(p, frame, 2, 1)? == 0x89ab_cdef && peer_arg(p, frame, 2, 2)? == 987
+                if mode == 2 {
+                    assert peer_count(p, 41, 1) == 3 && peer_count(p, 41, 4) == 1 && peer_arg(p, 41, 0, 0)? == 4
+                    assert peer_arg(p, frame, 0, 0)? == 0 && peer_arg(p, frame, 1, 2)? == 4 && peer_count(p, frame, 3) == 1
+                    peer_send(p) { mut w => try bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_destroy(mut w, frame) }?
+                    sc_submit(p, 53)?
+                    peer_turn(mut c, mut poller, mut seen)?
+                    let pending = sc_request(mut c)?
+                    c.fail_screencopy(pending.frame)
+                    peer_turn(mut c, mut poller, mut seen)?
+                    assert peer_read(mut p)? && peer_arg(p, 53, 4, 0)? == 1
+                    c.apply_output_change(HUMAN, .Removed(1))?
+                    peer_turn(mut c, mut poller, mut seen)?
+                    assert peer_read(mut p)? && peer_count(p, 41, 5) == 1
+                    c.apply_output_change(HUMAN, .Added(OutputDescriptor { width: 4, height: 2, ..screen(1, "human-1") }))?
+                } else {
+                    assert peer_count(p, frame, 0) == 3 && peer_count(p, frame, 6) == 1 && peer_arg(p, frame, 1, 0)? == 0
+                    assert peer_count(p, frame, 4) == mode
+                    if mode == 1 { assert peer_arg(p, frame, 4, 0)? == 1 && peer_arg(p, frame, 4, 2)? == 2 }
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "screencopy: invalid buffers and duplicate requests terminate only the offender" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("sc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        c.apply_output_change(HUMAN, .Updated(OutputDescriptor { width: 4, height: 2, ..screen(1, "human-1") }))?
+        for mode in 0..10 {
+            let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+            defer peer_close(mut p)
+            let fd = memfd_alloc_bytes(c"sc", 256)?
+            defer std.sys.Net.close_quiet(move fd)
+            if mode == 2 {
+                peer_send(p) { mut w => try bwl.proto.single_pixel_buffer_v1.encode_wp_single_pixel_buffer_manager_v1_create_u32_rgba_buffer(mut w, D_PIXEL, 31, 0, 0, 0, 0) }?
+            } else {
+                sc_buffer(p, fd, if mode == 1 { 3 } else { 4 }, 2, 16, if mode == 3 { 240 } else { 0 }, if mode == 4 { 99 } else { 1 })?
+            }
+            if mode < 6 {
+                if mode != 3 && mode != 4 {
+                    peer_send(p) { mut w =>
+                        try {
+                            bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output(mut w, SC_WLR, 42, 0, PEER_OUTPUT)?
+                            bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_copy(mut w, 42, if mode == 5 { 99 } else { 31 })?
+                            if mode == 0 { bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_copy_with_damage(mut w, 42, 31)? }
+                        }
+                    }?
+                }
+            } else {
+                sc_session(p, PEER_OUTPUT)?
+                if mode == 6 {
+                    sc_submit(p, 42)?
+                    peer_send(p) { mut w => try bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_capture(mut w, 42) }?
+                } else {
+                    peer_send(p) { mut w =>
+                        try {
+                            bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_session_v1_create_frame(mut w, 41, 42)?
+                            if mode == 7 { bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_capture(mut w, 42)? }
+                            if mode == 8 { bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_damage_buffer(mut w, 42, -1, 0, 4, 2)? }
+                            if mode == 9 { bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_session_v1_create_frame(mut w, 41, 43)? }
+                        }
+                    }?
+                }
+            }
+            peer_turn(mut c, mut poller, mut seen)?
+            let (obj, code): (u32, u32) = match mode {
+                0 => (42, 0)
+                3 => (30, bwl.proto.wayland.WL_SHM_ERROR_INVALID_STRIDE)
+                4 => (30, bwl.proto.wayland.WL_SHM_ERROR_INVALID_FORMAT)
+                6 => (42, 3)
+                8 => (42, 2)
+                9 => (41, 1)
+                _ => (42, 1)
+            }
+            assert_ended(mut p, obj, code)?
+            assert c.desktop.captures.is_empty() && c.desktop.sessions.is_empty() && c.shm.pools.is_empty()
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "screencopy: foreign wire output, stale output and empty region cannot capture another World" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("sc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        c.apply_output_change(HUMAN, .Updated(OutputDescriptor { width: 4, height: 2, ..screen(1, "human-1") }))?
+        let a = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut a)
+        bind_as(a, first_output(c, AGENT_A), "wl_output", 4, 88)?
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        sc_session(p, 88)?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output(mut w, SC_WLR, 42, 0, 88)?
+                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output_region(mut w, SC_WLR, 43, 0, PEER_OUTPUT, std.i32.MAX, 0, 8, 1)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_count(p, 41, 5) == 1 && peer_count(p, 42, 3) == 1 && peer_count(p, 43, 3) == 1
+        sc_session(a, 88)?
+        peer_turn(mut c, mut poller, mut seen)?
+        c.rehome_client(ClientId { raw: 1 }, AGENT_B)?
+        peer_send(a) { mut w => try bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output(mut w, SC_WLR, 42, 0, 88) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && peer_count(a, 41, 5) == 1 && peer_count(a, 42, 3) == 1
+        assert c.desktop.captures.is_empty() && c.desktop.sessions.is_empty()
+    }
+}
+
+@timeout(ms: 60000)
+test "screencopy property: clipped requests survive padding and cancellation interleavings" (seed: u64) {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("sc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        c.apply_output_change(HUMAN, .Updated(OutputDescriptor { width: 4, height: 2, ..screen(1, "human-1") }))?
+        let rng = std.rand.seeded(seed)
+        let formats: Vec<u32> = [0, 1, bwl.proto.wayland.WL_SHM_FORMAT_ABGR8888, bwl.proto.wayland.WL_SHM_FORMAT_XBGR8888]
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        let fd = memfd_from_bytes(c"sc", Vec.filled<u8>(256, 91), false)?
+        defer std.sys.Net.close_quiet(move fd)
+        let x = rng.below(8).to_i32() - 4
+        let y = rng.below(4).to_i32() - 2
+        let w = 5 + rng.below(5).to_i32()
+        let h = 3 + rng.below(4).to_i32()
+        let width = std.num.min(x + w, 4) - std.num.max(x, 0)
+        let height = std.num.min(y + h, 2) - std.num.max(y, 0)
+        let stride = width * 4 + rng.below(12).to_i32()
+        let offset = rng.below(50).to_i32()
+        sc_buffer(p, fd, width, height, stride, offset, formats[rng.below(4)])?
+        peer_send(p) { mut wr =>
+            try {
+                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output_region(mut wr, SC_WLR, 42, 0, PEER_OUTPUT, x, y, w, h)?
+                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_copy_with_damage(mut wr, 42, 31)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        let r = sc_request(mut c)?
+        assert r.r#region == Rect { x: std.num.max(x, 0), y: std.num.max(y, 0), width, height }
+        let mode = rng.below(5)
+        if mode == 0 { peer_close(mut p) }
+        if mode == 1 { peer_send(p) { mut wr => try bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_destroy(mut wr, 42) }? }
+        if mode == 2 { c.fail_screencopy(r.frame) }
+        if mode == 3 { c.apply_output_change(HUMAN, .Removed(1))? }
+        peer_turn(mut c, mut poller, mut seen)?
+        c.complete_screencopy_rgba(r.frame, Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 7), 2, 1, [])?
+        peer_turn(mut c, mut poller, mut seen)?
+        if mode != 0 {
+            assert peer_read(mut p)?
+            if mode == 4 { assert peer_count(p, 42, 2) == 1 && peer_arg(p, 42, 4, 2)? == width.to_u32() }
+            else { assert peer_count(p, 42, 3) == (if mode == 1 { 0 } else { 1 }) }
+            peer_close(mut p)
+        }
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.desktop.captures.is_empty() && c.desktop.sessions.is_empty() && c.shm.pools.is_empty() && c.buffers.is_empty()
+        let bytes = Vec.filled<u8>(256, 0)
+        scm_pread_exact(fd.borrow().raw_fd(), mut bytes.slice_mut(0, 256), 0)?
+        if mode == 4 { assert bytes[offset.to_u64()] == 7 } else { assert bytes == Vec.filled<u8>(256, 91) }
+    }
+}
