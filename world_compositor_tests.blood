@@ -898,6 +898,16 @@ test "worlds: a moved client hears nothing more of the outputs of the World it l
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut mate)?
         assert output_news(mate).0 == 0 && output_news(mate).1 == 0
+        // One whose output went before the client moves does not stay behind either.
+        bind_as(mate, first_output(c, AGENT_A), "wl_output", OUTPUT_VERSION, 90)?
+        peer_send(mate) { mut w => try bwl.proto.xdg_output_v1.encode_zxdg_output_manager_v1_get_xdg_output(mut w, D_XDG_OUTPUT, 91, 90) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        c.apply_output_change(AGENT_A, .Removed(1))?
+        assert c.outputs.len() == 1 && c.desktop.xdg_outputs.len() == 1
+        c.rehome_client(ClientId { raw: 2 }, AGENT_B)?
+        assert c.outputs.is_empty() && c.desktop.xdg_outputs.is_empty()
+        peer_turn(mut c, mut poller, mut seen)?
+        assert still_open(mut mate)?
     }
 }
 
@@ -1173,8 +1183,8 @@ test "worlds: a dmabuf too small for its image, or with rows too short, is refus
         let seen: Vec<CompositorEvent> = []
         let p = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
         defer peer_close(mut p)
-        // Of 2 by 2 pixels, by stride and file length in words: exact, exact with padding, one row short, short rows.
-        let cases: Vec<(u32, u64, bool)> = [(8, 4, true), (16, 6, true), (8, 3, false), (16, 5, false), (4, 4, false)]
+        // Of 2 by 2 pixels, by stride and file length in words: exact, exact with padding, one row short, short rows, an empty file.
+        let cases: Vec<(u32, u64, bool)> = [(8, 4, true), (16, 6, true), (8, 3, false), (16, 5, false), (4, 4, false), (8, 0, false)]
         for i in 0..cases.len() {
             let (stride, length, good) = cases[i]
             let params = 200 + i.to_u32()
@@ -1308,7 +1318,8 @@ xdg_toplevel 2 s
 xdg_toplevel 3 s
 xdg_toplevel 4 o:wl_seat u i i
 xdg_toplevel 5 o:wl_seat u
-xdg_toplevel 6 o:wl_seat u u
+xdg_toplevel 6 o:wl_seat u z
+xdg_toplevel 6? o:wl_seat u u
 xdg_toplevel 7 m m
 xdg_toplevel 8 d d
 xdg_toplevel 8? i i
@@ -1316,7 +1327,7 @@ xdg_toplevel 9 -
 xdg_toplevel 11 O:wl_output
 xdg_toplevel 13 -
 xdg_popup 0?! -
-xdg_popup 1 o:wl_seat u
+xdg_popup 1? o:wl_seat u
 xdg_popup 2 o:xdg_positioner u
 wp_viewporter 1? n:wp_viewport o:wl_surface
 wp_viewport 0! -

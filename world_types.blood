@@ -250,13 +250,27 @@ pub enum BufferDescError {
     OutOfBounds
 }
 
-priv fn min_plane_row_bytes(fourcc: u32, width: u32) -> u64 {
-    // 32-bit 4 bpp single-plane formats (XR24, AR24, XB24, AB24, AB30, XB30).
-    if fourcc == 0x34325258 || fourcc == 0x34325241 || fourcc == 0x34324258 || fourcc == 0x34324241 || fourcc == 0x30334241 || fourcc == 0x30334258 {
-        width.to_u64() * 4
-    } else {
-        width.to_u64()
+priv fn min_plane_row_bytes(fourcc: u32, width: u32) -> Option<u64> {
+    let bpp: u64 = match fourcc {
+        // 64-bit FP16 HDR (AB4H, XB4H, AR4H, XR4H).
+        0x48344241 | 0x48344258 | 0x48345241 | 0x48345258 => 8,
+        // 32-bit 8-bpc & 10-bpc packed RGB/ARGB/RGBA/BGRA formats.
+        0x34325258 | 0x34325241 | 0x34324258 | 0x34324241 |
+        0x34325852 | 0x34324152 | 0x34325842 | 0x34324142 |
+        0x30335258 | 0x30335241 | 0x30334258 | 0x30334241 |
+        0x30335852 | 0x30334152 | 0x30335842 | 0x30334142 => 4,
+        // 24-bit packed RGB (RG24, BG24).
+        0x34324752 | 0x34324742 => 3,
+        // 16-bit RGB565/555, RG88/GR88, R16, and packed YUV422.
+        0x36314752 | 0x36314742 | 0x35315258 | 0x35315241 |
+        0x35314258 | 0x35314241 | 0x38384752 | 0x38385247 |
+        0x20363152 | 0x56595559 | 0x55595659 | 0x59565955 | 0x59555956 => 2,
+        // 8-bit R8 and planar/semi-planar YUV luma plane 0 (NV12/NV21/YU12/YV12/NV16/NV61/NV24/NV42).
+        0x20203852 | 0x3231564e | 0x3132564e | 0x32315559 |
+        0x32315659 | 0x3631564e | 0x3136564e | 0x3432564e | 0x3234564e => 1,
+        _ => return .None,
     }
+    .Some(width.to_u64() * bpp)
 }
 
 /// One fstat size per plane. The backend additionally checks format and modifier support.
@@ -264,7 +278,7 @@ pub fn DmaBufDesc.validate(desc: DmaBufDesc, file_sizes: [u64]) fails { BufferDe
     if desc.width == 0 || desc.height == 0 { fail .ZeroSize }
     let n = desc.planes.len()
     if n == 0 || n > MAX_DMABUF_PLANES.to_u64() || file_sizes.len != n { fail .PlaneCount }
-    let min_row = min_plane_row_bytes(desc.fourcc, desc.width)
+    let .Some(min_row) = min_plane_row_bytes(desc.fourcc, desc.width) else { fail .InvalidPlane }
     for i in 0..n {
         let plane = desc.planes[i]
         if plane.fd < 0 || plane.stride.to_u64() < min_row { fail .InvalidPlane }

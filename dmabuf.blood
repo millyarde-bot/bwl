@@ -265,7 +265,8 @@ priv fn straight_channel(c: u8, a: u8) -> u8 {
     std.num.min((c.to_u32() * 255 + alpha / 2) / alpha, 255).to_u8()
 }
 
-/// The `fstat` size of the file behind each plane, or the largest there is where the kernel does not tell.
+/// The `fstat` size of the file behind each plane. A dmabuf tells its real one. What tells none, such as a pipe, an
+/// eventfd or an empty file, counts as empty, and so holds no image.
 priv fn plane_sizes(desc: DmaBufDesc) -> Vec<u64> needs { ScmSys } fails { DmabufError } {
     let sizes: Vec<u64> = []
     for plane in desc.planes {
@@ -273,7 +274,7 @@ priv fn plane_sizes(desc: DmaBufDesc) -> Vec<u64> needs { ScmSys } fails { Dmabu
         let size = if plane.fd < 0 { 0 } else {
             scm_fd_size(plane.fd) catch { std.os.Errno { code } => fail .ImportFailed { detail: "${std.sys.io_of(code, "")}" } }
         }
-        sizes.push(if size == 0 { std.u64.MAX } else { size })
+        sizes.push(size)
     }
     sizes
 }

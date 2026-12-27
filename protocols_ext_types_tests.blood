@@ -222,3 +222,401 @@ test "presentation resolves only callbacks for the given commit, in order, exact
     assert q.resolve(b, 9, .Discarded) == [PresentationEvent { feedback_obj: 2, result: .Discarded }]
     assert q.discard_surface(b).is_empty()
 }
+
+// Properties: random runs against the plainest model of what each state machine is for.
+
+test "property: an activation token opens its own World, once and in time, whatever was tried before" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let store = ActivationTokenStore {}
+    let model: Map<u64, (u64, u64)> = Map.new()
+    let now: u64 = 0
+    for i in 0..300u64 {
+        now += rng.below(4)
+        let world = rng.below(3)
+        let name = rng.below(8)
+        if rng.below(2) == 0 {
+            let life = rng.below(12)
+            let held = model.lookup(name) is .Some(old) && old.1 > now
+            let minted = store.mint(WorldId { raw: world }, "t$name", now, now + life)
+            assert minted == (life > 0 && !held)
+            if minted { model.insert(name, (world, now + life)) }
+        } else {
+            let good = model.remove(name) is .Some(grant) && grant.0 == world && grant.1 > now
+            assert store.consume("t$name", WorldId { raw: world }, now) == good
+            assert !store.consume("t$name", WorldId { raw: world }, now)
+        }
+        assert store.grants.len() <= 8 && i < 300
+    }
+}
+
+test "property: only its owner opens a session lock, and nothing but an unlock or a recovery follows its death" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let s: SessionLockState = .Unlocked
+    // 0 unlocked, 1 locking, 2 locked, 3 orphaned.
+    let (phase, owner): (u64, u64) = (0, 0)
+    let shown: Vec<LockSurface> = []
+    for _ in 0..400 {
+        let who = rng.below(3)
+        let client = ClientId { raw: who }
+        let mine = (phase == 1 || phase == 2) && who == owner
+        match rng.below(6) {
+            0 => {
+                assert s.begin(client) == (phase == 0)
+                if phase == 0 {
+                    phase = 1
+                    owner = who
+                }
+            }
+            1 => {
+                assert s.confirm(client) == (mine && phase == 1)
+                if mine { phase = 2 }
+            }
+            2 => {
+                assert s.unlock(client) == (mine && phase == 2)
+                if mine && phase == 2 { phase = 0 }
+            }
+            3 => {
+                s.disconnect(client)
+                if mine { phase = 3 }
+            }
+            4 => {
+                assert s.recover(client) == (phase == 3)
+                if phase == 3 {
+                    phase = 1
+                    owner = who
+                }
+            }
+            _ => {
+                let item = LockSurface { output: rng.below(3).to_u32(), surface: SurfaceId { raw: rng.below(5) } }
+                let free = !shown.any({ l => l.output == item.output || l.surface == item.surface })
+                assert s.add_surface(client, item) == (mine && free)
+                if mine && free { shown.push(item) }
+            }
+        }
+        if phase == 0 || phase == 3 { shown.clear() }
+        match s {
+            .Unlocked => { assert phase == 0 }
+            .Locking { client: c, lock_surfaces } => { assert phase == 1 && c.raw == owner && lock_surfaces == shown }
+            .Locked { client: c, lock_surfaces } => { assert phase == 2 && c.raw == owner && lock_surfaces == shown }
+            .Finished => { assert phase == 3 }
+        }
+    }
+}
+
+test "property: a constraint is active exactly while its surface has the focus, and a one-shot one only the first time" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let surface = SurfaceId { raw: 1 }
+    for persistent in [true, false] {
+        let state = PointerConstraintState { surface, seat: 0, kind: if rng.below(2) == 0 { .Locked } else { .Confined }, persistent }
+        let (rises, falls): (u64, u64) = (0, 0)
+        for _ in 0..100 {
+            let focus: Option<SurfaceId> = if rng.below(3) == 0 { .None } else { .Some(SurfaceId { raw: rng.below(2) + 1 }) }
+            let next = state.on_focus_change(focus)
+            if next.active && !state.active { rises += 1 }
+            if state.active && !next.active { falls += 1 }
+            assert next.active == (focus == .Some(surface) && (persistent || falls == 0))
+            assert next.exhausted == (!persistent && falls > 0) && (next.kind, next.surface) == (state.kind, state.surface)
+            state = next
+        }
+        assert rises - falls == if state.active { 1 } else { 0 }
+        assert persistent || rises <= 1
+    }
+}
+
+test "property: what a constraint and a surface share is every point of both and no other, once" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let areas: Vec<InputRegion> = []
+    for _ in 0..2 {
+        let ops: Vec<RegionOp> = []
+        for _ in 0..rng.below(8) {
+            let rect = Rect { x: rng.below(16).to_i32() - 4, y: rng.below(16).to_i32() - 4, width: rng.below(12).to_i32() - 1, height: rng.below(12).to_i32() - 1 }
+            ops.push(RegionOp { add: rng.below(3) != 0, rect })
+        }
+        areas.push(if rng.below(4) == 0 { .Infinite } else { .Ops(move ops) })
+    }
+    let extent = SurfaceExtent { width: rng.below(11).to_u32(), height: rng.below(11).to_u32() }
+    for limit in [1000u64, 2] {
+        let rects = shared_rects(areas[0], areas[1], extent, limit)
+        assert rects.len() <= limit
+        for y in -5..14i32 {
+            for x in -5..14i32 {
+                let hits = rects.count({ r => x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height })
+                let (fx, fy) = (Fixed.from_int(x), Fixed.from_int(y))
+                let on = x >= 0 && y >= 0 && x < extent.width.to_i32() && y < extent.height.to_i32()
+                let both = on && areas[0].contains(fx, fy) && areas[1].contains(fx, fy)
+                assert hits <= 1 && (hits == 0 || both) && (limit == 2 || (hits == 1) == both)
+            }
+        }
+    }
+    let huge = SurfaceExtent { width: std.u32.MAX, height: std.u32.MAX }
+    assert shared_rects(.Infinite, .Infinite, huge, 9) == [Rect { x: 0, y: 0, width: std.i32.MAX, height: std.i32.MAX }]
+}
+
+test "property: an idle timer agrees with one that counts every millisecond, inhibited or not" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for input_only in [true, false] {
+        let limit = rng.below(40)
+        let state = IdleState { timeout_ms: limit.to_u32(), input_only, last_ms: 0 }
+        let (now, counted): (u64, u64) = (0, 0)
+        let (inhibitors, idle): (u32, bool) = (0, false)
+        for _ in 0..200 {
+            let step = rng.below(25)
+            for _ in 0..step {
+                if input_only || inhibitors == 0 { counted += 1 }
+            }
+            now += step
+            inhibitors = if rng.below(3) == 0 { rng.below(3).to_u32() } else { inhibitors }
+            let active = rng.below(6) == 0
+            if active { counted = 0 }
+            let after = !active && counted >= limit && (input_only || inhibitors == 0)
+            let expected: IdleEvent = if after == idle { .None } else if after { .Idled } else { .Resumed }
+            assert state.update(now, inhibitors, active) == expected && state.idle == after
+            idle = after
+        }
+    }
+}
+
+test "property: shortcut inhibitors are a set of surfaces and seats" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let keys = KeyboardShortcutsInhibitState {}
+    let model: Set<u64> = Set.new()
+    for _ in 0..300 {
+        let (surface, seat) = (rng.below(4), rng.below(2))
+        let id = SurfaceId { raw: surface }
+        match rng.below(12) {
+            0 => {
+                keys.session_lock()
+                model.clear()
+            }
+            1 => {
+                keys.unmap(id)
+                for s in 0..2u64 { model.remove(surface * 2 + s) }
+            }
+            2 | 3 | 4 | 5 => {
+                keys.release(id, seat.to_u32())
+                model.remove(surface * 2 + seat)
+            }
+            _ => { assert keys.inhibit(id, seat.to_u32()) == model.insert(surface * 2 + seat) }
+        }
+        for k in 0..8u64 { assert keys.inhibited(SurfaceId { raw: k / 2 }, (k % 2).to_u32()) == model.contains(k) }
+    }
+}
+
+test "property: a primary selection is the last one its own World set and its owner kept" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let home = WorldId { raw: 1 }
+    let state = PrimarySelectionState.new(home)
+    let held: Option<SelectionSource> = .None
+    for i in 0..200u32 {
+        let world = WorldId { raw: rng.below(2) + 1 }
+        let client = rng.below(3)
+        if rng.below(3) == 0 {
+            state.disconnect(world, ClientId { raw: client })
+            if world == home && held is .Some(s) && s.client_id == client { held = .None }
+        } else {
+            let next: Option<SelectionSource> = if rng.below(4) == 0 { .None } else { .Some(SelectionSource { client_id: client, source_obj: i, mime_types: ["t"] }) }
+            let old = state.replace(world, next.clone())
+            assert old == if world == home { held.clone() } else { Option<SelectionSource>.None }
+            if world == home { held = move next }
+        }
+        assert state.selection(home) == held && state.selection(WorldId { raw: 2 }).is_none()
+    }
+}
+
+test "property: a drag drops only what its target accepted, and ends once, with its toplevel" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let client = ClientId { raw: 1 }
+    let kinds: Vec<DragAction> = [.None, .Copy, .Move, .Ask]
+    for _ in 0..40 {
+        let sourced = rng.below(4) != 0
+        let drag = DragSessionState { client, source: SurfaceId { raw: 9 }, source_obj: if sourced { .Some(5) } else { .None }, offered_mimes: ["a", "b"], actions: [.Copy, .Ask] }
+        let ended = false
+        for _ in 0..30 {
+            let before = drag.clone()
+            let target = SurfaceId { raw: rng.below(3) }
+            let action = kinds[rng.below(4)]
+            match rng.below(9) {
+                0 | 1 | 2 => { assert drag.enter(target, ClientId { raw: rng.below(2) + 1 }) == (drag.target == .Some(target) && before.phase == .Dragging) }
+                3 | 4 => {
+                    let mime: Option<str> = if rng.below(4) == 0 { .None } else { .Some(["a", "b", "c"][rng.below(3)].clone()) }
+                    let known = mime is .None | .Some("a") | .Some("b")
+                    let able = action is .None | .Copy | .Ask
+                    assert drag.accept(target, mime.clone(), action) == (before.phase == .Dragging && before.target == .Some(target) && sourced && known && able)
+                }
+                5 => drag.unmap(target)
+                6 => { assert drag.attach(DraggedToplevel { surface: target, x_offset: 0, y_offset: 0 }) == (before.phase == .Dragging && sourced && before.toplevel.is_none()) }
+                7 => if rng.below(4) == 0 {
+                    let agreed = before.target.is_some() && (!sourced || (before.accepted_mime.is_some() && before.action != .None))
+                    assert drag.perform_drop() == (before.phase == .Dragging && agreed)
+                }
+                _ => { assert drag.finish(target, action) == (before.phase == .Dropped && drag.phase == .Finished) }
+            }
+            // No phase but the first is left for one before it.
+            assert !ended || drag == before
+            ended = drag.phase is .Finished | .Cancelled
+            assert drag.toplevel.is_none() || sourced
+            assert drag.accepted_mime.is_none() || drag.target.is_some()
+            assert drag.action != .None || drag.phase != .Dropped
+        }
+    }
+}
+
+test "property: every feedback object is answered once, with the fate of its own commit" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let queue = PresentationFeedbackQueue {}
+    let waiting: Vec<(u64, u64, u32)> = []
+    for obj in 0..300u32 {
+        let (surface, seq) = (rng.below(3), rng.below(4))
+        if rng.below(3) != 0 {
+            queue.request(SurfaceId { raw: surface }, seq, obj)
+            waiting.push((surface, seq, obj))
+            continue
+        }
+        let gone = rng.below(4) == 0
+        let answers = if gone { queue.discard_surface(SurfaceId { raw: surface }) } else { queue.resolve(SurfaceId { raw: surface }, seq, .Discarded) }
+        assert [a.feedback_obj for a in answers] == [w.2 for w in waiting if w.0 == surface && (gone || w.1 == seq)]
+        waiting.retain({ w => w.0 != surface || (!gone && w.1 != seq) })
+        assert queue.pending.len() == waiting.len()
+    }
+}
+
+test "property: a synchronized commit takes a buffer and both points of its client, in order, and uses them up" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let client = ClientId { raw: 1 }
+    let state = SurfaceSyncState { client }
+    let (acquire, release): (Option<(u32, u64)>, Option<(u32, u64)>) = (.None, .None)
+    for seq in 0..300u64 {
+        let id = rng.below(2).to_u32() + 1
+        let owner = ClientId { raw: if rng.below(8) == 0 { 2 } else { 1 } }
+        let timeline = SyncTimelineState { client: owner, timeline_id: id, drm_syncobj_fd: 3 }
+        let point = rng.below(5)
+        let valid = owner == client && point > 0
+        match rng.below(3) {
+            0 => {
+                assert (try state.set_acquire(timeline, point)).is_ok() == valid
+                if valid { acquire = .Some((id, point)) }
+            }
+            1 => {
+                assert (try state.set_release(timeline, point)).is_ok() == valid
+                if valid { release = .Some((id, point)) }
+            }
+            _ => {
+                let with: SyncAttachment = [SyncAttachment.None, .Unsupported, .Supported, .Supported][rng.below(4)]
+                let paired = acquire is .Some(a) && release is .Some(r) && (a.0 != r.0 || a.1 < r.1)
+                let good = if with == .None { acquire.is_none() && release.is_none() } else { with == .Supported && paired }
+                let done = try state.commit(SurfaceId { raw: 1 }, seq, with)
+                assert done.is_ok() == good
+                if good {
+                    acquire = .None
+                    release = .None
+                }
+            }
+        }
+        assert state.acquire_point.is_some() == acquire.is_some() && state.release_point.is_some() == release.is_some()
+    }
+}
+
+test "property: whole scales round up and logical sizes down, and both follow the scale one way" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let output = OutputDescriptor { id: 1, name: "o", width: rng.below(9000).to_u32() + 1, height: std.i32.MAX.to_u32() }
+    let (last_whole, last_size): (i32, (i32, i32)) = (1, (std.i32.MAX, std.i32.MAX))
+    for scale in 1..=MAX_SCALE_X120 {
+        if scale % 7 != 0 && scale % 120 != 0 { continue }
+        output.scale_x120 = scale
+        let whole = whole_scale(output)
+        let size = logical_size(output)
+        assert whole.to_u32() * 120 >= scale && (whole.to_u32() - 1) * 120 < scale
+        let drawn = size.0.to_u64() * scale.to_u64()
+        assert drawn <= output.width.to_u64() * 120 && drawn + scale.to_u64() > output.width.to_u64() * 120
+        assert whole >= last_whole && size.0 <= last_size.0 && size.1 <= last_size.1 && size.1 >= 0
+        last_whole = whole
+        last_size = size
+    }
+}
+
+test "property: tearing, alpha, transform, opaque region and offset show with the commit and not before" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let table = SurfaceTable.new()
+    let id = table.create_surface(1, 1)
+    let (now, next): ((bool, u32, u32), (bool, u32, u32)) = ((false, std.u32.MAX, 0), (false, std.u32.MAX, 0))
+    let (at, by): ((i32, i32), (i32, i32)) = ((0, 0), (0, 0))
+    let (opaque, wanted): (Vec<RegionOp>, Vec<RegionOp>) = ([], [])
+    for _ in 0..200 {
+        match rng.below(6) {
+            0 => {
+                next.0 = rng.below(2) == 0
+                table.set_tearing(id, next.0)?
+            }
+            1 => {
+                next.1 = (rng.next() & 0xffff_ffff).to_u32()
+                table.set_alpha_multiplier(id, next.1)?
+            }
+            2 => {
+                next.2 = rng.below(8).to_u32()
+                table.set_buffer_transform(id, next.2)?
+            }
+            3 => {
+                by = (rng.below(90).to_i32() - 45, rng.below(90).to_i32() - 45)
+                table.set_offset(id, by.0, by.1)?
+            }
+            4 => {
+                wanted = [RegionOp { add: true, rect: Rect { x: 0, y: 0, width: rng.below(9).to_i32(), height: 1 } }]
+                table.set_opaque_region(id, wanted.clone())?
+            }
+            _ => {
+                let done = table.commit(id)?
+                assert (done.moved_x, done.moved_y) == by
+                at = (at.0 + by.0, at.1 + by.1)
+                by = (0, 0)
+                now = next
+                opaque = wanted.clone()
+            }
+        }
+        let .Some(s) = table.get_view(id) else { fail std.NotFound {} }
+        assert (s.tearing, s.alpha_multiplier, s.buffer_transform) == now && (s.origin_x, s.origin_y) == at && s.opaque_region == opaque
+    }
+}
+
+test "property: a cursor shape has one number, and no other number is one" (seed: u64) {
+    let named = [cursor_shape(raw) for raw in 1..=36u32]
+    for i in 0..36u64 {
+        assert named[i].is_some()
+        for k in 0..i { assert named[k] != named[i] }
+    }
+    let rng = std.rand.seeded(seed)
+    for _ in 0..100 { assert cursor_shape((rng.next() & 0xffff_ffff).to_u32() | 64).is_none() }
+    assert cursor_shape(0).is_none() && cursor_shape(37).is_none()
+}
+
+test "property: the halves of a relative motion's time and of a frame's number make it again" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..200 {
+        let n = rng.next() >> rng.below(64)
+        let (hi, lo) = halves(n)
+        assert (hi.to_u64() << 32 | lo.to_u64()) == n
+    }
+}
+
+test "property: a virtual keyboard's modifiers go with it unless someone set others" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for policy in [FocusPolicy.PerClientSpoofed, .SingleActive] {
+        let seat = SeatState.new(policy)
+        let out: Vec<SeatAction> = []
+        let current: Map<u64, u32> = Map.new()
+        for _ in 0..200 {
+            let client = rng.below(3) + 1
+            let key = if policy == .SingleActive { 0 } else { client }
+            let value = rng.below(4).to_u32()
+            let mods = ModifierState { depressed: value, latched: 0, locked: 0, group: 0 }
+            if rng.below(2) == 0 {
+                seat.send_modifiers(client, mods, mut out)
+                current.insert(key, value)
+            } else {
+                seat.clear_modifiers(client, mods, mut out)
+                if current.lookup(key) == .Some(value) { current.insert(key, 0) }
+            }
+            for k in seat.key_states { assert k.mods.depressed == (current.lookup(k.client_id ?? 0) ?? 0) }
+            assert seat.key_states.len() == current.len()
+        }
+    }
+}

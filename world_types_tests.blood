@@ -289,3 +289,61 @@ test "check_planes leaves the shape of further planes to the backend, but not th
     nv12.planes[1].modifier = 1
     assert (try check_planes(nv12, [24, 24])) == .Err(.InvalidModifier)
 }
+
+test "DmaBufDesc counts the bytes of a pixel of every format it knows, and refuses the rest" {
+    let formats: Vec<(u32, u32)> = [
+        (0x3033_5241, 4), (0x3033_5258, 4), (0x3432_4152, 4), (0x3432_5852, 4), (0x3432_4142, 4), (0x3432_5842, 4),
+        (0x3631_4752, 2), (0x3432_4752, 3), (0x4834_4241, 8),
+    ]
+    for (fourcc, bytes) in formats {
+        let desc = measured_image()
+        desc.fourcc = fourcc
+        let row = 256 * bytes
+        desc.planes[0].stride = row
+        let size = row.to_u64() * 256
+        desc.validate([size])?
+        assert (try desc.validate([size - 1])) == .Err(.OutOfBounds) && (try desc.validate([0])) == .Err(.OutOfBounds)
+        desc.planes[0].stride = row - 1
+        assert (try desc.validate([size])) == .Err(.InvalidPlane)
+    }
+    for fourcc in [0xdead_beefu32, 0, std.u32.MAX] {
+        let desc = measured_image()
+        desc.fourcc = fourcc
+        assert (try desc.validate([std.u64.MAX])) == .Err(.InvalidPlane)
+    }
+}
+
+/// Fails the test when an import reaches it.
+priv layer UnreachedBackend: DmabufBackend {
+    fn main_device() -> Option<u64> { .None }
+    fn supported_formats() -> Vec<DmabufFormat> { [] }
+    fn import_buffer(_spec: DmabufSpec) -> DmabufId fails { DmabufError } {
+        assert false
+        fail .UnsupportedFormat
+    }
+    fn readback_rgba(_id: DmabufId, _width: u32, _height: u32) -> Vec<u8> fails { DmabufError } { fail .UnsupportedFormat }
+    fn release_buffer(_id: DmabufId) {}
+}
+
+test "BufferStore.Default never shows a backend a descriptor without bytes: an empty file, a pipe or an eventfd" {
+    provide { std.os.Libc, bwl.ScmSys, UnreachedBackend } {
+        provide { BufferStore.Default } {
+            let empty = memfd_from_bytes(c"bwl-store-empty", [], false)?
+            defer std.os.close_quiet(move empty)
+            let event = scm_eventfd()?
+            defer std.os.close_quiet(move event)
+            let (reads, writes) = scm_pipe_nonblock()?
+            defer std.os.close_quiet(move reads)
+            defer std.os.close_quiet(move writes)
+            for fd in [empty.borrow().raw_fd(), event.borrow().raw_fd(), reads.borrow().raw_fd()] {
+                assert scm_fd_size(fd)? == 0
+                let desc = DmaBufDesc {
+                    width: 1, height: 1, fourcc: DRM_FORMAT_XRGB8888, sync_mode: .ImplicitLegacy,
+                    planes: [DmaBufPlaneDesc { fd, offset: 0, stride: 4, modifier: DRM_FORMAT_MOD_LINEAR }],
+                }
+                let refused: Option<CompositorBuffer> = try BufferStore.import_dmabuf(desc)
+                assert refused is .None && (try check_planes(desc, plane_sizes(desc)?)) == .Err(.OutOfBounds)
+            }
+        }
+    }
+}

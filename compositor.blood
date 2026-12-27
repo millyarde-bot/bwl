@@ -141,6 +141,9 @@ priv struct SurfaceObjects {
     tearing: u32 = 0
     sync: u32 = 0
     states: WindowStates = WindowStates {}
+    /// The scales the surface was last told, the one of `fractional` in 120ths, or `0` each before that.
+    told_fraction: u32 = 0
+    told_scale: i32 = 0
 }
 
 /// An output of a World and the registry name of its global.
@@ -161,6 +164,9 @@ priv struct WorldState {
     primary: PrimarySelectionState
     /// `selection_gen` for the primary selection.
     primary_gen: u64
+    /// Tags the offers of `zwp_primary_selection_device_v1`s. They end with the selection, and in a `SingleActive`
+    /// World also when the focus goes to another client.
+    primary_offers: u64
     /// The generations the `ext_data_control_device_v1`s were last told of.
     told_gen: u64
     told_primary: u64
@@ -585,10 +591,11 @@ priv fn Compositor.push_world(mut c: Compositor, move config: WorldConfig) {
     }
     let selection_gen = c.take_tag()
     let primary_gen = c.take_tag()
+    let primary_offers = c.take_tag()
     let primary = PrimarySelectionState.new(config.id)
     c.worlds.push(WorldState {
         seat: SeatState.new(config.focus_policy), config: move config, outputs: move outputs,
-        selection_gen, primary, primary_gen, told_gen: selection_gen, told_primary: primary_gen,
+        selection_gen, primary, primary_gen, primary_offers, told_gen: selection_gen, told_primary: primary_gen,
     })
 }
 
@@ -655,9 +662,6 @@ pub fn Compositor.apply_output_change(mut c: Compositor, world: WorldId, change:
                     let version = c.object_version(bound.client, bound.obj)
                     c.emit(bound.client) { mut w => try put_output(mut w, bound.obj, version, output) }
                 }
-            }
-            for rec in c.recs.values() {
-                if rec.output == name && c.homes.lookup(rec.client.raw) == .Some(world) { c.send_scale(rec) }
             }
         }
         .Removed(id) => {
@@ -779,11 +783,9 @@ pub fn Compositor.rehome_client(mut c: Compositor, client: ClientId, target: Wor
         c.fire_surface_frames(rec.surface)
     }
     c.enter_world(client, to)
-    // Its layer surfaces got their new output only now.
-    c.place_surfaces(target)
-    // What it bound of the old World's outputs is inert from here on, once every surface has left them.
-    c.outputs.retain({ o => o.client != client || !removed.any({ g => g.name == o.name }) })
-    c.desktop.xdg_outputs.retain({ o => o.client != client || !removed.any({ g => g.name == o.name }) })
+    // What it bound of the outputs of any World before is inert from here on, once every surface has left them.
+    c.outputs.retain({ o => o.client != client })
+    c.desktop.xdg_outputs.retain({ o => o.client != client })
     if c.newest_window(client, .None) is .Some(window) && c.spoofs_focus(client) {
         c.focus_window(window)
     }
@@ -922,6 +924,8 @@ pub fn Compositor.set_window_visible(mut c: Compositor, surface: SurfaceId, visi
     let rec = SurfaceRec { visible, ..before }
     c.put_rec(rec)
     if c.is_suspended(before) != c.is_suspended(rec) { c.reconfigure(surface) }
+    // Out of sight, it holds neither the pointer nor the shortcuts.
+    if c.home(rec.client) is .Some(at) { c.settle(at) }
     for id in c.recs.keys() {
         let part = SurfaceId { raw: id }
         if c.window_of(part) == .Some(surface) { c.fire_surface_frames(part) }
@@ -2764,7 +2768,7 @@ priv fn Compositor.on_surface(mut c: Compositor, at: Target, q: bwl.proto.waylan
             }
             c.check(rec, try c.surfaces.set_opaque_region(surface, move ops))?
         }
-        .Offset { .. } => ()
+        .Offset { x, y } => c.check(rec, try c.surfaces.set_offset(surface, x, y))?
         .GetRelease(_) => fail bad_method(at)
     }
 }
@@ -2816,7 +2820,9 @@ priv fn Compositor.after_commit(mut c: Compositor, surface: SurfaceId, move outc
     if outcome.damaged {
         c.damage_window(surface, mut out)
     }
-    c.after_shell_commit(surface, outcome.newly_mapped, outcome.unmapped, outcome.damaged)
+    let moved = outcome.moved_x != 0 || outcome.moved_y != 0
+    if moved { c.shift_cursor(rec, outcome.moved_x, outcome.moved_y) }
+    c.after_shell_commit(surface, outcome.newly_mapped, outcome.unmapped, outcome.damaged || moved)
     c.fire_frames(surface)
 }
 
@@ -3033,39 +3039,45 @@ priv fn Compositor.scale_for(c: Compositor, rec: SurfaceRec) -> i32 {
     }
 }
 
-/// Puts a surface on the first output of its World and tells it, through every `wl_output` its client bound
-/// for that. One bound later says it then.
+/// Puts a surface on the output it belongs on and tells it, through every `wl_output` its client bound for that,
+/// and the scale there. One bound later says it then.
 priv fn Compositor.place_surface(mut c: Compositor, rec: SurfaceRec) -> SurfaceRec needs { SocketIo } {
     let name = c.output_for(rec)
-    if name == rec.output { return rec }
-    let left = [o.obj for o in c.outputs if o.client == rec.client && o.name == rec.output]
-    let entered = [o.obj for o in c.outputs if o.client == rec.client && o.name == name]
-    c.emit(rec.client) { mut w =>
-        try {
-            for output in left { bwl.proto.wayland.encode_wl_surface_leave(mut w, rec.surface_obj, output)? }
-            for output in entered { bwl.proto.wayland.encode_wl_surface_enter(mut w, rec.surface_obj, output)? }
-        }
-    }
     let placed = SurfaceRec { output: name, ..rec }
-    c.put_rec(placed)
+    if name != rec.output {
+        let left = [o.obj for o in c.outputs if o.client == rec.client && o.name == rec.output]
+        let entered = [o.obj for o in c.outputs if o.client == rec.client && o.name == name]
+        c.emit(rec.client) { mut w =>
+            try {
+                for output in left { bwl.proto.wayland.encode_wl_surface_leave(mut w, rec.surface_obj, output)? }
+                for output in entered { bwl.proto.wayland.encode_wl_surface_enter(mut w, rec.surface_obj, output)? }
+            }
+        }
+        c.put_rec(placed)
+    }
+    c.send_scale(placed)
     placed
 }
 
-/// Puts every surface of `world` with content where it belongs after a change of outputs.
+/// Puts every surface of `world` with content where it belongs after a change of outputs. One without content that
+/// was told a scale to draw its first at learns of another.
 priv fn Compositor.place_surfaces(mut c: Compositor, world: WorldId) needs { SocketIo } {
     for rec in c.recs.values() {
+        if c.homes.lookup(rec.client.raw) != .Some(world) { continue }
         let shown = c.surfaces.get_view(rec.surface) is .Some(state) && state.committed_buffer.is_some() && state.role != .Unassigned
-        if !shown || c.homes.lookup(rec.client.raw) != .Some(world) { continue }
-        let placed = c.place_surface(rec)
-        if placed.output != rec.output { c.send_scale(placed) }
+        let told = c.objects_of(rec.slot)
+        if shown { c.place_surface(rec) } else if told.fractional != 0 || told.told_scale != 0 { c.send_scale(rec) }
     }
 }
 
-/// Tells a surface the scale to draw at, if it can hear it.
+/// Tells a surface the scale to draw at, if it can hear it and was not told that one last.
 priv fn Compositor.send_scale(mut c: Compositor, rec: SurfaceRec) needs { SocketIo } {
     c.send_fractional_scale(rec)
     if c.object_version(rec.client, rec.surface_obj) < 6 { return }
     let scale = c.scale_for(rec)
+    let objects = c.objects_of(rec.slot)
+    if objects.told_scale == scale { return }
+    c.desktop.objects.insert(rec.slot, SurfaceObjects { told_scale: scale, ..objects })
     c.emit(rec.client) { mut w => try bwl.proto.wayland.encode_wl_surface_preferred_buffer_scale(mut w, rec.surface_obj, scale) }
 }
 
@@ -3155,10 +3167,9 @@ priv fn Compositor.send_configure(mut c: Compositor, surface: SurfaceId, initial
         }
         (size, state.popup)
     }
+    if initial { c.send_scale(rec) }
     let serial = c.next_serial(rec.client)
-    let scale = c.scale_for(rec)
     let suspended = c.is_suspended(rec)
-    let surface_version = c.object_version(rec.client, rec.surface_obj)
     let role_version = c.object_version(rec.client, rec.role_obj)
     let tiled = c.config.tiled_states && role_version >= 2
     let able: Vec<u8> = []
@@ -3168,9 +3179,6 @@ priv fn Compositor.send_configure(mut c: Compositor, surface: SurfaceId, initial
     }
     c.emit(rec.client) { mut w =>
         try {
-            if initial && surface_version >= 6 {
-                bwl.proto.wayland.encode_wl_surface_preferred_buffer_scale(mut w, rec.surface_obj, scale)?
-            }
             if toplevel is .Some(top) {
                 if initial && role_version >= 5 {
                     bwl.proto.xdg_shell.encode_xdg_toplevel_wm_capabilities(mut w, rec.role_obj, able)?
@@ -3378,6 +3386,7 @@ priv fn source_fits(start: Fixed, length: Fixed, scale: i32, pixels: u32) -> boo
 /// reports the change.
 priv fn Compositor.retire_surface(mut c: Compositor, surface: SurfaceId, mut out: Vec<CompositorEvent>) needs { SocketIo, std.sys.Fs, DmabufBackend } {
     let .Some(rec) = c.recs.lookup(surface.raw) else { return }
+    let bereft = rec.role == .Layer && c.home(rec.client) is .Some(home) && c.unfocus_tree(home, surface, true)
     let callbacks: Vec<u32> = []
     let shown = false
     let above: Option<SurfaceId> = .None
@@ -3417,6 +3426,7 @@ priv fn Compositor.retire_surface(mut c: Compositor, surface: SurfaceId, mut out
         out.push(.WindowUnmapped { surface, client: rec.client })
         c.refocus(rec)
     }
+    if bereft && c.home(rec.client) is .Some(home) { c.restore_focus(home) }
     if shown && above is .Some(parent) {
         c.damage_window(parent, mut out)
     }
@@ -3772,7 +3782,10 @@ priv fn Compositor.on_toplevel(mut c: Compositor, at: Target, q: bwl.proto.xdg_s
         .Move { serial, .. } => c.tell(.MoveRequested { surface, serial })
         .Resize { serial, edges, .. } => {
             // 1 and 2 are top and bottom, 4 and 8 left and right.
-            if edges <= 10 && edges & 3 != 3 { c.tell(.ResizeRequested { surface, serial, edges }) }
+            if edges > 10 || edges & 3 == 3 {
+                fail fault(at.object, bwl.proto.xdg_shell.XDG_TOPLEVEL_ERROR_INVALID_RESIZE_EDGE, "invalid edges $edges")
+            }
+            c.tell(.ResizeRequested { surface, serial, edges })
         }
         .SetMinimized => c.tell(.MinimizeRequested { surface })
     }
@@ -3783,7 +3796,7 @@ priv fn Compositor.on_popup(mut c: Compositor, at: Target, q: bwl.proto.xdg_shel
     let rec = c.target_rec(at)?
     match q {
         .Destroy => c.destroy_xdg_role(at, rec, mut out)
-        .Grab { .. } => c.grab_popup(rec)
+        .Grab { .. } => c.grab_popup(rec)?
         .Reposition { positioner, token } => {
             let rules = c.positioner_arg(at.client, positioner)?
             if rules.width <= 0 || rules.height <= 0 || rules.anchor_rect.width <= 0 || rules.anchor_rect.height <= 0 {
@@ -3971,6 +3984,7 @@ priv fn Compositor.on_data_device(mut c: Compositor, at: Target, q: bwl.proto.wa
         .StartDrag { source, origin, icon, serial } => c.start_drag(at, source, origin, icon, serial)?
         .Release => {
             c.with_seat(at.client) { mut seat, mut _out => seat.unregister_data_device(at.client.raw, at.object) }
+            c.drop_drag_device(at)
             c.drop_object(at)
         }
     }
@@ -3986,7 +4000,16 @@ priv fn Compositor.on_data_offer(mut c: Compositor, mut poller: std.sys.Poller, 
         }
         .Accept { mime_type, .. } => c.accept_offer(at, mime_type)
         .Finish => c.finish_offer(at)?
-        .SetActions { dnd_actions, preferred_action } => c.choose_actions(at, dnd_actions, preferred_action)
+        .SetActions { dnd_actions, preferred_action } => {
+            if dnd_actions & ALL_ACTIONS != dnd_actions {
+                fail fault(at.object, bwl.proto.wayland.WL_DATA_OFFER_ERROR_INVALID_ACTION_MASK, "invalid actions $dnd_actions")
+            }
+            // One of the actions, or none.
+            if preferred_action != 0 && (preferred_action & dnd_actions == 0 || preferred_action & (preferred_action - 1) != 0) {
+                fail fault(at.object, bwl.proto.wayland.WL_DATA_OFFER_ERROR_INVALID_ACTION, "invalid preferred action $preferred_action")
+            }
+            c.choose_actions(at, dnd_actions, preferred_action)
+        }
     }
 }
 
@@ -4349,6 +4372,9 @@ priv const MAX_KEYMAP_BYTES: u32 = 1_048_576
 /// Most rectangles `SurfaceExtras.opaque_regions` names.
 priv const MAX_OPAQUE_RECTS: u64 = 1024
 
+/// Most rectangles `ConstraintSnapshot.area` names.
+priv const MAX_AREA_RECTS: u64 = 1024
+
 /// A client's object.
 @derive(Copy, std.Eq)
 priv struct ObjectRef {
@@ -4483,6 +4509,8 @@ priv struct VirtualKeyboardRec {
     /// The text of its keymap with the NUL at the end; empty before it has one.
     keymap: Vec<u8>
     pressed: Vec<u32>
+    /// The modifiers it holds down or has locked, and the client it did that for.
+    mods: Option<(u64, ModifierState)>
     /// The client whose keyboards have its keymap now.
     lent: Option<ClientId>
 }
@@ -4687,9 +4715,16 @@ pub fn Compositor.surface_extras(c: Compositor, surface: SurfaceId) -> Option<Su
 }
 
 /// What to draw for the tree of `surface`, bottom first and placed from its corner: a window, a layer or lock
-/// surface, a cursor or the image of a drag.
+/// surface, a cursor or the image of a drag. The last is placed from the pointer, by the offsets its client gave.
 pub fn Compositor.surface_layers(c: Compositor, surface: SurfaceId) -> Vec<RenderLayer> {
-    c.surfaces.collect_window_layers(surface)
+    let layers = c.surfaces.collect_window_layers(surface)
+    if c.surfaces.get_view(surface) is .Some(state) && state.role == .DragIcon {
+        for layer in mut layers {
+            layer.x = surface_clamp_i32(layer.x.to_i64() + state.origin_x.to_i64())
+            layer.y = surface_clamp_i32(layer.y.to_i64() + state.origin_y.to_i64())
+        }
+    }
+    layers
 }
 
 /// The number of the commit `surface` shows, for [[Compositor.present_commit]].
@@ -4824,8 +4859,15 @@ pub fn Compositor.arm_acquire(mut c: Compositor, surface: SurfaceId, commit_seq:
 /// Ends the client whose descriptor for `timeline` turned out to be no DRM syncobj.
 pub fn Compositor.reject_timeline(mut c: Compositor, mut poller: std.sys.Poller, timeline: u32) needs { std.sys.Poll, SocketIo } {
     let .Some(i) = c.desktop.timelines.find_index({ t => t.timeline_id == timeline }) else { return }
-    let e = no_memory("a timeline could not be imported")
-    c.server.send_protocol_error(mut poller, c.desktop.timelines[i].client, e.object, e.code, e.message)
+    let t = c.desktop.timelines[i]
+    let named = c.interface_of(t.client, t.manager_obj) == bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_INTERFACE
+    let e = if named {
+        fault(t.manager_obj, bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_ERROR_INVALID_TIMELINE, "the timeline is no DRM syncobj")
+    } else {
+        // The client destroyed the manager since, and may have given its ID to something else.
+        fault(WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_ERROR_IMPLEMENTATION, "the timeline is no DRM syncobj")
+    }
+    c.server.send_protocol_error(mut poller, t.client, e.object, e.code, e.message)
 }
 
 /// Closes the timelines without an object that no commit and no unread event needs.
@@ -4843,7 +4885,7 @@ priv fn Compositor.reap_timelines(mut c: Compositor) needs { SocketIo } {
 
 priv fn Compositor.is_timeline_used(c: Compositor, id: u32) -> bool {
     let told = c.desktop.events.any({ e => match e {
-        .SyncAcquireWanted { timeline, .. } | .SyncReleaseDue { timeline, .. } => timeline == id
+        .SyncTimelineImported { timeline, .. } | .SyncAcquireWanted { timeline, .. } | .SyncReleaseDue { timeline, .. } => timeline == id
         _ => false
     } })
     if told { return true }
@@ -4876,13 +4918,14 @@ priv fn Compositor.on_sync_manager(mut c: Compositor, at: Target, q: bwl.proto.l
         }
         .ImportTimeline { id, fd } => {
             let timeline_id = c.desktop.next_timeline
-            let state = SyncTimelineState { client: at.client, timeline_id, drm_syncobj_fd: fd }
+            let state = SyncTimelineState { client: at.client, timeline_id, drm_syncobj_fd: fd, manager_obj: at.object }
             if timeline_id == std.u32.MAX || (try state.register(mut c.desktop.timelines)).is_err() {
                 SocketIo.close_fd(fd)
                 fail fault(at.object, bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_ERROR_INVALID_TIMELINE, "no timeline")
             }
             c.desktop.next_timeline += 1
             c.add_object(at.client, id, bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1_INTERFACE, at.version, timeline_id.to_u64())?
+            c.tell(.SyncTimelineImported { client: at.client, timeline: timeline_id, fd })
         }
     }
 }
@@ -4979,13 +5022,14 @@ priv fn Compositor.awaits_presentation(c: Compositor, surface: SurfaceId, seq: u
 }
 
 /// Reports the shown commit of a surface that is paced by a timer and so has no owner to do it. One that is
-/// hidden from a person was not seen.
+/// hidden from a person, or without content, was not seen.
 priv fn Compositor.present_on_timer(mut c: Compositor, rec: SurfaceRec) needs { SocketIo } {
     let .Some(state) = c.surfaces.get_view(rec.surface) else { return }
     let seq = state.commit_seq
     if !c.awaits_presentation(rec.surface, seq) { return }
+    let shown = state.committed_buffer.is_some()
     let result: PresentationResult = match c.pacing_of(rec.surface) {
-        .TimerPaced { interval_ms } => .Presented {
+        .TimerPaced { interval_ms } if shown => .Presented {
             tv_sec: (c.now_ms / 1000).to_u64(), tv_nsec: c.now_ms % 1000 * 1_000_000,
             refresh_ns: std.num.min(interval_ms.to_u64() * NS_PER_MS, std.u32.MAX.to_u64()).to_u32(), seq: 0, flags: 0,
         }
@@ -5066,7 +5110,7 @@ priv fn Compositor.on_fractional_manager(mut c: Compositor, at: Target, q: bwl.p
                 fail fault(at.object, bwl.proto.fractional_scale_v1.WP_FRACTIONAL_SCALE_MANAGER_V1_ERROR_FRACTIONAL_SCALE_EXISTS, "the surface has one")
             }
             c.add_object(at.client, id, bwl.proto.fractional_scale_v1.WP_FRACTIONAL_SCALE_V1_INTERFACE, at.version, found.slot)?
-            c.desktop.objects.insert(found.slot, SurfaceObjects { fractional: id, ..c.objects_of(found.slot) })
+            c.desktop.objects.insert(found.slot, SurfaceObjects { fractional: id, told_fraction: 0, ..c.objects_of(found.slot) })
             c.send_fractional_scale(found)
         }
     }
@@ -5080,9 +5124,11 @@ priv fn Compositor.fractional_scale(c: Compositor, rec: SurfaceRec) -> u32 {
 }
 
 priv fn Compositor.send_fractional_scale(mut c: Compositor, rec: SurfaceRec) needs { SocketIo } {
-    let obj = c.objects_of(rec.slot).fractional
-    if obj == 0 { return }
+    let objects = c.objects_of(rec.slot)
+    let obj = objects.fractional
     let scale = c.fractional_scale(rec)
+    if obj == 0 || objects.told_fraction == scale { return }
+    c.desktop.objects.insert(rec.slot, SurfaceObjects { told_fraction: scale, ..objects })
     c.emit(rec.client) { mut w => try bwl.proto.fractional_scale_v1.encode_wp_fractional_scale_v1_preferred_scale(mut w, obj, scale) }
 }
 
@@ -5279,7 +5325,11 @@ priv fn Compositor.on_layer_shell(mut c: Compositor, at: Target, q: bwl.proto.wl
                 begun: false, acked: false, mapped: false, closed: false, sent: .None, serials: [],
             })
             // The output it asks for went while the request was on its way.
-            if wanted is .Some(name) && c.output_desc(at.client, name) is .None { c.shut_layer(c.desktop.layers.len() - 1) }
+            if wanted is .Some(name) && c.output_desc(at.client, name) is .None {
+                c.shut_layer(c.desktop.layers.len() - 1)
+            } else if (wanted ?? main) != 0 {
+                c.send_scale(rec)
+            }
         }
     }
 }
@@ -5298,7 +5348,12 @@ priv fn Compositor.on_layer_surface(mut c: Compositor, at: Target, q: bwl.proto.
     needs { SocketIo, std.sys.Fs, DmabufBackend } fails { Fault } {
     let known = c.desktop.layers.find_index({ l => l.of.is(at) })
     if q is .Destroy {
-        if known.is_some() && c.rec_of_slot(at.tag) is .Some(rec) { c.renew_surface(rec, mut out) }
+        if known.is_some() && c.rec_of_slot(at.tag) is .Some(rec) {
+            // The wl_surface stays, so it is told that the keyboard goes.
+            let bereft = c.home(at.client) is .Some(home) && c.unfocus_tree(home, rec.surface, false)
+            c.renew_surface(rec, mut out)
+            if bereft && c.home(at.client) is .Some(home) { c.restore_focus(home) }
+        }
         c.drop_object(at)
         return
     }
@@ -5365,9 +5420,7 @@ priv fn Compositor.after_layer_commit(mut c: Compositor, i: u64, rec: SurfaceRec
         c.desktop.layers[i].sent = .None
         c.desktop.layers[i].serials.clear()
         c.tell(.LayerUnmapped { surface: rec.surface, client: rec.client })
-        let actions: Vec<SeatAction> = []
-        if c.worlds[at].seat.keyboard_focus.any({ f => f.surface_id == rec.surface.raw }) { c.worlds[at].seat.clear_keyboard_focus(mut actions) }
-        c.send_actions(actions)
+        c.unfocus_tree(at, rec.surface, false)
         c.restore_focus(at)
     }
     if mapped && !c.desktop.layers[i].closed {
@@ -5425,6 +5478,21 @@ priv fn Compositor.shut_layer(mut c: Compositor, i: u64) needs { SocketIo } {
     if c.desktop.layers[i].mapped { c.tell(.LayerUnmapped { surface: c.desktop.layers[i].current.surface, client: of.client }) }
     c.desktop.layers[i].mapped = false
     c.emit(of.client) { mut w => try bwl.proto.wlr_layer_shell_v1.encode_zwlr_layer_surface_v1_closed(mut w, of.obj) }
+    if c.home(of.client) is .Some(at) && c.unfocus_tree(at, c.desktop.layers[i].current.surface, false) { c.restore_focus(at) }
+}
+
+/// Takes the keyboard from `root`, a surface or one that hangs on it, and says whether one had it. `gone` is whether the
+/// client destroyed the `wl_surface` of `root`, so that no event may name it.
+priv fn Compositor.unfocus_tree(mut c: Compositor, at: u64, root: SurfaceId, gone: bool) -> bool needs { SocketIo } {
+    let held = [f.surface_id for f in c.worlds[at].seat.keyboard_focus if c.root_of(SurfaceId { raw: f.surface_id }) == root]
+    if held.is_empty() { return false }
+    for surface in held {
+        let actions: Vec<SeatAction> = []
+        c.worlds[at].seat.leave_surface(surface, mut actions)
+        if !gone || surface != root.raw { c.send_actions(actions) }
+    }
+    c.settle(at)
+    true
 }
 
 /// Closes a layer surface, which its client then destroys.
@@ -5436,7 +5504,7 @@ pub fn Compositor.close_layer(mut c: Compositor, surface: SurfaceId) needs { Soc
 }
 
 /// Follows a change of outputs: layer surfaces of one that is gone close, those that had none get the first, and
-/// lock surfaces learn their new size.
+/// lock surfaces learn their new size. What hangs on them moves along.
 priv fn Compositor.place_shell(mut c: Compositor, at: u64) needs { SocketIo } {
     if !c.config.desktop_protocols { return }
     let names = [o.name for o in c.worlds[at].outputs]
@@ -5452,6 +5520,7 @@ priv fn Compositor.place_shell(mut c: Compositor, at: u64) needs { SocketIo } {
         let (width, height) = logical_size(desc)
         if c.desktop.lock_surfaces[i].sent != (width.to_u32(), height.to_u32()) { c.configure_lock_surface(i, at, desc) }
     }
+    c.place_surfaces(c.worlds[at].config.id)
 }
 
 /// The mapped layer surfaces of `world` in the order they were made, each placed on its output.
@@ -5570,14 +5639,28 @@ priv fn Compositor.grab_for_lock(mut c: Compositor, at: u64) needs { SocketIo } 
     c.settle(at)
 }
 
-/// Gives every client of an unlocked World that spoofs focus its newest window's again.
+/// Gives every client of an unlocked World that spoofs focus and has none that of its newest layer surface that
+/// wants the keyboard for itself, or else of its newest window.
 priv fn Compositor.restore_focus(mut c: Compositor, at: u64) needs { SocketIo } {
     for (client, _) in c.homes.entries() {
         let id = ClientId { raw: client }
-        if c.home(id) != .Some(at) || !c.spoofs_focus(id) { continue }
+        if c.home(id) != .Some(at) || !c.spoofs_focus(id) || c.server.client_view(id) is .None { continue }
         if c.worlds[at].seat.keyboard_focus.any({ f => f.client_id == client }) { continue }
-        if c.newest_window(id, .None) is .Some(rec) { c.focus_window(rec) }
+        if c.greedy_layer(id) is .Some(rec) {
+            c.focus_window(rec)
+        } else if c.newest_window(id, .None) is .Some(rec) {
+            c.focus_window(rec)
+        }
     }
+}
+
+/// The client's newest layer surface on show that asks for the keyboard alone.
+priv fn Compositor.greedy_layer(c: Compositor, client: ClientId) -> Option<SurfaceRec> {
+    let found: Option<SurfaceRec> = .None
+    for l in c.desktop.layers {
+        if l.of.client == client && l.mapped && !l.closed && l.current.keyboard == .Exclusive { found = c.recs.lookup(l.current.surface.raw) }
+    }
+    found
 }
 
 priv fn Compositor.on_session_lock(mut c: Compositor, at: Target, q: bwl.proto.ext_session_lock_v1.ExtSessionLockV1Request)
@@ -5627,7 +5710,10 @@ priv fn Compositor.on_session_lock(mut c: Compositor, at: Target, q: bwl.proto.e
                 }
             }
             c.desktop.lock_surfaces.push(LockSurfaceRec { of: at.ref_of(id), slot: rec.slot, output: name, serials: [], acked: .None, sent: (0, 0) })
-            if desc is .Some(shown) { c.configure_lock_surface(c.desktop.lock_surfaces.len() - 1, home, shown) }
+            if desc is .Some(shown) {
+                c.send_scale(rec)
+                c.configure_lock_surface(c.desktop.lock_surfaces.len() - 1, home, shown)
+            }
         }
     }
 }
@@ -5760,15 +5846,33 @@ priv fn Compositor.on_activation_token(mut c: Compositor, at: Target, q: bwl.pro
 // Pointer: constraints, relative motion and the cursor.
 
 /// The surface of `client` a constraint can hold the pointer in, and where the pointer is in it. The window must
-/// have the keyboard too, so that switching away from it frees the pointer.
+/// be in sight and have the keyboard too, so that switching away from it or hiding it frees the pointer.
 priv fn Compositor.constraint_focus(c: Compositor, at: u64, client: ClientId) -> Option<(SurfaceId, Fixed, Fixed)> {
     let pointers = c.worlds[at].seat.pointer_focus.view_of()
     let keys = c.worlds[at].seat.keyboard_focus.view_of()
     let .Some(p) = pointers.find_index({ f => f.client_id == client.raw }) else { return .None }
     let .Some(k) = keys.find_index({ f => f.client_id == client.raw }) else { return .None }
     let surface = SurfaceId { raw: pointers[p].surface_id }
-    if c.root_of(surface) != c.root_of(SurfaceId { raw: keys[k].surface_id }) || !c.is_shown(surface) || !c.may_take_input(surface) { return .None }
+    let root = c.root_of(surface)
+    if root != c.root_of(SurfaceId { raw: keys[k].surface_id }) || !c.is_visible(root) || !c.is_shown(surface) || !c.may_take_input(surface) { return .None }
     .Some((surface, pointers[p].sx, pointers[p].sy))
+}
+
+/// Whether a constraint to `area` can take effect with the pointer at `(x, y)` of `surface`: there also has to be a part of
+/// the surface, and one that takes input.
+priv fn Compositor.is_constrainable(c: Compositor, surface: SurfaceId, area: InputRegion, x: Fixed, y: Fixed) -> bool {
+    let .Some(state) = c.surfaces.get_view(surface) else { return false }
+    let .Some(extent) = c.extent_of(surface) else { return false }
+    let inside = offset_within(x, 0, extent.width).is_some() && offset_within(y, 0, extent.height).is_some()
+    inside && area.contains(x, y) && state.input_region.contains(x, y)
+}
+
+/// The size of a surface with content.
+priv fn Compositor.extent_of(c: Compositor, surface: SurfaceId) -> Option<SurfaceExtent> {
+    let .Some(state) = c.surfaces.get_view(surface) else { return .None }
+    let .Some(shown) = state.committed_buffer else { return .None }
+    let .Some((width, height)) = c.buffer_size(shown) else { return .None }
+    .Some(surface_extent(state, width, height))
 }
 
 priv fn Compositor.settle_constraints(mut c: Compositor, at: u64) needs { SocketIo } {
@@ -5778,7 +5882,7 @@ priv fn Compositor.settle_constraints(mut c: Compositor, at: u64) needs { Socket
         let before = c.desktop.constraints[i].state
         let surface = SurfaceId { raw: c.slots.lookup(c.desktop.constraints[i].slot) ?? 0 }
         let focus: Option<SurfaceId> = match c.constraint_focus(at, of.client) {
-            .Some((found, x, y)) => if before.active || c.desktop.constraints[i].area.contains(x, y) { .Some(found) } else { .None }
+            .Some((found, x, y)) => if before.active || c.is_constrainable(found, c.desktop.constraints[i].area, x, y) { .Some(found) } else { .None }
             .None => .None
         }
         let after = PointerConstraintState { surface, ..before }.on_focus_change(focus)
@@ -5800,10 +5904,16 @@ priv fn Compositor.settle_constraints(mut c: Compositor, at: u64) needs { Socket
 }
 
 /// The constraint that holds the pointer of `world`, if one does. The owner keeps a confined pointer within `area`
-/// of the surface and does not move a locked one: motion goes through [[Compositor.inject_relative_motion]].
+/// of the surface, which is where the region the client named, or else all of the surface, takes input, and does not
+/// move a locked one: motion goes through [[Compositor.inject_relative_motion]].
 pub fn Compositor.pointer_constraint(c: Compositor, world: WorldId) -> Option<ConstraintSnapshot> {
     let .Some(i) = c.desktop.constraints.find_index({ r => r.state.active && c.homes.lookup(r.of.client.raw) == .Some(world) }) else { return .None }
-    .Some(ConstraintSnapshot { state: c.desktop.constraints[i].state, area: c.desktop.constraints[i].area.clone(), hint: c.desktop.constraints[i].hint })
+    let state = c.desktop.constraints[i].state
+    let rects: Vec<Rect> = match (c.surfaces.get_view(state.surface), c.extent_of(state.surface)) {
+        (.Some(shown), .Some(extent)) => shared_rects(c.desktop.constraints[i].area, shown.input_region, extent, MAX_AREA_RECTS)
+        _ => []
+    }
+    .Some(ConstraintSnapshot { state, area: .Ops([RegionOp { add: true, rect } for rect in rects]), hint: c.desktop.constraints[i].hint })
 }
 
 priv fn Compositor.is_pointer_locked(c: Compositor, surface: SurfaceId) -> bool {
@@ -5962,6 +6072,14 @@ priv fn Compositor.put_cursor(mut c: Compositor, client: ClientId, image: Cursor
     c.tell(.CursorChanged { client, image })
 }
 
+/// Moves the image of a cursor by what a commit of its surface asked for: its hotspot is that much nearer to its corner.
+priv fn Compositor.shift_cursor(mut c: Compositor, rec: SurfaceRec, dx: i32, dy: i32) {
+    let .Some(.Surface { surface_id, hotspot_x, hotspot_y }) = c.cursors.lookup(rec.client.raw) else { return }
+    if surface_id != rec.surface { return }
+    let (x, y) = (surface_clamp_i32(hotspot_x.to_i64() - dx.to_i64()), surface_clamp_i32(hotspot_y.to_i64() - dy.to_i64()))
+    c.put_cursor(rec.client, .Surface { surface_id, hotspot_x: x, hotspot_y: y })
+}
+
 /// The pointer image `client` asked for last. It counts while the pointer is in one of its surfaces.
 pub fn Compositor.cursor_image(c: Compositor, client: ClientId) -> CursorImageState {
     c.cursors.lookup(client.raw) ?? .Named { shape: .Default }
@@ -5969,11 +6087,11 @@ pub fn Compositor.cursor_image(c: Compositor, client: ClientId) -> CursorImageSt
 
 // Popups with a grab.
 
-priv fn Compositor.grab_popup(mut c: Compositor, rec: SurfaceRec) {
+priv fn Compositor.grab_popup(mut c: Compositor, rec: SurfaceRec) fails { Fault } {
     let .Some(i) = surface_find(c.surfaces, rec.surface) else { return }
     let .Some(popup) = c.surfaces.surfaces[i].popup else { return }
-    // Too late once it is on screen.
-    if popup.mapped || popup.grabbed { return }
+    if popup.mapped { fail fault(rec.role_obj, bwl.proto.xdg_shell.XDG_POPUP_ERROR_INVALID_GRAB, "the popup is on screen already") }
+    if popup.grabbed { return }
     c.surfaces.surfaces[i].popup = .Some(XdgPopupState { grabbed: true, ..popup })
     c.popup_grabs.push(rec.surface)
     c.tell(.PopupGrabbed { popup: rec.surface, root: c.root_of(rec.surface) })
@@ -6010,7 +6128,7 @@ priv fn Compositor.settle_shortcuts(mut c: Compositor, at: u64) needs { SocketIo
         let rec = c.desktop.shortcuts[i]
         if c.home(rec.of.client) != .Some(at) { continue }
         let wanted: Option<SurfaceId> = match c.rec_of_slot(rec.slot) {
-            .Some(s) => if c.is_shown(s.surface) && c.worlds[at].lock is .Unlocked { .Some(s.surface) } else { .None }
+            .Some(s) => if c.is_shown(s.surface) && c.worlds[at].lock is .Unlocked && c.has_keyboard(at, s.surface) { .Some(s.surface) } else { .None }
             .None => .None
         }
         if wanted == rec.active { continue }
@@ -6036,7 +6154,16 @@ priv fn Compositor.settle_shortcuts(mut c: Compositor, at: u64) needs { SocketIo
     }
 }
 
-/// Whether `surface` wants the owner's shortcuts for itself while it has the keyboard.
+/// Whether the window or shell surface `surface` is part of is in sight and has the keyboard of the World at `at`.
+priv fn Compositor.has_keyboard(c: Compositor, at: u64, surface: SurfaceId) -> bool {
+    let root = c.root_of(surface)
+    c.is_visible(root) && c.worlds[at].seat.keyboard_focus.any({ f => c.root_of(SurfaceId { raw: f.surface_id }) == root })
+}
+
+/// Whether anyone can see the window `root`, as [[Compositor.set_window_visible]] has it.
+priv fn Compositor.is_visible(c: Compositor, root: SurfaceId) -> bool { c.recs.lookup(root.raw) is .Some(rec) && rec.visible }
+
+/// Whether `surface` has the owner's shortcuts for itself: it asked for them, is in sight and has the keyboard.
 pub fn Compositor.shortcuts_inhibited(c: Compositor, surface: SurfaceId) -> bool {
     let .Some(rec) = c.recs.lookup(surface.raw) else { return false }
     match c.home(rec.client) {
@@ -6162,7 +6289,7 @@ priv fn Compositor.on_virtual_keyboard_manager(mut c: Compositor, at: Target, q:
         .CreateVirtualKeyboard { seat, id } => {
             c.tag_of(at.client, seat, bwl.proto.wayland.WL_SEAT_INTERFACE)?
             c.add_object(at.client, id, bwl.proto.virtual_keyboard_v1.ZWP_VIRTUAL_KEYBOARD_V1_INTERFACE, at.version, 0)?
-            c.desktop.keyboards.push(VirtualKeyboardRec { of: at.ref_of(id), keymap: [], pressed: [], lent: .None })
+            c.desktop.keyboards.push(VirtualKeyboardRec { of: at.ref_of(id), keymap: [], pressed: [], mods: .None, lent: .None })
         }
     }
 }
@@ -6185,8 +6312,9 @@ priv fn Compositor.on_virtual_keyboard(mut c: Compositor, at: Target, q: bwl.pro
             if size == 0 || size > MAX_KEYMAP_BYTES { fail no_memory("a keymap of $size bytes") }
             let text = Vec.filled<u8>(size.to_u64(), 0)
             if (try scm_pread_exact(fd, mut text.slice_mut(0, size.to_u64()), 0)).is_err() { fail no_memory("the keymap cannot be read") }
+            // Who has the old one gets the new one with the next key.
+            c.return_keymap(i)
             c.desktop.keyboards[i].keymap = move text
-            c.desktop.keyboards[i].lent = .None
         }
         .Key { time, key, state } => {
             if c.desktop.keyboards[i].keymap.is_empty() { fail no_keymap(at) }
@@ -6205,6 +6333,8 @@ priv fn Compositor.on_virtual_keyboard(mut c: Compositor, at: Target, q: bwl.pro
             let .Some(focus) = c.typing_focus(at.client) else { return }
             c.lend_keymap(i, ClientId { raw: focus.client_id })
             let mods = ModifierState { depressed: mods_depressed, latched: mods_latched, locked: mods_locked, group }
+            if c.desktop.keyboards[i].mods is .Some(held) && held.0 != focus.client_id { c.release_modifiers(i) }
+            c.desktop.keyboards[i].mods = if mods == NO_MODIFIERS { .None } else { .Some((focus.client_id, mods)) }
             c.with_seat(at.client) { mut seat, mut out => seat.send_modifiers(focus.client_id, mods, mut out) }
         }
     }
@@ -6250,8 +6380,15 @@ priv fn Compositor.replace_keymap(mut c: Compositor, client: ClientId, text: Vec
     }
 }
 
-/// Lets go of the keys a virtual keyboard holds.
+/// Lets go of the modifiers a virtual keyboard set, unless others were set since.
+priv fn Compositor.release_modifiers(mut c: Compositor, i: u64) needs { SocketIo } {
+    let .Some(held) = std.mem.replace(mut c.desktop.keyboards[i].mods, .None) else { return }
+    c.with_seat(c.desktop.keyboards[i].of.client) { mut seat, mut out => seat.clear_modifiers(held.0, held.1, mut out) }
+}
+
+/// Lets go of the keys and modifiers a virtual keyboard holds.
 priv fn Compositor.release_keys(mut c: Compositor, i: u64) needs { SocketIo } {
+    c.release_modifiers(i)
     let held = std.mem.replace(mut c.desktop.keyboards[i].pressed, [])
     let client = c.desktop.keyboards[i].of.client
     let .Some(focus) = c.typing_focus(client) else { return }
@@ -6265,15 +6402,19 @@ priv fn Compositor.release_keys(mut c: Compositor, i: u64) needs { SocketIo } {
 /// what that one says.
 priv fn Compositor.return_keymaps(mut c: Compositor) needs { SocketIo, ScmSys } {
     for i in 0..c.desktop.keyboards.len() {
-        if !c.desktop.keyboards[i].pressed.is_empty() { continue }
-        let .Some(client) = c.desktop.keyboards[i].lent else { continue }
-        c.desktop.keyboards[i].lent = .None
-        let text = std.bytes.of_str(MINIMAL_XKB_KEYMAP)
-        text.push(0)
-        c.replace_keymap(client, text)
-        c.with_seat(client) { mut seat, mut out => seat.repeat_modifiers(client.raw, mut out) }
+        if c.desktop.keyboards[i].pressed.is_empty() { c.return_keymap(i) }
     }
     c.desktop.keyboards.retain({ k => k.of.obj != 0 })
+}
+
+/// Gives the client that has the keymap of the virtual keyboard at `i` its own back.
+priv fn Compositor.return_keymap(mut c: Compositor, i: u64) needs { SocketIo, ScmSys } {
+    let .Some(client) = c.desktop.keyboards[i].lent else { return }
+    c.desktop.keyboards[i].lent = .None
+    let text = std.bytes.of_str(MINIMAL_XKB_KEYMAP)
+    text.push(0)
+    c.replace_keymap(client, text)
+    c.with_seat(client) { mut seat, mut out => seat.repeat_modifiers(client.raw, mut out) }
 }
 
 // Selections: the primary one, and data control for both.
@@ -6330,7 +6471,9 @@ priv fn Compositor.offered_source(c: Compositor, at: Target) -> Option<Selection
         return .Some(SelectionSource { client_id: state.client.raw, source_obj, mime_types: state.offered_mimes.clone() })
     }
     let .Some(home) = c.home(at.client) else { return .None }
-    if at.tag != c.worlds[home].primary_gen { return .None }
+    // A device's offer ends with the focus of its client, one of data control does not.
+    let held = at.tag == c.worlds[home].primary_offers && c.worlds[home].seat.sees_selection(at.client.raw)
+    if !held && at.tag != c.worlds[home].primary_gen { return .None }
     c.worlds[home].primary.selection(c.worlds[home].config.id)
 }
 
@@ -6393,23 +6536,31 @@ priv fn Compositor.send_selection(mut c: Compositor, to: ObjectRef, kind: OfferK
     }
 }
 
-/// Tells devices of selections that changed since they were last told, and a client that gained the focus of a
-/// `SingleActive` World of the primary one.
+/// Tells devices of selections that changed since they were last told. In a `SingleActive` World a client that gained
+/// the focus learns of the primary one, and the client that lost it that there is none for it any more.
 priv fn Compositor.settle_selections(mut c: Compositor, at: u64) needs { SocketIo } {
     let clipboard = c.worlds[at].told_gen != c.worlds[at].selection_gen
     let primary = c.worlds[at].told_primary != c.worlds[at].primary_gen
     let single = c.worlds[at].config.focus_policy == .SingleActive && !c.worlds[at].seat.keyboard_focus.is_empty()
     let focused: Option<u64> = if single { .Some(c.worlds[at].seat.keyboard_focus[0].client_id) } else { .None }
-    let gained = focused.is_some() && focused != c.worlds[at].primary_client
+    let before = c.worlds[at].primary_client
+    let moved = focused != before
     c.worlds[at].told_gen = c.worlds[at].selection_gen
     c.worlds[at].told_primary = c.worlds[at].primary_gen
     c.worlds[at].primary_client = focused
-    if !clipboard && !primary && !gained { return }
+    if !clipboard && !primary && !moved { return }
     let mimes = c.primary_mimes(at)
     let tag = c.worlds[at].primary_gen
-    for d in c.desktop.primary_devices.clone() {
-        if c.home(d.client) != .Some(at) || !c.worlds[at].seat.sees_selection(d.client.raw) { continue }
-        if primary || gained { c.send_selection(d, .Primary, mimes, tag) }
+    if primary || moved {
+        c.worlds[at].primary_offers = c.take_tag()
+        for d in c.desktop.primary_devices.clone() {
+            if c.home(d.client) != .Some(at) { continue }
+            if c.worlds[at].seat.sees_selection(d.client.raw) {
+                c.send_selection(d, .Primary, mimes, c.worlds[at].primary_offers)
+            } else if before == .Some(d.client.raw) {
+                c.send_selection(d, .Primary, [], 0)
+            }
+        }
     }
     for d in c.desktop.control_devices.clone() {
         if c.home(d.client) != .Some(at) { continue }
@@ -6473,7 +6624,7 @@ priv fn Compositor.on_primary_manager(mut c: Compositor, at: Target, q: bwl.prot
             let .Some(home) = c.home(at.client) else { return }
             let mimes = c.primary_mimes(home)
             if !mimes.is_empty() && c.worlds[home].seat.sees_selection(at.client.raw) {
-                c.send_selection(at.ref_of(id), .Primary, mimes, c.worlds[home].primary_gen)
+                c.send_selection(at.ref_of(id), .Primary, mimes, c.worlds[home].primary_offers)
             }
         }
     }
@@ -6656,6 +6807,11 @@ priv fn Compositor.start_drag(mut c: Compositor, at: Target, source: Option<u32>
             fail fault(at.object, bwl.proto.wayland.WL_DATA_DEVICE_ERROR_ROLE, "the icon has another role")
         }
         c.put_rec(SurfaceRec { role: .DragIcon, ..rec })
+        // It starts at the pointer.
+        if surface_find(c.surfaces, rec.surface) is .Some(i) {
+            c.surfaces.surfaces[i].origin_x = 0
+            c.surfaces.surfaces[i].origin_y = 0
+        }
         image = .Some(rec.surface)
     }
     let state = DragSessionState { client: at.client, source: from, source_obj: source, icon: image, offered_mimes: move mimes, actions: drag_actions(actions) }
@@ -6727,6 +6883,20 @@ priv fn Compositor.leave_drag(mut c: Compositor, i: u64) needs { SocketIo } {
     c.desktop.drags[i].mime = .None
     c.desktop.drags[i].wanted = 0
     c.desktop.drags[i].told = 0
+}
+
+/// Follows a data device its client released. A drag over it goes on without it. After a drop only its offer matters.
+priv fn Compositor.drop_drag_device(mut c: Compositor, at: Target) needs { SocketIo } {
+    for i in 0..c.desktop.drags.len() {
+        if c.desktop.drags[i].state.phase != .Dragging { continue }
+        let .Some(target) = c.desktop.drags[i].target else { continue }
+        if target.client != at.client || !target.devices.any({ d => d.0 == at.object }) { continue }
+        let devices = [d for d in target.devices if d.0 != at.object]
+        let last = devices.is_empty()
+        c.desktop.drags[i].target = .Some(DragTarget { client: at.client, devices: move devices })
+        // Nobody there could take what is dropped.
+        if last { c.leave_drag(i) }
+    }
 }
 
 /// Settles on the action both sides of a drag can do and tells them.
@@ -6829,8 +6999,8 @@ priv fn Compositor.accept_offer(mut c: Compositor, at: Target, mime: Option<str>
 
 priv fn Compositor.choose_actions(mut c: Compositor, at: Target, actions: u32, preferred: u32) needs { SocketIo } {
     let .Some(i) = c.drag_of(at) else { return }
-    c.desktop.drags[i].wanted = actions & ALL_ACTIONS
-    c.desktop.drags[i].preferred = preferred & ALL_ACTIONS
+    c.desktop.drags[i].wanted = actions
+    c.desktop.drags[i].preferred = preferred
     // After an "ask" drop, this is the answer, which finish carries out.
     if c.desktop.drags[i].state.phase == .Dragging { c.settle_drag(i) }
 }
@@ -6945,10 +7115,11 @@ priv fn Compositor.enter_world(mut c: Compositor, client: ClientId, at: u64) nee
     for d in c.desktop.control_devices.clone() {
         if d.client == client { c.introduce_selections(d) }
     }
-    if c.worlds[at].config.focus_policy == .PerClientSpoofed {
-        for d in c.desktop.primary_devices.clone() {
-            if d.client == client { c.send_selection(d, .Primary, c.primary_mimes(at), c.worlds[at].primary_gen) }
-        }
+    for d in c.desktop.primary_devices.clone() {
+        if d.client != client { continue }
+        // Without the focus of its new World it has none there, and what it was offered before is void.
+        let mimes = if c.worlds[at].seat.sees_selection(client.raw) { c.primary_mimes(at) } else { [] }
+        c.send_selection(d, .Primary, mimes, c.worlds[at].primary_offers)
     }
     // The world it left may have had room taken by its layer surfaces.
     for i in 0..c.worlds.len() {
@@ -6964,6 +7135,11 @@ priv fn Compositor.forget_desktop_client(mut c: Compositor, client: ClientId) ne
     if home is .Some(at) { c.leave_world(client, at) }
     c.desktop.token_objects.retain({ t => t.of.client != client })
     c.desktop.locks.retain({ l => l.of.client != client })
+    for i in 0..c.desktop.constraints.len() {
+        let state = c.desktop.constraints[i].state
+        if c.desktop.constraints[i].of.client != client || !state.active { continue }
+        c.tell(.ConstraintReleased { surface: state.surface, kind: state.kind, hint: c.desktop.constraints[i].hint })
+    }
     c.desktop.constraints.retain({ r => r.of.client != client })
     c.desktop.relative_pointers.retain({ o => o.client != client })
     c.desktop.shortcuts.retain({ s => s.of.client != client })

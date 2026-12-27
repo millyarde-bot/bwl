@@ -32,6 +32,8 @@ pub struct ModifierState {
     pub group: u32
 }
 
+priv const NO_MODIFIERS: ModifierState = ModifierState { depressed: 0, latched: 0, locked: 0, group: 0 }
+
 /// One event for one protocol object of one client.
 @derive(std.Eq, std.Show)
 pub enum SeatAction {
@@ -312,6 +314,12 @@ pub fn SeatState.clear_keyboard_focus(mut s: SeatState, mut out: Vec<SeatAction>
     for focus in std.mem.replace(mut s.keyboard_focus, []) { s.leave_keyboard(focus, mut out) }
 }
 
+/// Takes the keyboard and text-input focus from one surface that is still there, if it has it.
+pub fn SeatState.leave_surface(mut s: SeatState, surface_id: u64, mut out: Vec<SeatAction>) {
+    let .Some(at) = s.keyboard_focus.find_index({ f => f.surface_id == surface_id }) else { return }
+    if s.keyboard_focus.try_remove(at) is .Some(focus) { s.leave_keyboard(focus, mut out) }
+}
+
 /// Takes the pointer out of the surfaces of `only`, or of everyone's.
 pub fn SeatState.clear_pointer_focus(mut s: SeatState, only: Option<u64>, mut out: Vec<SeatAction>) {
     for focus in std.mem.replace(mut s.pointer_focus, []) {
@@ -374,6 +382,12 @@ pub fn SeatState.send_modifiers(mut s: SeatState, client_id: u64, mods: Modifier
             out.push(.KeyboardModifiers { client_id: target, keyboard_obj: k.obj, serial, mods })
         }
     }
+}
+
+/// Lets go of the modifiers of `client_id`'s keyboard, if they still are `mods`.
+pub fn SeatState.clear_modifiers(mut s: SeatState, client_id: u64, mods: ModifierState, mut out: Vec<SeatAction>) {
+    let owner = s.key_owner(client_id)
+    if s.key_states.any({ k => k.client_id == owner && k.mods == mods }) { s.send_modifiers(client_id, NO_MODIFIERS, mut out) }
 }
 
 /// Tells `client_id` its modifiers again, as after a new keymap.
@@ -562,17 +576,21 @@ pub fn SeatState.sees_selection(s: SeatState, client_id: u64) -> bool {
     s.policy == .PerClientSpoofed || s.keyboard_focus.find_index({ f => f.client_id == client_id }).is_some()
 }
 
-/// Index of the pressed keys and modifiers `client_id` types with, created on first use.
-priv fn SeatState.key_state_at(mut s: SeatState, client_id: u64) -> u64 {
-    let owner: Option<u64> = match s.policy {
+/// Whose keyboard `client_id` types with: its own, or the seat's.
+priv fn SeatState.key_owner(s: SeatState, client_id: u64) -> Option<u64> {
+    match s.policy {
         .SingleActive => .None
         .PerClientSpoofed => .Some(client_id)
     }
+}
+
+/// Index of the pressed keys and modifiers `client_id` types with, created on first use.
+priv fn SeatState.key_state_at(mut s: SeatState, client_id: u64) -> u64 {
+    let owner = s.key_owner(client_id)
     if s.key_states.find_index({ k => k.client_id == owner }) is .Some(at) {
         return at
     }
-    let mods = ModifierState { depressed: 0, latched: 0, locked: 0, group: 0 }
-    s.key_states.push(KeyState { client_id: owner, pressed: [], mods })
+    s.key_states.push(KeyState { client_id: owner, pressed: [], mods: NO_MODIFIERS })
     s.key_states.len() - 1
 }
 

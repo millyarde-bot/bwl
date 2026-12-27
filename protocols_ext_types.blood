@@ -22,6 +22,8 @@ pub struct SyncTimelineState {
     pub client: ClientId
     pub timeline_id: u32
     pub drm_syncobj_fd: i32
+    /// The client's `wp_linux_drm_syncobj_manager_v1` that imported it, which errors of the import name.
+    pub manager_obj: u32 = 0
 }
 
 pub fn SyncTimelineState.register(t: SyncTimelineState, mut live: Vec<SyncTimelineState>) fails { SyncobjProtocolError } {

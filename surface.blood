@@ -217,6 +217,8 @@ priv struct ExtraChange {
     alpha: Option<u32> = .None
     tearing: Option<bool> = .None
     release: Option<ReleasePoint> = .None
+    /// What `wl_surface.offset` asked for.
+    offset: Option<(i32, i32)> = .None
 }
 
 /// Everything one commit carries, waiting to be applied.
@@ -277,6 +279,9 @@ pub struct SurfaceState {
     pub alpha_multiplier: u32 = std.u32.MAX
     /// Whether the client prefers a torn frame to a late one.
     pub tearing: bool = false
+    /// The sum of the offsets of the commits applied, which move the image of a cursor or a drag.
+    priv origin_x: i32 = 0
+    priv origin_y: i32 = 0
     priv pending_extra: ExtraChange = ExtraChange {}
     /// The release point of the commit that brought `committed_buffer`.
     priv release: Option<ReleasePoint> = .None
@@ -322,6 +327,9 @@ pub struct CommitOutcome {
     pub frame_callbacks: Vec<u32> = []
     /// Release points of commits whose buffer gave way, here or in a sub-surface.
     pub released_points: Vec<ReleasePoint> = []
+    /// How far the content moved from where it was, in surface coordinates.
+    pub moved_x: i32 = 0
+    pub moved_y: i32 = 0
 }
 
 /// One buffer to draw with its top-left corner at `(x, y)`, relative to the window's root surface.
@@ -460,6 +468,12 @@ pub fn SurfaceTable.set_tearing(mut t: SurfaceTable, id: SurfaceId, tearing: boo
     t.surfaces[at].pending_extra.tearing = .Some(tearing)
 }
 
+/// Sets how far the next commit moves the content.
+pub fn SurfaceTable.set_offset(mut t: SurfaceTable, id: SurfaceId, x: i32, y: i32) fails { SurfaceError } {
+    let at = t.index_of(id)?
+    t.surfaces[at].pending_extra.offset = .Some((x, y))
+}
+
 /// Numbers the next commit and gives it the release point of its buffer.
 pub fn SurfaceTable.stamp_commit(mut t: SurfaceTable, id: SurfaceId, seq: u64, release: Option<ReleasePoint>) fails { SurfaceError } {
     let at = t.index_of(id)?
@@ -480,6 +494,46 @@ pub fn region_rects(ops: [RegionOp], limit: u64) -> Vec<Rect> {
         out = move kept
     }
     out
+}
+
+/// The rectangles, none overlapping another, both regions cover of a surface of `extent`. Past `limit` it leaves some
+/// out, as [[region_rects]] does.
+pub fn shared_rects(a: InputRegion, b: InputRegion, extent: SurfaceExtent, limit: u64) -> Vec<Rect> {
+    let most = std.i32.MAX.to_u32()
+    let whole = Rect { x: 0, y: 0, width: std.num.min(extent.width, most).to_i32(), height: std.num.min(extent.height, most).to_i32() }
+    let mine = region_within(a, whole, limit)
+    let theirs = region_within(b, whole, limit)
+    let out: Vec<Rect> = []
+    for p in mine {
+        for q in theirs {
+            if overlap(p, q) is .Some(r) { out.push(r) }
+            if out.len() >= limit { return out }
+        }
+    }
+    out
+}
+
+priv fn region_within(area: InputRegion, whole: Rect, limit: u64) -> Vec<Rect> {
+    match area {
+        .Infinite => [whole]
+        .Ops(ops) => {
+            let out: Vec<Rect> = []
+            for r in region_rects(ops, limit) {
+                if overlap(r, whole) is .Some(inside) { out.push(inside) }
+            }
+            out
+        }
+    }
+}
+
+/// What two rectangles share, if that is more than an edge.
+priv fn overlap(a: Rect, b: Rect) -> Option<Rect> {
+    let (ax0, ay0, ax1, ay1) = rect_edges(a)
+    let (bx0, by0, bx1, by1) = rect_edges(b)
+    let (x0, y0) = (std.num.max(ax0, bx0), std.num.max(ay0, by0))
+    let (x1, y1) = (std.num.min(ax1, bx1), std.num.min(ay1, by1))
+    if x1 <= x0 || y1 <= y0 { return .None }
+    .Some(Rect { x: x0.to_i32(), y: y0.to_i32(), width: surface_clamp_i32(x1 - x0), height: surface_clamp_i32(y1 - y0) })
 }
 
 /// Adds the parts of `r` outside of `hole`: above, below, left and right of it.
@@ -1089,9 +1143,12 @@ priv fn SurfaceTable.apply_tree(mut t: SurfaceTable, at: u64, move change: Optio
     let out = CommitOutcome {}
     let had_content = t.surfaces[at].committed_buffer.is_some()
     let todo: Vec<SurfaceId> = []
+    let (from_x, from_y) = (t.surfaces[at].origin_x.to_i64(), t.surfaces[at].origin_y.to_i64())
     if change is .Some(own) {
         t.apply(at, move own, mut out)
     }
+    out.moved_x = surface_clamp_i32(t.surfaces[at].origin_x.to_i64() - from_x)
+    out.moved_y = surface_clamp_i32(t.surfaces[at].origin_y.to_i64() - from_y)
     let has_content = t.surfaces[at].committed_buffer.is_some()
     let shown = t.surfaces[at].role != .Unassigned
     out.newly_mapped = shown && has_content && !had_content
@@ -1152,6 +1209,14 @@ priv fn surface_apply(mut s: SurfaceState, move change: SurfaceChange, moved: bo
         .Detach => .None
         .Attach { buffer, .. } => .Some(buffer)
     }
+    // Before version 5 of the protocol the offset came with the buffer.
+    let (dx, dy): (i32, i32) = match change.buffer {
+        .Attach { dx, dy, .. } => (dx, dy)
+        .Unchanged | .Detach => (0, 0)
+    }
+    let by = change.extra.offset ?? (0, 0)
+    s.origin_x = surface_clamp_i32(s.origin_x.to_i64() + dx.to_i64() + by.0.to_i64())
+    s.origin_y = surface_clamp_i32(s.origin_y.to_i64() + dy.to_i64() + by.1.to_i64())
     let swapped = buffer != s.committed_buffer
     if swapped && s.committed_buffer is .Some(old) {
         out.released_buffers.push(old)
@@ -1210,6 +1275,7 @@ priv fn surface_merge(move first: SurfaceChange, move second: SurfaceChange, com
     if second.extra.alpha.is_some() { merged.extra.alpha = second.extra.alpha }
     if second.extra.tearing.is_some() { merged.extra.tearing = second.extra.tearing }
     if second.extra.opaque.is_some() { merged.extra.opaque = second.extra.opaque.clone() }
+    if second.extra.offset.is_some() { merged.extra.offset = second.extra.offset }
     if second.window_geometry.is_some() {
         merged.window_geometry = second.window_geometry
     }
