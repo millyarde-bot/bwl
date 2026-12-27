@@ -166,7 +166,7 @@ test "screencopy: wlr and ext preserve padding, convert every format, timestamp,
                     assert peer_read(mut p)? && peer_count(p, 41, 5) == 1
                     c.apply_output_change(HUMAN, .Added(OutputDescriptor { width: 4, height: 2, ..screen(1, "human-1") }))?
                 } else {
-                    assert peer_count(p, frame, 0) == 3 && peer_count(p, frame, 6) == 1 && peer_arg(p, frame, 1, 0)? == 0
+                    assert peer_count(p, frame, 0) == 1 && peer_arg(p, frame, 0, 0)? == bwl.proto.wayland.WL_SHM_FORMAT_XRGB8888 && peer_count(p, frame, 6) == 1 && peer_arg(p, frame, 1, 0)? == 0
                     assert peer_count(p, frame, 4) == mode
                     if mode == 1 { assert peer_arg(p, frame, 4, 0)? == 1 && peer_arg(p, frame, 4, 2)? == 2 }
                 }

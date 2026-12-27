@@ -7282,9 +7282,8 @@ priv fn Compositor.offer_capture(mut c: Compositor, at: Target, frame: u32, outp
             let (width, height) = (r#region.width.to_u32(), r#region.height.to_u32())
             c.emit(at.client) { mut w =>
                 try {
-                    for format in capture_formats() {
-                        bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_buffer(mut w, frame, format, width, height, width * 4)?
-                    }
+                    // wlr-screencopy v1-v3 sends a single preferred SHM buffer event; wf-recorder copies per event.
+                    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_buffer(mut w, frame, bwl.proto.wayland.WL_SHM_FORMAT_XRGB8888, width, height, width * 4)?
                     if at.version >= 3 { bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_buffer_done(mut w, frame)? }
                 }
             }
