@@ -23,6 +23,7 @@ priv const D_IDLE_INHIBIT: u32 = 116
 priv const D_KEYBOARDS: u32 = 117
 priv const D_LAYERS: u32 = 118
 priv const D_LOCKS: u32 = 119
+priv const D_BACKGROUND: u32 = 123
 
 priv const BUTTON: u32 = 272
 
@@ -1063,6 +1064,195 @@ test "desktop: scale, tearing, alpha, transform, opaque region and one-pixel buf
             peer_turn(mut c, mut poller, mut seen)?
             assert_ended(mut q, [D_TEARING, D_ALPHA, 40][case.to_u64()], 0)?
         }
+    }
+}
+
+test "background effect bindings match the pinned staging protocol" {
+    provide { std.sys.Host } {
+        assert_fresh("BWL_WAYLAND_PROTOCOLS_DIR", "/staging/ext-background-effect/ext-background-effect-v1.xml", "ext_background_effect_v1")?
+    }
+}
+
+priv fn peer_blur(p: TestPeer, effect: u32, area: Option<u32>) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w => try bwl.proto.ext_background_effect_v1.encode_ext_background_effect_surface_v1_set_blur_region(mut w, effect, area) }?
+}
+
+@timeout(ms: 60000)
+test "desktop: background effect advertises blur and snapshots, clears and replaces it on commit" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("bfx")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        let caps = bwl.proto.ext_background_effect_v1.EXT_BACKGROUND_EFFECT_MANAGER_V1_EVT_CAPABILITIES
+        assert peer_count(p, D_BACKGROUND, caps) == 1 && peer_arg(p, D_BACKGROUND, caps, 0)? == 1
+        map_window(mut c, mut poller, mut p, mut seen)?
+        let surface = last_window(c)
+        let ops: Vec<RegionOp> = [
+            RegionOp { add: true, rect: Rect { x: -1, y: 0, width: 5, height: 4 } },
+            RegionOp { add: false, rect: Rect { x: 1, y: 2, width: 2, height: 1 } },
+        ]
+        peer_send(p) { mut w => try bwl.proto.ext_background_effect_v1.encode_ext_background_effect_manager_v1_get_background_effect(mut w, D_BACKGROUND, 40, 20) }?
+        peer_region(p, 41, ops)?
+        peer_blur(p, 40, .Some(41))?
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_region_destroy(mut w, 41) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_blur_region(surface).is_none() && c.regions.is_empty()
+        seen.clear()
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_blur_region(surface) == .Some(ops.clone())
+        assert seen.any({ e => e is .WindowDamaged { .. } })
+        peer_blur(p, 40, .None)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_blur_region(surface) == .Some(ops.clone())
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_blur_region(surface).is_none()
+
+        peer_region(p, 42, ops)?
+        peer_blur(p, 40, .Some(42))?
+        peer_region_ops(p, 42, ops)?
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_blur_region(surface) == .Some(ops.clone())
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.ext_background_effect_v1.encode_ext_background_effect_surface_v1_destroy(mut w, 40)?
+                bwl.proto.ext_background_effect_v1.encode_ext_background_effect_manager_v1_get_background_effect(mut w, D_BACKGROUND, 43, 20)?
+                bwl.proto.ext_background_effect_v1.encode_ext_background_effect_manager_v1_destroy(mut w, D_BACKGROUND)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_blur_region(surface) == .Some(ops.clone())
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_blur_region(surface).is_none()
+        // Destroying the manager did not destroy the replacement effect.
+        peer_blur(p, 43, .Some(42))?
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_blur_region(surface).is_some()
+        peer_close(mut p)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_blur_region(surface).is_none() && c.desktop.objects.is_empty() && c.slots.is_empty() && c.regions.is_empty()
+    }
+}
+
+@timeout(ms: 60000)
+test "desktop: background effect duplicates and use after surface loss fail, inert destruction succeeds" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("bfx")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        for case in 0..3u32 {
+            let p = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+            defer peer_close(mut p)
+            peer_send(p) { mut w =>
+                try {
+                    bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 20)?
+                    bwl.proto.ext_background_effect_v1.encode_ext_background_effect_manager_v1_get_background_effect(mut w, D_BACKGROUND, 40, 20)?
+                    if case == 0 {
+                        bwl.proto.ext_background_effect_v1.encode_ext_background_effect_manager_v1_get_background_effect(mut w, D_BACKGROUND, 41, 20)?
+                    } else {
+                        bwl.proto.wayland.encode_wl_surface_destroy(mut w, 20)?
+                        if case == 1 {
+                            bwl.proto.ext_background_effect_v1.encode_ext_background_effect_surface_v1_set_blur_region(mut w, 40, .None)?
+                        } else {
+                            bwl.proto.ext_background_effect_v1.encode_ext_background_effect_surface_v1_destroy(mut w, 40)?
+                        }
+                    }
+                }
+            }?
+            peer_turn(mut c, mut poller, mut seen)?
+            if case == 2 {
+                assert still_open(mut p)?
+            } else {
+                assert_ended(mut p, if case == 0 { D_BACKGROUND } else { 40 }, 0)?
+            }
+            assert c.desktop.objects.is_empty() && c.slots.is_empty()
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "desktop: background effect survives a commit blocker and role renewal with a newer pending clear" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("bfx")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        let win = map_window(mut c, mut poller, mut p, mut seen)?
+        let surface = last_window(c)
+        let ops: Vec<RegionOp> = [RegionOp { add: true, rect: Rect { x: 1, y: 1, width: 2, height: 2 } }]
+        peer_send(p) { mut w => try bwl.proto.ext_background_effect_v1.encode_ext_background_effect_manager_v1_get_background_effect(mut w, D_BACKGROUND, 40, 20) }?
+        peer_region(p, 41, ops)?
+        peer_blur(p, 40, .Some(41))?
+        peer_turn(mut c, mut poller, mut seen)?
+        c.enqueue_commit(surface, acquire_at(7, 5))?
+        peer_blur(p, 40, .None)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert held_len(c, surface) == 1 && c.surface_blur_region(surface).is_none()
+        c.notify_sync_point(7, 5)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert held_len(c, surface) == 0 && c.surface_blur_region(surface) == .Some(ops.clone())
+        peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_toplevel_destroy(mut w, win.toplevel) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        let fresh = id_of(c, 1, 20)
+        assert fresh != surface && c.surface_blur_region(fresh) == .Some(ops.clone()) && c.surface_blur_region(surface).is_none()
+        peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_surface_get_toplevel(mut w, win.xdg, 42) }?
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_blur_region(fresh).is_none() && still_open(mut p)?
+        peer_blur(p, 40, .Some(41))?
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_blur_region(fresh) == .Some(ops.clone())
+
+        // The last region change in a synchronized child's cached commits wins, including a clear.
+        peer_subsurface(p, 50, 20, 0, 0)?
+        peer_send(p) { mut w => try bwl.proto.ext_background_effect_v1.encode_ext_background_effect_manager_v1_get_background_effect(mut w, D_BACKGROUND, 52, 50) }?
+        peer_blur(p, 52, .Some(41))?
+        peer_commit(p, 50)?
+        peer_commit(p, 50)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let child = id_of(c, 1, 50)
+        assert c.surface_blur_region(child).is_none()
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_blur_region(child) == .Some(ops.clone())
+        peer_blur(p, 52, .Some(41))?
+        peer_commit(p, 50)?
+        peer_blur(p, 52, .None)?
+        peer_commit(p, 50)?
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_blur_region(child).is_none() && still_open(mut p)?
+        c.remove_world(mut poller, AGENT_A)
+        assert c.surface_blur_region(fresh).is_none() && c.desktop.objects.is_empty() && c.slots.is_empty() && c.regions.is_empty()
     }
 }
 

@@ -230,6 +230,7 @@ priv struct SurfaceChange {
     frame_callbacks: Vec<u32>
     window_geometry: Option<Rect>
     input_region: Option<InputRegion>
+    blur_region: Option<Option<Vec<RegionOp>>> = .None
     buffer_scale: Option<i32>
     viewport: Option<ViewportState>
     below: Vec<SubsurfacePlacement>
@@ -253,6 +254,8 @@ pub struct SurfaceState {
     pub pending_frame_callbacks: Vec<u32> = []
     pub pending_window_geometry: Option<Rect> = .None
     pub pending_input_region: Option<InputRegion> = .None
+    /// No change, a pending clear, or a snapshot of the requested region.
+    pending_blur_region: Option<Option<Vec<RegionOp>>> = .None
     pub pending_buffer_scale: Option<i32> = .None
     pub pending_viewport: Option<ViewportState> = .None
     pub committed_buffer: Option<BufferRef> = .None
@@ -267,6 +270,8 @@ pub struct SurfaceState {
     pub frame_callbacks: Vec<u32> = []
     pub window_geometry: Option<Rect> = .None
     pub input_region: InputRegion = .Infinite
+    /// Surface-local operations defining the committed background blur, if requested.
+    pub blur_region: Option<Vec<RegionOp>> = .None
     pub buffer_scale: i32 = 1
     pub viewport: ViewportState = ViewportState {}
     /// The compositor's number for the last commit applied, or `0`.
@@ -601,6 +606,12 @@ pub fn SurfaceTable.add_frame_callback(mut t: SurfaceTable, id: SurfaceId, callb
 pub fn SurfaceTable.set_input_region(mut t: SurfaceTable, id: SurfaceId, area: InputRegion) fails { SurfaceError } {
     let at = t.index_of(id)?
     t.surfaces[at].pending_input_region = .Some(area.clone())
+}
+
+/// Sets the background blur region for the next commit. A null region removes blur.
+pub fn SurfaceTable.set_blur_region(mut t: SurfaceTable, id: SurfaceId, area: Option<Vec<RegionOp>>) fails { SurfaceError } {
+    let at = t.index_of(id)?
+    t.surfaces[at].pending_blur_region = .Some(area.clone())
 }
 
 /// Sets how many buffer pixels, along each side, one surface unit takes from the next commit on.
@@ -1118,6 +1129,7 @@ priv fn SurfaceTable.take_pending(mut t: SurfaceTable, at: u64) -> SurfaceChange
         frame_callbacks: std.mem.replace(mut t.surfaces[at].pending_frame_callbacks, []),
         window_geometry: std.mem.replace(mut t.surfaces[at].pending_window_geometry, .None),
         input_region: std.mem.replace(mut t.surfaces[at].pending_input_region, .None),
+        blur_region: std.mem.replace(mut t.surfaces[at].pending_blur_region, .None),
         buffer_scale: std.mem.replace(mut t.surfaces[at].pending_buffer_scale, .None),
         viewport: std.mem.replace(mut t.surfaces[at].pending_viewport, .None),
         below: move below,
@@ -1231,6 +1243,11 @@ priv fn surface_apply(mut s: SurfaceState, move change: SurfaceChange, moved: bo
     let transform = change.extra.transform ?? s.buffer_transform
     let alpha = change.extra.alpha ?? s.alpha_multiplier
     let resized = scale != s.buffer_scale || viewport != s.viewport || transform != s.buffer_transform || alpha != s.alpha_multiplier
+    // A changed effect needs a redraw even without a new buffer or client damage.
+    if change.blur_region is .Some(area) && area != s.blur_region {
+        s.blur_region = area.clone()
+        resized = true
+    }
     s.buffer_scale = scale
     s.viewport = viewport
     s.buffer_transform = transform
@@ -1281,6 +1298,9 @@ priv fn surface_merge(move first: SurfaceChange, move second: SurfaceChange, com
     }
     if second.input_region.is_some() {
         merged.input_region = second.input_region.clone()
+    }
+    if second.blur_region.is_some() {
+        merged.blur_region = second.blur_region.clone()
     }
     if second.buffer_scale.is_some() {
         merged.buffer_scale = second.buffer_scale

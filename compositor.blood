@@ -138,6 +138,7 @@ priv struct SurfaceRec {
 priv struct SurfaceObjects {
     fractional: u32 = 0
     alpha: u32 = 0
+    background_effect: u32 = 0
     tearing: u32 = 0
     sync: u32 = 0
     states: WindowStates = WindowStates {}
@@ -350,6 +351,8 @@ priv enum Request {
     Presentation(bwl.proto.presentation_time.WpPresentationRequest)
     AlphaModifier(bwl.proto.alpha_modifier_v1.WpAlphaModifierV1Request)
     AlphaSurface(bwl.proto.alpha_modifier_v1.WpAlphaModifierSurfaceV1Request)
+    BackgroundManager(bwl.proto.ext_background_effect_v1.ExtBackgroundEffectManagerV1Request)
+    BackgroundSurface(bwl.proto.ext_background_effect_v1.ExtBackgroundEffectSurfaceV1Request)
     CursorShapeManager(bwl.proto.cursor_shape_v1.WpCursorShapeManagerV1Request)
     CursorShapeDevice(bwl.proto.cursor_shape_v1.WpCursorShapeDeviceV1Request)
     ControlManager(bwl.proto.ext_data_control_v1.ExtDataControlManagerV1Request)
@@ -1167,6 +1170,7 @@ priv fn take_pending_state(mut t: SurfaceTable, at: u64) -> SurfaceChange {
         frame_callbacks: std.mem.replace(mut t.surfaces[at].pending_frame_callbacks, []),
         window_geometry: std.mem.replace(mut t.surfaces[at].pending_window_geometry, .None),
         input_region: std.mem.replace(mut t.surfaces[at].pending_input_region, .None),
+        blur_region: std.mem.replace(mut t.surfaces[at].pending_blur_region, .None),
         buffer_scale: std.mem.replace(mut t.surfaces[at].pending_buffer_scale, .None),
         viewport: std.mem.replace(mut t.surfaces[at].pending_viewport, .None),
         below: move below,
@@ -1211,6 +1215,7 @@ priv fn put_pending_state(mut t: SurfaceTable, at: u64, move state: SurfaceChang
     t.surfaces[at].pending_frame_callbacks = state.frame_callbacks.clone()
     t.surfaces[at].pending_window_geometry = state.window_geometry
     t.surfaces[at].pending_input_region = state.input_region.clone()
+    t.surfaces[at].pending_blur_region = state.blur_region.clone()
     t.surfaces[at].pending_buffer_scale = state.buffer_scale
     t.surfaces[at].pending_viewport = state.viewport
     t.surfaces[at].pending_extra = state.extra.clone()
@@ -1956,6 +1961,10 @@ priv fn decode_request(interface: str, opcode: u16, mut r: WireReader, data: [u8
             (bwl.proto.linux_dmabuf_v1.decode_zwp_linux_dmabuf_feedback_v1_request(opcode, mut r, data, fds)?).map { move q => Request.DmabufFeedback(q) }
         "wp_presentation" =>
             (bwl.proto.presentation_time.decode_wp_presentation_request(opcode, mut r, data, fds)?).map { move q => Request.Presentation(q) }
+        "ext_background_effect_manager_v1" =>
+            (bwl.proto.ext_background_effect_v1.decode_ext_background_effect_manager_v1_request(opcode, mut r, data, fds)?).map { move q => Request.BackgroundManager(q) }
+        "ext_background_effect_surface_v1" =>
+            (bwl.proto.ext_background_effect_v1.decode_ext_background_effect_surface_v1_request(opcode, mut r, data, fds)?).map { move q => Request.BackgroundSurface(q) }
         "wp_alpha_modifier_v1" =>
             (bwl.proto.alpha_modifier_v1.decode_wp_alpha_modifier_v1_request(opcode, mut r, data, fds)?).map { move q => Request.AlphaModifier(q) }
         "wp_alpha_modifier_surface_v1" =>
@@ -2133,6 +2142,8 @@ priv fn Compositor.handle_message(mut c: Compositor, mut poller: std.sys.Poller,
         .DmabufFeedback(.Destroy) => c.drop_object(at)
         .Presentation(q) => c.on_presentation(at, q)?
         .AlphaModifier(q) => c.on_alpha_modifier(at, q)?
+        .BackgroundManager(q) => c.on_background_manager(at, q)?
+        .BackgroundSurface(q) => c.on_background_surface(at, q)?
         .AlphaSurface(q) => c.on_alpha_surface(at, q)?
         .CursorShapeManager(q) => c.on_cursor_shape_manager(at, q)?
         .CursorShapeDevice(q) => c.on_cursor_shape_device(at, q)?
@@ -2360,6 +2371,11 @@ priv fn Compositor.bind_global(mut c: Compositor, at: Target, name: u32, id: Unt
         "zwp_linux_dmabuf_v1" => if version < 4 {
             let formats = c.dmabuf_formats.clone()
             c.emit(client) { mut w => try put_dmabuf_formats(mut w, obj, version, formats) }
+        }
+        "ext_background_effect_manager_v1" => c.emit(client) { mut w =>
+            try bwl.proto.ext_background_effect_v1.encode_ext_background_effect_manager_v1_capabilities(
+                mut w, obj, bwl.proto.ext_background_effect_v1.EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR,
+            )
         }
         "wp_presentation" => c.emit(client) { mut w => try bwl.proto.presentation_time.encode_wp_presentation_clock_id(mut w, obj, CLOCK_MONOTONIC) }
         _ => ()
@@ -3496,7 +3512,7 @@ priv fn Compositor.retire_surface(mut c: Compositor, surface: SurfaceId, mut out
 }
 
 /// Takes the role object from `rec`, so that the client may assign the role anew. [[SurfaceTable]] gives a
-/// surface a role only once, so the `wl_surface` continues as a new, empty surface. Its input region, scale and
+/// surface a role only once, so the `wl_surface` continues as a new, empty surface. Its input and blur regions, scale and
 /// viewport are the `wl_surface`'s own state and stay.
 priv fn Compositor.renew_surface(mut c: Compositor, rec: SurfaceRec, mut out: Vec<CompositorEvent>) -> SurfaceRec needs { SocketIo, std.sys.Fs, DmabufBackend } {
     let surface = c.surfaces.create_surface(rec.client.raw, rec.surface_obj)
@@ -3507,7 +3523,10 @@ priv fn Compositor.renew_surface(mut c: Compositor, rec: SurfaceRec, mut out: Ve
         c.surfaces.surfaces[i].viewport = viewport ?? c.surfaces.surfaces[i].viewport
         if area is .Some(ops) { c.surfaces.surfaces[i].input_region = ops.clone() }
         if c.held.get_view(rec.surface.raw) is .Some(waiting) {
-            for h in waiting.view_of() { apply_extra(mut c.surfaces.surfaces[i], h.change.extra) }
+            for h in waiting.view_of() {
+                if h.change.blur_region is .Some(blur) { c.surfaces.surfaces[i].blur_region = blur.clone() }
+                apply_extra(mut c.surfaces.surfaces[i], h.change.extra)
+            }
         }
     }
     c.retire_surface(rec.surface, mut out)
@@ -3520,16 +3539,18 @@ priv fn Compositor.renew_surface(mut c: Compositor, rec: SurfaceRec, mut out: Ve
     fresh
 }
 
-/// Gives `to` the input region, scale and viewport of `from`: the committed ones, counting a commit that waits
+/// Gives `to` the input and blur regions, scale and viewport of `from`: the committed ones, counting a commit that waits
 /// for a parent, and the pending ones. Like [[move_popup]], this reaches into the table's state.
 priv fn copy_surface_state(mut t: SurfaceTable, from: SurfaceId, to: SurfaceId) {
     let .Some(old) = surface_find(t, from) else { return }
     let .Some(new) = surface_find(t, to) else { return }
     let current = t.surfaces[old].input_region.clone()
+    let blur = t.surfaces[old].blur_region.clone()
     let scale = t.surfaces[old].buffer_scale
     let viewport = t.surfaces[old].viewport
     if t.surfaces[old].cached is .Some(change) {
         if change.input_region is .Some(waiting) { current = waiting.clone() }
+        if change.blur_region is .Some(waiting) { blur = waiting.clone() }
         scale = change.buffer_scale ?? scale
         viewport = change.viewport ?? viewport
     }
@@ -3542,6 +3563,8 @@ priv fn copy_surface_state(mut t: SurfaceTable, from: SurfaceId, to: SurfaceId) 
     t.surfaces[new].pending_extra = ExtraChange { release: .None, ..t.surfaces[old].pending_extra.clone() }
     t.surfaces[new].input_region = move current
     t.surfaces[new].pending_input_region = move pending
+    t.surfaces[new].blur_region = move blur
+    t.surfaces[new].pending_blur_region = t.surfaces[old].pending_blur_region.clone()
     t.surfaces[new].buffer_scale = scale
     t.surfaces[new].pending_buffer_scale = t.surfaces[old].pending_buffer_scale
     t.surfaces[new].viewport = viewport
@@ -4426,7 +4449,7 @@ priv fn Compositor.forget_client(mut c: Compositor, mut poller: std.sys.Poller, 
 
 // The desktop protocols of `CompositorConfig.desktop_protocols`.
 
-priv const DESKTOP_GLOBAL_COUNT: u32 = 23
+priv const DESKTOP_GLOBAL_COUNT: u32 = 24
 
 /// `CLOCK_MONOTONIC`, the clock of the timestamps clients get.
 priv const CLOCK_MONOTONIC: u32 = 1
@@ -4674,6 +4697,7 @@ priv fn desktop_global_at(name: u32) -> Option<(str, u32, GlobalClass)> {
         20 => .Some((bwl.proto.wlr_screencopy_v1.ZWLR_SCREENCOPY_MANAGER_V1_INTERFACE, 3, .Screencopy))
         21 => .Some((bwl.proto.ext_image_capture_source_v1.EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_INTERFACE, 1, .ImageCopyCapture))
         22 => .Some((bwl.proto.ext_image_copy_capture_v1.EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_INTERFACE, 1, .ImageCopyCapture))
+        23 => .Some((bwl.proto.ext_background_effect_v1.EXT_BACKGROUND_EFFECT_MANAGER_V1_INTERFACE, 1, .Core))
         _ => .None
     }
 }
@@ -4764,6 +4788,13 @@ priv fn Compositor.is_shown(c: Compositor, surface: SurfaceId) -> bool {
         .Some(state) => state.committed_buffer.is_some()
         .None => false
     }
+}
+
+/// The committed background blur operations in surface-local coordinates. Clip to the surface when drawing.
+pub fn Compositor.surface_blur_region(c: Compositor, surface: SurfaceId) -> Option<Vec<RegionOp>> {
+    let .Some(state) = c.surfaces.get_view(surface) else { return .None }
+    let .Some(ops) = state.blur_region else { return .None }
+    if ops.is_empty() { .None } else { .Some(ops.clone()) }
 }
 
 /// The state of the protocols that extend `wl_surface`, as last committed.
@@ -5133,6 +5164,44 @@ priv fn Compositor.present_on_timer(mut c: Compositor, rec: SurfaceRec) needs { 
 }
 
 // What extends one wl_surface.
+
+priv fn Compositor.on_background_manager(mut c: Compositor, at: Target, q: bwl.proto.ext_background_effect_v1.ExtBackgroundEffectManagerV1Request) fails { Fault } {
+    match q {
+        .Destroy => c.drop_object(at)
+        .GetBackgroundEffect { id, surface } => {
+            let rec = c.surface_arg(at.client, surface)?
+            let objects = c.objects_of(rec.slot)
+            if objects.background_effect != 0 {
+                fail fault(at.object, bwl.proto.ext_background_effect_v1.EXT_BACKGROUND_EFFECT_MANAGER_V1_ERROR_BACKGROUND_EFFECT_EXISTS, "the surface already has a background effect")
+            }
+            c.add_object(at.client, id, bwl.proto.ext_background_effect_v1.EXT_BACKGROUND_EFFECT_SURFACE_V1_INTERFACE, at.version, rec.slot)?
+            c.desktop.objects.insert(rec.slot, SurfaceObjects { background_effect: id, ..objects })
+        }
+    }
+}
+
+priv fn Compositor.on_background_surface(mut c: Compositor, at: Target, q: bwl.proto.ext_background_effect_v1.ExtBackgroundEffectSurfaceV1Request) fails { Fault } {
+    let live = c.rec_of_slot(at.tag)
+    match q {
+        .Destroy => {
+            if live is .Some(rec) {
+                c.desktop.objects.insert(rec.slot, SurfaceObjects { background_effect: 0, ..c.objects_of(rec.slot) })
+                c.check(rec, try c.surfaces.set_blur_region(rec.surface, .None))?
+            }
+            c.drop_object(at)
+        }
+        .SetBlurRegion { region_ } => {
+            let .Some(rec) = live else {
+                fail fault(at.object, bwl.proto.ext_background_effect_v1.EXT_BACKGROUND_EFFECT_SURFACE_V1_ERROR_SURFACE_DESTROYED, "the wl_surface is gone")
+            }
+            let area: Option<Vec<RegionOp>> = match c.region_arg(at.client, region_)? {
+                .Infinite => .None
+                .Ops(ops) => .Some(ops.clone())
+            }
+            c.check(rec, try c.surfaces.set_blur_region(rec.surface, area))?
+        }
+    }
+}
 
 priv fn Compositor.on_alpha_modifier(mut c: Compositor, at: Target, q: bwl.proto.alpha_modifier_v1.WpAlphaModifierV1Request) fails { Fault } {
     match q {
