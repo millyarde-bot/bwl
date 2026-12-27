@@ -111,6 +111,12 @@ test "Stage: discover and capture only after binding a manager; hotplug stays pr
         c.apply_output_change(HUMAN, .Added(stage))?
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut p)? && stage_names(p)?.len() == 2
+        let ext = join_world(mut c, mut poller, path, mut seen)?
+        defer peer_close(mut ext)
+        assert stage_names(ext)?.len() == 1
+        bind_as(ext, DESKTOP_GLOBAL_BASE + 22, "ext_image_copy_capture_manager_v1", 1, 90)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut ext)? && stage_names(ext)?.len() == 2
         assert peer_read(mut bar)? && bar.log.len() == ordinary && stage_names(bar)?.len() == 1
     }
 }
@@ -290,4 +296,52 @@ test "world_client_pids tracks windowless, rehomed and disconnected clients" {
         peer_turn(mut c, mut poller, mut seen)?
         assert c.world_client_pids(AGENT_B).is_empty()
     }
+}
+
+
+priv layer SyntheticPidIo(move next: std.sync.Atomic<u64>): SocketIo needs { SocketIo } {
+    fn listen(path: str, backlog: i32) -> i32 fails { std.sys.IoError } { SocketIo.listen(path, backlog)? }
+    fn accept(listener: i32) -> Option<i32> fails { std.sys.IoError } { SocketIo.accept(listener)? }
+    fn recv_scm(fd: i32, mut buf: [u8], mut fds: [i32]) -> ScmRecvStep fails { std.sys.IoError } { SocketIo.recv_scm(fd, mut buf, mut fds)? }
+    fn send_scm(fd: i32, data: [u8], fds: [i32]) -> ScmSendStep fails { std.sys.IoError } { SocketIo.send_scm(fd, data, fds)? }
+    fn peer_pid(_fd: i32) -> i32 {
+        let n = next.fetch_add(1, .SeqCst)
+        if n == 0 { 0 } else if n == 1 { 4242 } else { 7777 }
+    }
+    fn close_fd(fd: i32) { SocketIo.close_fd(fd) }
+}
+
+@timeout(ms: 30000)
+test "world_client_pids preserves unknown PID 0 and distinct PIDs, and frozen rehome fails cleanly" {
+    let seq = std.sync.Atomic.new(0u64)
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } { provide { SyntheticPidIo(move seq) } {
+        let dir = short_dir_open("mz")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p0 = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p0)
+        let p1 = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p1)
+        let p2 = join_world(mut c, mut poller, short_dir_join(dir, "b"), mut seen)?
+        defer peer_close(mut p2)
+        assert c.world_client_pids(AGENT_A) == [0, 4242]
+        assert c.world_client_pids(AGENT_B) == [7777]
+        assert c.set_world_suspended(AGENT_B, true)
+        assert (try c.rehome_client(ClientId { raw: 2 }, AGENT_B)) == .Err(.WorldFrozen { world: AGENT_B })
+        assert c.world_client_pids(AGENT_A) == [0, 4242]
+        assert c.world_client_pids(AGENT_B) == [7777]
+        assert (try c.rehome_client(ClientId { raw: 3 }, AGENT_A)) == .Err(.WorldFrozen { world: AGENT_B })
+        assert c.world_client_pids(AGENT_B) == [7777]
+        assert c.set_world_suspended(AGENT_B, false)
+        c.rehome_client(ClientId { raw: 2 }, AGENT_B)?
+        assert c.world_client_pids(AGENT_A) == [0]
+        assert c.world_client_pids(AGENT_B) == [4242, 7777]
+    } }
 }

@@ -682,7 +682,7 @@ pub fn Compositor.world_suspended(c: Compositor, world: WorldId) -> bool {
     c.worlds[at].suspended
 }
 
-/// PIDs of every live client currently homed in `world`, including windowless and rehomed clients.
+/// PIDs of every live client currently homed in `world`, including windowless, rehomed, and unknown-PID (`0`) clients.
 pub fn Compositor.world_client_pids(c: Compositor, world: WorldId) -> Vec<i32> {
     let out: Vec<i32> = []
     if c.world_at(world).is_none() { return out }
@@ -691,7 +691,8 @@ pub fn Compositor.world_client_pids(c: Compositor, world: WorldId) -> Vec<i32> {
     for raw in ids {
         if c.homes.lookup(raw) != .Some(world) { continue }
         if c.server.client_view(ClientId { raw }) is .Some(conn) {
-            if conn.pid > 0 && !out.contains(conn.pid) { out.push(conn.pid) }
+            let pid = if conn.pid > 0 { conn.pid } else { 0 }
+            if !out.contains(pid) { out.push(pid) }
         }
     }
     move out
@@ -860,6 +861,8 @@ pub fn Compositor.rehome_client(mut c: Compositor, client: ClientId, target: Wor
     let to = c.known_world(target)?
     let .Some(from) = c.home(client) else { fail .InvalidInput { detail: "no client ${client.raw}" } }
     if from == to { return }
+    if c.worlds[from].suspended { fail .WorldFrozen { world: c.worlds[from].config.id } }
+    if c.worlds[to].suspended { fail .WorldFrozen { world: target } }
     if c.privileged.contains(client) && c.worlds[to].config.globals == GlobalScopePolicy.agent() {
         fail .InvalidInput { detail: "client ${client.raw} bound a global World ${target.raw} does not allow" }
     }
