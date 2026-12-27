@@ -3571,12 +3571,42 @@ test "color management: scRGB, held state, role renewal and cached subsurface me
     }
 }
 
-priv fn test_icc_header() -> Vec<u8> {
-    let profile = Vec.filled<u8>(132, 0)
-    profile[3] = 132
+priv fn icc_put_word(mut bytes: Vec<u8>, at: u64, value: u64) {
+    let word = value
+    for i in 0..4 {
+        bytes[at + 3 - i] = (word % 256).to_u8()
+        word /= 256
+    }
+}
+
+/// Six matrix/TRC tags: D50-adapted sRGB colorants and gamma 2.2 curves.
+priv fn test_rgb_icc() -> Vec<u8> {
+    let profile = Vec.filled<u8>(312, 0)
+    icc_put_word(mut profile, 0, profile.len())
     profile[8] = 4
     for i in 0..12 { profile[12 + i] = "mntrRGB XYZ ".byte(i) }
     for i in 0..4 { profile[36 + i] = "acsp".byte(i) }
+    icc_put_word(mut profile, 128, 6)
+    let matrix: [u64; 9] = [28579, 14582, 913, 25236, 46981, 6364, 9377, 3973, 46804]
+    for i in 0..6 {
+        let entry = 132 + i * 12
+        let offset = if i < 3 { 204 + i * 20 } else { 264 + (i - 3) * 16 }
+        let sig = if i < 3 { "XYZ " } else { "curv" }
+        for k in 0..4 {
+            profile[entry + k] = "rXYZgXYZbXYZrTRCgTRCbTRC".byte(4 * i + k)
+            profile[offset + k] = sig.byte(k)
+        }
+        icc_put_word(mut profile, entry + 4, offset)
+        if i < 3 {
+            icc_put_word(mut profile, entry + 8, 20)
+            for k in 0..3 { icc_put_word(mut profile, offset + 8 + k * 4, matrix[i * 3 + k]) }
+        } else {
+            icc_put_word(mut profile, entry + 8, 14)
+            icc_put_word(mut profile, offset + 8, 1)
+            profile[offset + 12] = 2
+            profile[offset + 13] = 51
+        }
+    }
     profile
 }
 
@@ -3596,7 +3626,7 @@ test "color management: ICC memfd offset, lifetime, unsupported header and read-
         defer peer_close(mut p)
         let _ = map_window(mut c, mut poller, mut p, mut seen)?
         let data: Vec<u8> = [2, 4, 6]
-        data.append_move(test_icc_header())
+        data.append_move(test_rgb_icc())
         let file = memfd_from_bytes(c"bwl-color-icc", data, true)?
         defer std.sys.Net.close_quiet(move file)
         let raw = file.borrow().raw_fd()
@@ -3605,12 +3635,12 @@ test "color management: ICC memfd offset, lifetime, unsupported header and read-
             try {
                 bwl.proto.color_management_v1.encode_wp_color_manager_v1_get_surface(mut w, D_COLOR, 40, 20)?
                 bwl.proto.color_management_v1.encode_wp_color_manager_v1_create_icc_creator(mut w, D_COLOR, 41)?
-                bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_set_icc_file(mut w, 41, raw, 3, 132)?
+                bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_set_icc_file(mut w, 41, raw, 3, 312)?
                 bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_create(mut w, 41, 42)?
                 bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_set_image_description(mut w, 40, 42, 0)?
                 bwl.proto.color_management_v1.encode_wp_image_description_v1_destroy(mut w, 42)?
                 bwl.proto.color_management_v1.encode_wp_color_manager_v1_create_icc_creator(mut w, D_COLOR, 43)?
-                bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_set_icc_file(mut w, 43, raw, 0, 132)?
+                bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_set_icc_file(mut w, 43, raw, 0, 312)?
                 bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_create(mut w, 43, 44)?
                 bwl.proto.color_management_v1.encode_wp_image_description_v1_destroy(mut w, 44)?
             }
@@ -3620,8 +3650,8 @@ test "color management: ICC memfd offset, lifetime, unsupported header and read-
         assert peer_read(mut p)? && open_count(link)? == 1
         assert peer_arg(p, 44, 0, 0)? == 1 && peer_count(p, 44, 1) == 0
         let identity = peer_arg(p, 42, 1, 0)?
-        assert c.surface_color_desc(last_window(c)) == .Some(SurfaceColorDesc { identity, icc_bytes: test_icc_header() })
-        c.set_output_color_desc(HUMAN, 1, SurfaceColorDesc { icc_bytes: test_icc_header() })
+        assert c.surface_color_desc(last_window(c)) == .Some(SurfaceColorDesc { identity, icc_bytes: test_rgb_icc() })
+        c.set_output_color_desc(HUMAN, 1, SurfaceColorDesc { icc_bytes: test_rgb_icc() })
         let before = p.fds.len()
         peer_send(p) { mut w =>
             try {
@@ -3635,11 +3665,11 @@ test "color management: ICC memfd offset, lifetime, unsupported header and read-
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut p)? && p.fds.len() == before + 1
         assert peer_arg(p, 46, 1, 0)? != peer_arg(p, 47, 1, 0)?
-        assert peer_arg(p, 48, 1, 0)? == 132 && peer_count(p, 48, 0) == 1
+        assert peer_arg(p, 48, 1, 0)? == 312 && peer_count(p, 48, 0) == 1
         assert peer_count(p, 49, 1) == 0 && peer_arg(p, 49, 3, 0)? == 1
-        let read = Vec.filled<u8>(132, 0)
+        let read = Vec.filled<u8>(312, 0)
         scm_pread_exact(p.fds[before], mut read, 0)?
-        assert read == test_icc_header()
+        assert read == test_rgb_icc()
     }
 }
 
@@ -3722,5 +3752,206 @@ test "color management: protocol errors name the responsible object and disconne
             assert open_count(link)? == 1
         }
         assert c.desktop.colors.images.is_empty() && c.desktop.colors.creators.is_empty() && c.desktop.colors.feedback.is_empty()
+    }
+}
+
+priv fn peer_icc(p: TestPeer, creator: u32, image: u32, bytes: [u8]) needs { ScmSys, std.sys.Net } fails { std.os.Errno } {
+    let file = memfd_from_bytes(c"bwl-color-icc", bytes, true)?
+    defer std.sys.Net.close_quiet(move file)
+    let raw = file.borrow().raw_fd()
+    let length = bytes.len().to_u32()
+    peer_send(p) { mut w =>
+        try {
+            bwl.proto.color_management_v1.encode_wp_color_manager_v1_create_icc_creator(mut w, D_COLOR, creator)?
+            bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_set_icc_file(mut w, creator, raw, 0, length)?
+            if image != 0 { bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_create(mut w, creator, image)? }
+        }
+    }?
+}
+
+test "color management: malformed ICC directories and curves fail rather than becoming ready" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("cc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let config = desktop_config(short_dir_join(dir, ""))
+        let c = open_desktop(config, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        for case in 0..12 {
+            let bytes = test_rgb_icc()
+            match case {
+                0 => {
+                    bytes = bytes.slice(0, 132)
+                    icc_put_word(mut bytes, 0, 132)
+                    icc_put_word(mut bytes, 128, 0)
+                }
+                1 => icc_put_word(mut bytes, 128, 16) // truncated directory
+                2 => icc_put_word(mut bytes, 136, 4294967292)
+                3 => icc_put_word(mut bytes, 140, 4294967295)
+                4 => bytes[192] = 0 // missing bTRC
+                5 => bytes[132] = 0 // missing rXYZ
+                6 => icc_put_word(mut bytes, 136, 200) // inside directory
+                7 => icc_put_word(mut bytes, 140, 19) // short XYZ
+                8 => icc_put_word(mut bytes, 272, 4294967295) // short curv
+                9 => bytes[204] = 0 // wrong XYZ type
+                10 => bytes[264] = 0 // wrong curve type
+                _ => {
+                    for i in 0..4 { bytes[264 + i] = "para".byte(i) }
+                    icc_put_word(mut bytes, 176, 16)
+                    bytes[273] = 4 // seven parameters do not fit
+                }
+            }
+            let id = (200 + 2 * case).to_u32()
+            peer_icc(p, id, id + 1, bytes)?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)?
+            assert peer_arg(p, id + 1, 0, 0)? == bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_CAUSE_UNSUPPORTED
+            assert peer_count(p, id + 1, 1) == 0 && c.desktop.colors.images.is_empty()
+        }
+        let v2 = test_rgb_icc()
+        v2[8] = 2
+        peer_icc(p, 60, 61, v2)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_count(p, 61, 1) == 1
+    }
+}
+
+test "color management: ICC quota follows creators, images, pending, held and committed copies" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("cc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let config = desktop_config(short_dir_join(dir, ""))
+        config.client_quota.max_icc_bytes = 624
+        let c = open_desktop(config, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        let _ = map_window(mut c, mut poller, mut p, mut seen)?
+        let surface = last_window(c)
+        let profile = test_rgb_icc()
+        peer_icc(p, 41, 0, profile)?
+        peer_icc(p, 43, 44, profile)?
+        peer_icc(p, 45, 46, profile)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_count(p, 44, 1) == 1 && peer_arg(p, 46, 0, 0)? == 1
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_create(mut w, 41, 42)?
+                bwl.proto.color_management_v1.encode_wp_image_description_v1_destroy(mut w, 44)?
+                bwl.proto.color_management_v1.encode_wp_color_manager_v1_get_surface(mut w, D_COLOR, 40, 20)?
+                bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_set_image_description(mut w, 40, 42, 0)?
+                bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_set_image_description(mut w, 40, 42, 1)?
+            }
+        }?
+        peer_icc(p, 47, 48, profile)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_count(p, 42, 1) == 1 && peer_arg(p, 48, 0, 0)? == 1
+        c.enqueue_commit(surface, acquire_at(7, 5))?
+        peer_icc(p, 49, 50, profile)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_arg(p, 50, 0, 0)? == 1 && held_len(c, surface) == 1
+        peer_send(p) { mut w => try bwl.proto.color_management_v1.encode_wp_image_description_v1_destroy(mut w, 42) }?
+        peer_icc(p, 51, 52, profile)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_count(p, 52, 1) == 1
+        c.notify_sync_point(7, 5)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_color_desc(surface).is_some()
+        peer_icc(p, 53, 54, profile)?
+        peer_send(p) { mut w => try bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_unset_image_description(mut w, 40) }?
+        peer_commit(p, 20)?
+        peer_icc(p, 55, 56, profile)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_arg(p, 54, 0, 0)? == 1 && peer_count(p, 56, 1) == 1
+        assert c.surface_color_desc(surface).is_none()
+        peer_send(p) { mut w => try bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_set_image_description(mut w, 40, 52, 0) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert_ended(mut p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_ERROR_NO_MEMORY)?
+        assert c.desktop.colors.images.is_empty() && c.desktop.colors.creators.is_empty()
+    }
+}
+
+test "color management: hundreds of output and preferred images share a single 4 MiB ICC snapshot" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("cc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let config = desktop_config(short_dir_join(dir, ""))
+        config.client_quota.max_icc_bytes = 0
+        let c = open_desktop(config, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        let profile = test_rgb_icc()
+        profile.append_move(Vec.filled<u8>(4194304 - profile.len(), 0))
+        icc_put_word(mut profile, 0, 4194304)
+        c.set_output_color_desc(HUMAN, 1, SurfaceColorDesc { icc_bytes: move profile })
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 20)?
+                bwl.proto.color_management_v1.encode_wp_color_manager_v1_get_output(mut w, D_COLOR, 40, PEER_OUTPUT)?
+                bwl.proto.color_management_v1.encode_wp_color_manager_v1_get_surface_feedback(mut w, D_COLOR, 41, 20)?
+                for i in 0..200 {
+                    let id = (1000 + 3 * i).to_u32()
+                    bwl.proto.color_management_v1.encode_wp_color_management_output_v1_get_image_description(mut w, 40, id)?
+                    bwl.proto.color_management_v1.encode_wp_color_management_surface_feedback_v1_get_preferred(mut w, 41, id + 1)?
+                    bwl.proto.color_management_v1.encode_wp_color_management_surface_feedback_v1_get_preferred_parametric(mut w, 41, id + 2)?
+                }
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && c.desktop.colors.images.len() == 600
+        // The socket may fill before all 600 ready events have drained.
+        while peer_count(p, 1599, 1) == 0 {
+            let before = p.log.len()
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)? && p.log.len() > before
+        }
+        let identity = peer_arg(p, 1000, 1, 0)?
+        let parametric = peer_arg(p, 1002, 1, 0)?
+        assert identity != parametric
+        for i in 0..600 {
+            let id = (1000 + i).to_u32()
+            let expected = if i % 3 == 2 { parametric } else { identity }
+            assert peer_arg(p, id, 1, 0)? == expected && c.desktop.colors.images[i].source is .Output(snapshot) && snapshot == expected
+        }
+        let index = c.desktop.colors.snapshots.find_index({ s => s.desc.identity == identity }) ?? 0
+        assert c.desktop.colors.snapshots.len() == 3 && c.desktop.colors.snapshots[index].refs == 401
+        assert c.desktop.colors.snapshots[index].desc.icc_bytes.len() == 4194304
+        c.set_output_color_desc(HUMAN, 1, hdr_snapshot(0))
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.color_management_v1.encode_wp_image_description_v1_get_information(mut w, 1000, 50)?
+                for i in 0..200 {
+                    bwl.proto.color_management_v1.encode_wp_image_description_v1_destroy(mut w, (1002 + 3 * i).to_u32())?
+                }
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_arg(p, 50, 1, 0)? == 4194304
+        assert !c.desktop.colors.snapshots.any({ s => s.desc.identity == parametric })
+        peer_close(mut p)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.desktop.colors.snapshots.len() == 2 && !c.desktop.colors.snapshots.any({ s => s.desc.identity == identity })
+        c.apply_output_change(HUMAN, .Removed { id: 1 })?
+        assert c.desktop.colors.snapshots.len() == 1
     }
 }

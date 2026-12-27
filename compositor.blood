@@ -152,7 +152,7 @@ priv struct SurfaceObjects {
 /// An output of a World and the registry name of its global.
 priv struct WorldOutput {
     name: u32
-    color: SurfaceColorDesc = SurfaceColorDesc { identity: 1 }
+    color_id: u32 = 1
     parametric_id: u32 = 1
     desc: OutputDescriptor
 }
@@ -659,6 +659,9 @@ pub fn Compositor.remove_world(mut c: Compositor, mut poller: std.sys.Poller, wo
     let seen = std.mem.replace(mut c.backlog, [])
     for client in gone { c.forget_client(mut poller, client, mut seen) }
     c.backlog = move seen
+    if c.world_at(world) is .Some(at) {
+        for output in c.worlds[at].outputs { c.desktop.colors.release_output(output) }
+    }
     c.worlds.retain({ w => w.config.id != world })
     remove_sockets(paths)
 }
@@ -764,6 +767,7 @@ pub fn Compositor.apply_output_change(mut c: Compositor, world: WorldId, change:
             let .Some(i) = found else { fail .InvalidInput { detail: "no output $id" } }
             let .Some(gone) = c.worlds[at].outputs.try_remove(i) else { return }
             c.refresh_captures()
+            c.desktop.colors.release_output(gone)
             c.desktop.usable.remove(gone.name)
             c.place_surfaces(world)
             c.place_shell(at)
@@ -7680,6 +7684,9 @@ priv fn Compositor.forget_desktop_client(mut c: Compositor, client: ClientId) ne
     if !c.config.desktop_protocols { return }
     let home = c.home(client)
     if home is .Some(at) { c.leave_world(client, at) }
+    for id in [image.source.snapshot_id() for image in c.desktop.colors.images if image.of.client == client] {
+        c.desktop.colors.release_snapshot(id)
+    }
     c.desktop.colors.images.retain({ image => image.of.client != client })
     c.desktop.colors.creators.retain({ creator => creator.of.client != client })
     c.desktop.colors.feedback.retain({ feedback => feedback.of.client != client })
@@ -8114,14 +8121,80 @@ priv struct ColorState {
     next_id: u32 = 2
     creators: Vec<ColorCreator> = []
     images: Vec<ColorImage> = []
+    snapshots: Vec<ColorSnapshot> = [ColorSnapshot { desc: SurfaceColorDesc { identity: 1 } }]
     feedback: Vec<ColorFeedback> = []
     outputs: Vec<OutputRec> = []
 }
 
+/// One reference from the publishing output, plus one per live output image.
+/// The default SDR snapshot (1) is permanent. Client images own their bytes.
+priv struct ColorSnapshot {
+    desc: SurfaceColorDesc
+    refs: u64 = 1
+}
+
+priv enum ColorSource {
+    Client(SurfaceColorDesc)
+    Output(u32)
+}
+
 priv struct ColorImage {
     of: ObjectRef
-    desc: SurfaceColorDesc
-    information: bool
+    source: ColorSource
+}
+
+priv fn ColorSource.snapshot_id(source: ColorSource) -> u32 {
+    match source {
+        .Client(_) => 0
+        .Output(id) => id
+    }
+}
+
+priv fn ColorState.snapshot_index(colors: ColorState, id: u32) -> u64 {
+    let found = colors.snapshots.find_index({ s => s.desc.identity == id })
+    assert found.is_some()
+    found ?? 0
+}
+
+priv fn ColorState.release_snapshot(mut colors: ColorState, id: u32) {
+    if id <= 1 { return }
+    let i = colors.snapshot_index(id)
+    colors.snapshots[i].refs -= 1
+    if colors.snapshots[i].refs == 0 { let _ = colors.snapshots.try_remove(i) }
+}
+
+priv fn ColorState.release_output(mut colors: ColorState, output: WorldOutput) {
+    colors.release_snapshot(output.color_id)
+    if output.parametric_id != output.color_id { colors.release_snapshot(output.parametric_id) }
+}
+
+/// Count actual owners rather than tracking credits through merge, cancellation,
+/// role renewal, and synchronized subsurface promotion. Shared output snapshots
+/// are charged only when a client copies one into pending surface state.
+priv fn Compositor.client_icc_bytes(c: Compositor, client: ClientId) -> u64 {
+    let used: u64 = 0
+    for p in c.desktop.colors.creators {
+        if p.of.client == client && p.icc is .Some(.Ok(bytes)) { used += bytes.len() }
+    }
+    for image in c.desktop.colors.images {
+        if image.of.client == client && image.source is .Client(desc) { used += desc.icc_bytes.len() }
+    }
+    for s in c.surfaces.surfaces {
+        if s.client_id != client.raw { continue }
+        if s.color_desc is .Some(desc) { used += desc.icc_bytes.len() }
+        if s.pending_color_desc is .Some(.Some(desc)) { used += desc.icc_bytes.len() }
+        if s.cached is .Some(change) && change.color_desc is .Some(.Some(desc)) { used += desc.icc_bytes.len() }
+        if c.held.get_view(s.id.raw) is .Some(waiting) {
+            for h in waiting.view_of() {
+                if h.change.color_desc is .Some(.Some(desc)) { used += desc.icc_bytes.len() }
+            }
+        }
+    }
+    used
+}
+
+priv fn Compositor.icc_fits(c: Compositor, client: ClientId, bytes: u64) -> bool {
+    bytes == 0 || c.client_icc_bytes(client) + bytes <= c.server.quota.max_icc_bytes
 }
 
 @derive(Copy)
@@ -8144,9 +8217,11 @@ priv struct ColorCreator {
 }
 
 priv fn ColorState.fresh(mut colors: ColorState) -> u32 {
-    let id = colors.next_id
-    colors.next_id = if id == std.u32.MAX { 2 } else { id + 1 }
-    id
+    loop {
+        let id = colors.next_id
+        colors.next_id = if id == std.u32.MAX { 2 } else { id + 1 }
+        if !colors.snapshots.any({ s => s.desc.identity == id }) { return id }
+    }
 }
 
 priv fn put_color_caps(mut w: WireWriter, id: u32) fails { WireError } {
@@ -8191,19 +8266,32 @@ priv fn Compositor.on_color_manager(mut c: Compositor, at: Target, q: bwl.proto.
             c.desktop.colors.creators.push(ColorCreator { of: at.ref_of(obj) })
         }
         .CreateWindowsScrgb { image_description } => {
-            c.color_ready(at, image_description, SurfaceColorDesc { transfer: .Linear, min_lum: 0, max_lum: 10000 }, false)?
+            c.color_ready(at, image_description, .Client(SurfaceColorDesc { transfer: .Linear, min_lum: 0, max_lum: 10000 }))?
         }
         .GetImageDescription { .. } | .CreateWindowsBt2100 { .. } =>
             fail fault(at.object, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_METHOD, "requires color management v2")
     }
 }
 
-priv fn Compositor.color_ready(mut c: Compositor, at: Target, id: u32, move desc: SurfaceColorDesc, information: bool)
+priv fn Compositor.color_ready(mut c: Compositor, at: Target, id: u32, move source: ColorSource)
     needs { SocketIo } fails { Fault } {
     c.add_object(at.client, id, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_INTERFACE, 1, 0)?
-    if desc.identity == 0 { desc.identity = c.desktop.colors.fresh() }
-    let identity = desc.identity
-    c.desktop.colors.images.push(ColorImage { of: at.ref_of(id), desc: move desc, information })
+    let identity = match move source {
+        .Client(desc) => {
+            let identity = c.desktop.colors.fresh()
+            desc.identity = identity
+            c.desktop.colors.images.push(ColorImage { of: at.ref_of(id), source: .Client(move desc) })
+            identity
+        }
+        .Output(identity) => {
+            if identity != 1 {
+                let i = c.desktop.colors.snapshot_index(identity)
+                c.desktop.colors.snapshots[i].refs += 1
+            }
+            c.desktop.colors.images.push(ColorImage { of: at.ref_of(id), source: .Output(identity) })
+            identity
+        }
+    }
     c.emit(at.client) { mut w => try bwl.proto.color_management_v1.encode_wp_image_description_v1_ready(mut w, id, identity) }
 }
 
@@ -8242,10 +8330,23 @@ priv fn Compositor.on_color_surface(mut c: Compositor, at: Target, q: bwl.proto.
             let .Some(j) = c.desktop.colors.images.find_index({ image => image.of.client == at.client && image.of.obj == image_description }) else {
                 fail fault(at.object, bwl.proto.color_management_v1.WP_COLOR_MANAGEMENT_SURFACE_V1_ERROR_IMAGE_DESCRIPTION, "image not ready")
             }
-            let desc = SurfaceColorDesc { intent, ..c.desktop.colors.images[j].desc.clone() }
+            // Replacing pending state frees its bytes before another copy is made.
+            c.surfaces.surfaces[i].pending_color_desc = .None
+            let desc = match c.desktop.colors.images[j].source {
+                .Client(d) => c.copy_surface_color(at.client, d, intent)?
+                .Output(id) => {
+                    let k = c.desktop.colors.snapshot_index(id)
+                    c.copy_surface_color(at.client, c.desktop.colors.snapshots[k].desc, intent)?
+                }
+            }
             c.surfaces.surfaces[i].pending_color_desc = .Some(.Some(move desc))
         }
     }
+}
+
+priv fn Compositor.copy_surface_color(c: Compositor, client: ClientId, desc: SurfaceColorDesc, intent: RenderIntent) -> SurfaceColorDesc fails { Fault } {
+    if !c.icc_fits(client, desc.icc_bytes.len()) { fail no_memory("ICC profile quota exceeded") }
+    SurfaceColorDesc { intent, ..desc.clone() }
 }
 
 /// The current immutable snapshot for this World's output ID. Missing and
@@ -8253,7 +8354,10 @@ priv fn Compositor.on_color_surface(mut c: Compositor, at: Target, q: bwl.proto.
 pub fn Compositor.output_color_desc(c: Compositor, world: WorldId, output_id: u32) -> SurfaceColorDesc {
     if c.world_at(world) is .Some(at) {
         for output in c.worlds[at].outputs {
-            if output.desc.id == output_id { return output.color.clone() }
+            if output.desc.id == output_id {
+                let i = c.desktop.colors.snapshot_index(output.color_id)
+                return c.desktop.colors.snapshots[i].desc.clone()
+            }
         }
     }
     SurfaceColorDesc { identity: 1 }
@@ -8267,8 +8371,19 @@ pub fn Compositor.set_output_color_desc(mut c: Compositor, world: WorldId, outpu
     let .Some(i) = c.worlds[at].outputs.find_index({ o => o.desc.id == output_id }) else { return }
     let name = c.worlds[at].outputs[i].name
     let identity = c.desktop.colors.fresh()
-    c.worlds[at].outputs[i].color = SurfaceColorDesc { identity, ..desc.clone() }
-    c.worlds[at].outputs[i].parametric_id = if desc.icc_bytes.is_empty() { identity } else { c.desktop.colors.fresh() }
+    c.desktop.colors.release_output(c.worlds[at].outputs[i])
+    let snapshot = SurfaceColorDesc { identity, ..desc.clone() }
+    let parametric = identity
+    if !snapshot.icc_bytes.is_empty() {
+        let profile = std.mem.replace(mut snapshot.icc_bytes, [])
+        parametric = c.desktop.colors.fresh()
+        let params = SurfaceColorDesc { identity: parametric, ..snapshot.clone() }
+        c.desktop.colors.snapshots.push(ColorSnapshot { desc: move params })
+        snapshot.icc_bytes = move profile
+    }
+    c.desktop.colors.snapshots.push(ColorSnapshot { desc: move snapshot })
+    c.worlds[at].outputs[i].color_id = identity
+    c.worlds[at].outputs[i].parametric_id = parametric
     let told: Vec<ClientId> = []
     for o in c.desktop.colors.outputs.clone() {
         if o.name != name { continue }
@@ -8291,7 +8406,7 @@ priv fn Compositor.color_output_view(c: Compositor, client: ClientId, name: u32)
 
 priv fn Compositor.preferred_identity(c: Compositor, rec: SurfaceRec) -> u32 {
     match c.color_output_view(rec.client, c.output_for(rec)) {
-        .Some(o) => o.color.identity
+        .Some(o) => o.color_id
         .None => 1
     }
 }
@@ -8323,8 +8438,8 @@ priv fn Compositor.on_color_output(mut c: Compositor, at: Target, q: bwl.proto.c
             let .Some(output) = c.color_output_view(at.client, name) else {
                 return c.color_failed(at, image_description, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_CAUSE_NO_OUTPUT, "output is gone")?
             }
-            let desc = output.color.clone()
-            c.color_ready(at, image_description, move desc, true)?
+            let id = output.color_id
+            c.color_ready(at, image_description, .Output(id))?
         }
     }
 }
@@ -8340,13 +8455,11 @@ priv fn Compositor.on_color_feedback(mut c: Compositor, at: Target, q: bwl.proto
             let .Some(rec) = c.rec_of_slot(at.tag) else {
                 fail fault(at.object, bwl.proto.color_management_v1.WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1_ERROR_INERT, "surface is gone")
             }
-            let desc = match c.color_output_view(at.client, c.output_for(rec)) {
-                .Some(o) => if q is .GetPreferredParametric { .. } {
-                    SurfaceColorDesc { identity: o.parametric_id, icc_bytes: [], ..o.color.clone() }
-                } else { o.color.clone() }
-                .None => SurfaceColorDesc { identity: 1 }
+            let id = match c.color_output_view(at.client, c.output_for(rec)) {
+                .Some(o) => if q is .GetPreferredParametric { .. } { o.parametric_id } else { o.color_id }
+                .None => 1
             }
-            c.color_ready(at, image_description, move desc, true)?
+            c.color_ready(at, image_description, .Output(id))?
         }
     }
 }
@@ -8395,7 +8508,7 @@ priv fn Compositor.on_color_params(mut c: Compositor, at: Target, q: bwl.proto.c
     let .Some(i) = c.desktop.colors.creators.find_index({ p => p.of.is(at) }) else { fail bad_object(at.object) }
     if q is .Create { image_description } {
         let desc = c.desktop.colors.creators[i].finish_params(at)?
-        c.color_ready(at, image_description, move desc, false)?
+        c.color_ready(at, image_description, .Client(move desc))?
         let _ = c.desktop.colors.creators.try_remove(i)
         c.drop_object(at)
         return
@@ -8465,7 +8578,7 @@ priv fn ColorCreator.set_param(mut p: ColorCreator, at: Target, q: bwl.proto.col
 
 /// The protocol's file bound is 32 MiB. Larger than the compositor's 4 MiB
 /// profile budget but within the protocol bound is unsupported, not bad_size.
-priv fn read_icc(at: Target, fd: i32, offset: u32, length: u32) -> Result<Vec<u8>, u32> needs { ScmSys } fails { Fault } {
+priv fn read_icc(at: Target, fd: i32, offset: u32, length: u32, fits: bool) -> Result<Vec<u8>, u32> needs { ScmSys } fails { Fault } {
     if length == 0 || length > 33554432 {
         fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_BAD_SIZE, "invalid ICC length")
     }
@@ -8477,7 +8590,7 @@ priv fn read_icc(at: Target, fd: i32, offset: u32, length: u32) -> Result<Vec<u8
         if (try scm_pread_exact(fd, mut probe, 0)) is .Err(e) && e.code != 5 { fail bad }
         fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_OUT_OF_FILE, "ICC range outside file")
     }
-    if length > 4194304 { return .Err(bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_CAUSE_UNSUPPORTED) }
+    if !fits || length > 4194304 { return .Err(bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_CAUSE_UNSUPPORTED) }
     let bytes = Vec.filled<u8>(length.to_u64(), 0)
     if (try scm_pread_exact(fd, mut bytes, offset.to_u64())) is .Err(e) {
         if e.code == 9 || e.code == 29 || e.code == 21 || e.code == 22 { fail bad }
@@ -8486,18 +8599,52 @@ priv fn read_icc(at: Target, fd: i32, offset: u32, length: u32) -> Result<Vec<u8
     .Ok(move bytes)
 }
 
-/// Check the declared profile envelope, class, three-channel device space,
-/// PCS and signature before handing profile data to the color engine.
+/// Widen every ICC word before doing arithmetic on untrusted offsets and counts.
+priv fn icc_word(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() * 16777216 + bytes[at + 1].to_u64() * 65536 + bytes[at + 2].to_u64() * 256 + bytes[at + 3].to_u64()
+}
+
+priv fn icc_sig(bytes: [u8], at: u64, sig: str) -> bool {
+    for i in 0..4 { if bytes[at + i] != sig.byte(i) { return false } }
+    true
+}
+
+priv fn icc_curve(bytes: [u8], offset: u64, size: u64) -> bool {
+    if icc_sig(bytes, offset, "curv") { return size >= 12 && 12 + icc_word(bytes, offset + 8) * 2 <= size }
+    if !icc_sig(bytes, offset, "para") || size < 16 { return false }
+    let kind = bytes[offset + 8].to_u64() * 256 + bytes[offset + 9].to_u64()
+    let params: [u64; 5] = [1, 3, 4, 5, 7]
+    kind <= 4 && 12 + params[kind] * 4 <= size
+}
+
+/// The renderer consumes RGB matrix/TRC profiles, not arbitrary three-channel
+/// profiles. Validate the entire directory even after all six tags are known.
 priv fn supported_icc(bytes: [u8]) -> bool {
-    if bytes.len() < 128 || (bytes[8] != 2 && bytes[8] != 4) { return false }
-    let size = bytes[0].to_u64() * 16777216 + bytes[1].to_u64() * 65536 + bytes[2].to_u64() * 256 + bytes[3].to_u64()
-    if size != bytes.len() || bytes[36..40] != std.bytes.of_str("acsp").view_of() { return false }
-    if bytes[12..16] != std.bytes.of_str("mntr").view_of() && bytes[12..16] != std.bytes.of_str("spac").view_of() { return false }
-    if bytes[20..24] != std.bytes.of_str("XYZ ").view_of() && bytes[20..24] != std.bytes.of_str("Lab ").view_of() { return false }
-    for space in ["RGB ", "XYZ ", "Lab ", "Luv ", "YCbr", "Yxy ", "HSV ", "HLS ", "CMY ", "3CLR"] {
-        if bytes[16..20] == std.bytes.of_str(space).view_of() { return true }
+    if bytes.len() < 132 || bytes.len() > 4194304 || icc_word(bytes, 0) != bytes.len() { return false }
+    if (bytes[8] != 2 && bytes[8] != 4) || !icc_sig(bytes, 36, "acsp") { return false }
+    if !icc_sig(bytes, 12, "mntr") && !icc_sig(bytes, 12, "scnr") && !icc_sig(bytes, 12, "prtr") && !icc_sig(bytes, 12, "spac") { return false }
+    if !icc_sig(bytes, 16, "RGB ") || !icc_sig(bytes, 20, "XYZ ") { return false }
+    let count = icc_word(bytes, 128)
+    let end = 132 + count * 12
+    if count == 0 || count > 128 || end > bytes.len() { return false }
+    let required = ["rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC"]
+    let seen: [bool; 6] = [false; 6]
+    for i in 0..count {
+        let entry = 132 + 12 * i
+        let offset = icc_word(bytes, entry + 4)
+        let size = icc_word(bytes, entry + 8)
+        if offset < end || size < 8 || offset + size > bytes.len() { return false }
+        for k in 0..6 {
+            if !icc_sig(bytes, entry, required[k]) { continue }
+            if seen[k] { return false }
+            seen[k] = true
+            if k < 3 {
+                if size < 20 || !icc_sig(bytes, offset, "XYZ ") { return false }
+            } else if !icc_curve(bytes, offset, size) { return false }
+        }
     }
-    false
+    for value in seen { if !value { return false } }
+    true
 }
 
 priv fn Compositor.on_color_icc(mut c: Compositor, at: Target, q: bwl.proto.color_management_v1.WpImageDescriptionCreatorIccV1Request)
@@ -8509,7 +8656,8 @@ priv fn Compositor.on_color_icc(mut c: Compositor, at: Target, q: bwl.proto.colo
             if c.desktop.colors.creators[i].icc.is_some() {
                 fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_ALREADY_SET, "ICC file already set")
             }
-            c.desktop.colors.creators[i].icc = .Some(read_icc(at, icc_profile, offset, length)?)
+            let fits = c.icc_fits(at.client, length.to_u64())
+            c.desktop.colors.creators[i].icc = .Some(read_icc(at, icc_profile, offset, length, fits)?)
         }
         .Create { image_description } => {
             let .Some(i) = c.desktop.colors.creators.find_index({ p => p.of.is(at) }) else { fail bad_object(at.object) }
@@ -8517,10 +8665,10 @@ priv fn Compositor.on_color_icc(mut c: Compositor, at: Target, q: bwl.proto.colo
             let .Some(result) = p.icc else { fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_INCOMPLETE_SET, "missing ICC file") }
             match move result {
                 .Err(cause) => c.color_failed(at, image_description, cause, "ICC profile unavailable")?
-                .Ok(bytes) => if supported_icc(bytes) {
-                    c.color_ready(at, image_description, SurfaceColorDesc { icc_bytes: move bytes }, false)?
+                .Ok(bytes) => if c.icc_fits(at.client, bytes.len()) && supported_icc(bytes) {
+                    c.color_ready(at, image_description, .Client(SurfaceColorDesc { icc_bytes: move bytes }))?
                 } else {
-                    c.color_failed(at, image_description, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_CAUSE_UNSUPPORTED, "unsupported ICC header")?
+                    c.color_failed(at, image_description, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_CAUSE_UNSUPPORTED, "unsupported ICC profile")?
                 }
             }
             c.drop_object(at)
@@ -8532,28 +8680,34 @@ priv fn Compositor.on_color_image(mut c: Compositor, at: Target, q: bwl.proto.co
     needs { SocketIo, ScmSys } fails { Fault } {
     match q {
         .Destroy => {
-            c.desktop.colors.images.retain({ image => !image.of.is(at) })
+            if c.desktop.colors.images.find_index({ image => image.of.is(at) }) is .Some(i) {
+                let id = c.desktop.colors.images[i].source.snapshot_id()
+                c.desktop.colors.release_snapshot(id)
+                let _ = c.desktop.colors.images.try_remove(i)
+            }
             c.drop_object(at)
         }
         .GetInformation { information } => {
             let .Some(i) = c.desktop.colors.images.find_index({ image => image.of.is(at) }) else {
                 fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_ERROR_NOT_READY, "image not ready")
             }
-            if !c.desktop.colors.images[i].information {
+            let .Output(identity) = c.desktop.colors.images[i].source else {
                 fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_ERROR_NO_INFORMATION, "client image has no information")
             }
             c.add_object(at.client, information, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_INFO_V1_INTERFACE, 1, 0)?
-            let desc = c.desktop.colors.images[i].desc.clone()
-            if desc.icc_bytes.is_empty() {
+            let j = c.desktop.colors.snapshot_index(identity)
+            let length = c.desktop.colors.snapshots[j].desc.icc_bytes.len().to_u32()
+            if length == 0 {
+                let desc = c.desktop.colors.snapshots[j].desc.clone()
                 c.emit(at.client) { mut w => try put_color_info(mut w, information, desc) }
             } else {
-                let fd = match try memfd_from_bytes(c"bwl-icc", desc.icc_bytes, true) {
+                let fd = match try memfd_from_bytes(c"bwl-icc", c.desktop.colors.snapshots[j].desc.icc_bytes, true) {
                     .Ok(file) => std.os.into_raw(move file)
                     .Err(_) => fail no_memory("cannot share ICC profile")
                 }
                 c.emit(at.client) { mut w =>
                     try {
-                        bwl.proto.color_management_v1.encode_wp_image_description_info_v1_icc_file(mut w, information, fd, desc.icc_bytes.len().to_u32())?
+                        bwl.proto.color_management_v1.encode_wp_image_description_info_v1_icc_file(mut w, information, fd, length)?
                         bwl.proto.color_management_v1.encode_wp_image_description_info_v1_done(mut w, information)?
                     }
                 }

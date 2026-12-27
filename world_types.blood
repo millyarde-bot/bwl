@@ -106,6 +106,8 @@ pub struct ClientQuota {
     pub max_pending_outbound_bytes: u64 = MAX_TX_BACKLOG
     pub max_dmabuf_planes: u32
     pub max_pending_commits: u32 = 256
+    /// Total profile bytes in creators, images and all stages of surface commits.
+    pub max_icc_bytes: u64 = 8_388_608
 }
 
 @derive(Copy, std.Eq, std.Show)
