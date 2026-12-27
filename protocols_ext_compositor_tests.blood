@@ -796,7 +796,7 @@ test "desktop: an activation token focuses a window of its own World, once" {
             }
         }? }
         peer_turn(mut c, mut poller, mut seen)?
-        assert [e.clone() for e in c.take_desktop_events() if e is .ActivationRequested { .. }] == [DesktopEvent.ActivationRequested { surface: wa, client: ClientId { raw: 1 } }]
+        assert [e.clone() for e in c.take_desktop_events() if e is .ActivationRequested { .. }] == [DesktopEvent.ActivationRequested { surface: wa, client: ClientId { raw: 1 }, token: two }]
         // The owner's, for a program it starts, until it is too old.
         for late in [false, true] {
             let token = c.mint_activation_token(AGENT_B)
@@ -807,7 +807,7 @@ test "desktop: an activation token focuses a window of its own World, once" {
                 }
             }?
             peer_turn_at(mut c, mut poller, PEER_NOW_MS + (if late { 30_000 } else { 0 }))?
-            assert c.take_desktop_events().contains(.ActivationRequested { surface: wb, client: ClientId { raw: 2 } }) == !late
+            assert c.take_desktop_events().contains(.ActivationRequested { surface: wb, client: ClientId { raw: 2 }, token }) == !late
         }
         assert c.mint_activation_token(WorldId { raw: 99 }) == "" && peer_read(mut b)?
         peer_send(a) { mut w =>

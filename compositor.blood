@@ -6361,7 +6361,7 @@ priv fn Compositor.on_activation(mut c: Compositor, at: Target, q: bwl.proto.xdg
             // An unknown token is no error: it may just be too old.
             if !c.desktop.tokens.consume(token, c.worlds[home].config.id, c.desktop.clock_ms) { return }
             let root = c.window_of(rec.surface) ?? rec.surface
-            c.tell(.ActivationRequested { surface: root, client: at.client })
+            c.tell(.ActivationRequested { surface: root, client: at.client, token: token.clone() })
             if c.spoofs_focus(at.client) && c.recs.lookup(root.raw) is .Some(window) && window.announced { c.focus_window(window) }
         }
     }
