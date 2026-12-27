@@ -42,7 +42,7 @@ priv const OUTPUT_VERSION: u32 = 4
 /// Largest output scale, in 120ths.
 priv const MAX_SCALE_X120: u32 = 7_680
 
-/// Most commits one surface may have waiting for an acquire point.
+/// Most commits one surface may have waiting to latch.
 priv const MAX_HELD_COMMITS: u64 = 256
 
 /// The global only advertised with `CompositorConfig.advertise_ssd`.
@@ -202,9 +202,25 @@ priv struct Global {
     class: GlobalClass
 }
 
+/// The oldest live binding carries the client's one outstanding ping.
+priv struct ClientPing {
+    priv bindings: Vec<u32>
+    priv pending_serial: Option<u32> = .None
+    priv sent_ns: u64 = 0
+    priv pong_count: u64 = 0
+}
+
+/// The first commit answering the configure and everything after it stay in the FIFO.
+@derive(Copy)
+priv struct SurfaceCommitGate {
+    priv serial: u32
+    priv first_seq: Option<u64> = .None
+}
+
 /// The state of a commit that waits in the [[CommitQueue]].
 priv struct HeldCommit {
     seq: u64
+    priv acked_serial: u32
     change: SurfaceChange
     /// A parent applied a commit since. What it would have shown of this one then shows as soon as it can.
     parent_committed: bool
@@ -431,6 +447,8 @@ pub linear struct Compositor {
     priv worlds: Vec<WorldState>
     /// The World of every client, until its disconnect was handled.
     priv homes: Map<u64, WorldId>
+    /// Keyed by server-assigned ClientId. Client-chosen object IDs are values, not hash keys.
+    priv pings: Map<u64, ClientPing>
     priv registries: Vec<RegistryRec>
     /// Protocols with a class but no request handler here: interface, version and class. Empty until one is
     /// added; the tests put the ones [[GlobalClass]] names here to see them filtered.
@@ -438,7 +456,9 @@ pub linear struct Compositor {
     /// Clients that bound a global an agent's World does not have.
     priv privileged: Vec<ClientId>
     priv next_output_name: u32
-    /// Commits behind an acquire point, by `SurfaceId` and in order, and what each of them waits for.
+    /// Latch boundaries keyed by server-assigned SurfaceId, independent of acquire readiness.
+    priv gates: Map<u64, SurfaceCommitGate>
+    /// Commits behind an acquire point or gate, by `SurfaceId` and in order, and what each of them waits for.
     priv held: Map<u64, Vec<HeldCommit>>
     priv commits: CommitQueue
     priv next_commit: u64
@@ -519,10 +539,12 @@ priv fn Compositor.over(move server: Server, config: CompositorConfig) -> Compos
         surfaces: SurfaceTable.new(),
         worlds: [],
         homes: Map.new(),
+        pings: Map.new(),
         registries: [],
         extensions: [],
         privileged: [],
         next_output_name: FIRST_OUTPUT_GLOBAL,
+        gates: Map.new(),
         held: Map.new(),
         commits: CommitQueue.new(),
         next_commit: 1,
@@ -805,7 +827,7 @@ pub fn Compositor.rehome_client(mut c: Compositor, client: ClientId, target: Wor
     }
     for rec in c.recs.values() {
         if rec.client != client { continue }
-        if rec.role is .Toplevel && suspended.contains(rec.surface) != c.is_suspended(rec) { c.reconfigure(rec.surface) }
+        if rec.role is .Toplevel && suspended.contains(rec.surface) != c.is_suspended(rec) { let _ = c.reconfigure(rec.surface) }
         c.fire_surface_frames(rec.surface)
     }
     c.enter_world(client, to)
@@ -950,7 +972,7 @@ pub fn Compositor.set_window_visible(mut c: Compositor, surface: SurfaceId, visi
     let before = c.toplevel_rec(surface)?
     let rec = SurfaceRec { visible, ..before }
     c.put_rec(rec)
-    if c.is_suspended(before) != c.is_suspended(rec) { c.reconfigure(surface) }
+    if c.is_suspended(before) != c.is_suspended(rec) { let _ = c.reconfigure(surface) }
     // Out of sight, it holds neither the pointer nor the shortcuts.
     if c.home(rec.client) is .Some(at) { c.settle(at) }
     for id in c.recs.keys() {
@@ -973,6 +995,37 @@ pub fn Compositor.notify_vblank(mut c: Compositor, world: WorldId, now_ms: u32) 
     }
 }
 
+/// Holds the first commit acknowledging this configure or a later one, and all following commits.
+/// Re-arming re-evaluates the queued commits using their own acknowledgements, not today's surface state.
+pub fn Compositor.arm_commit_gate(mut c: Compositor, surface: SurfaceId, serial: u32) -> bool {
+    if serial == 0 || (try c.toplevel_rec(surface)).is_err() { return false }
+    let gate = SurfaceCommitGate { serial }
+    if c.held.get_view(surface.raw) is .Some(waiting) {
+        for h in waiting.view_of() {
+            if serial_at_or_after(h.acked_serial, serial) {
+                gate.first_seq = .Some(h.seq)
+                break
+            }
+        }
+    }
+    c.gates.insert(surface.raw, gate)
+    true
+}
+
+pub fn Compositor.commit_gate_armed(c: Compositor, surface: SurfaceId) -> bool {
+    c.gates.contains(surface.raw)
+}
+
+/// A matching commit has arrived. Its acquire fence may still be pending.
+pub fn Compositor.commit_gate_ready(c: Compositor, surface: SurfaceId) -> bool {
+    c.gates.lookup(surface.raw) is .Some(gate) && gate.first_seq.is_some()
+}
+
+/// Removes only the latch hold. The next drain still observes every acquire point.
+pub fn Compositor.release_commit_gate(mut c: Compositor, surface: SurfaceId) -> bool {
+    c.gates.remove(surface.raw).is_some()
+}
+
 /// Commits the state the client requested for `surface` since its last commit, as `wl_surface.commit` does,
 /// but shows it only once `blocker` is lifted. Commits after it wait too, those of other surfaces do not.
 /// Returns the commit's number.
@@ -987,7 +1040,7 @@ pub fn Compositor.enqueue_commit(mut c: Compositor, surface: SurfaceId, blocker:
         e => fail .InvalidInput { detail: "over the client quota: $e" },
     }
     let seq = c.number_commit(surface, .None)
-    c.hold_commit(surface, seq, blocker) catch { e => fail .InvalidInput { detail: "commit refused: $e" } }
+    c.hold_commit(surface, seq, blocker, c.surfaces.xdg_acked_serial(surface)) catch { e => fail .InvalidInput { detail: "commit refused: $e" } }
     seq
 }
 
@@ -1054,6 +1107,24 @@ pub fn Compositor.notify_sync_eventfd(mut c: Compositor, eventfd: i32) {
     c.commits.mark_signaled(eventfd)
 }
 
+/// Drain only the ready prefix before the gate. Never rewrite a fence bit: a signal may arrive
+/// while its commit is gated and must still count after release.
+priv fn CommitQueue.drain_before(mut q: CommitQueue, surface: SurfaceId, first_seq: u64) -> Vec<PendingCommit> {
+    let prefix: Vec<PendingCommit> = []
+    q.pending.modify(surface) { mut fifo =>
+        let count: u64 = 0
+        for entry in fifo {
+            if entry.commit_seq == first_seq || !entry.ready { break }
+            count += 1
+        }
+        if count > 0 {
+            prefix = fifo.slice(0, count)
+            fifo = fifo.slice(count, fifo.len())
+        }
+    }
+    move prefix
+}
+
 /// Shows the commits nothing blocks any more, in the order they were made, adding what that did to `out`.
 pub fn Compositor.drain_ready_commits(mut c: Compositor, mut poller: std.sys.Poller, mut out: Vec<CompositorEvent>)
     needs { std.sys.Poll, SocketIo, std.sys.Fs, DmabufBackend } {
@@ -1061,7 +1132,12 @@ pub fn Compositor.drain_ready_commits(mut c: Compositor, mut poller: std.sys.Pol
     if c.held.is_empty() { return }
     let ready: Vec<PendingCommit> = []
     for raw in c.held.keys() {
-        ready.append_move(c.commits.drain_ready(SurfaceId { raw }))
+        let surface = SurfaceId { raw }
+        if c.gates.lookup(raw) is .Some(gate) && gate.first_seq is .Some(first) {
+            ready.append_move(c.commits.drain_before(surface, first))
+        } else {
+            ready.append_move(c.commits.drain_ready(surface))
+        }
     }
     ready.sort_by({ a, b => a.commit_seq.cmp(b.commit_seq) })
     for commit in ready {
@@ -1103,7 +1179,7 @@ priv fn Compositor.take_held(mut c: Compositor, surface: SurfaceId, seq: u64) ->
 
 /// Moves the pending state of `surface` into the queue. What the commit violates by itself is refused now;
 /// what depends on the commits before it, by [[Compositor.latch]].
-priv fn Compositor.hold_commit(mut c: Compositor, surface: SurfaceId, seq: u64, blocker: CommitBlocker) fails { SurfaceError } {
+priv fn Compositor.hold_commit(mut c: Compositor, surface: SurfaceId, seq: u64, blocker: CommitBlocker, acked_serial: u32) fails { SurfaceError } {
     let .Some(at) = surface_find(c.surfaces, surface) else { fail .NotFound }
     surface_check_commit(c.surfaces.surfaces[at])?
     let change = take_pending_state(mut c.surfaces, at)
@@ -1112,7 +1188,10 @@ priv fn Compositor.hold_commit(mut c: Compositor, surface: SurfaceId, seq: u64, 
         .None => .None
     }
     let side = c.take_side(surface)
-    c.held.push_entry(surface.raw, HeldCommit { seq, change: move change, parent_committed: false, side: move side })
+    c.gates.modify(surface.raw) { mut gate =>
+        if gate.first_seq.is_none() && serial_at_or_after(acked_serial, gate.serial) { gate.first_seq = .Some(seq) }
+    }
+    c.held.push_entry(surface.raw, HeldCommit { seq, acked_serial, change: move change, parent_committed: false, side: move side })
     c.commits.enqueue(PendingCommit { surface, commit_seq: seq, blocker, release_point })
 }
 
@@ -1120,13 +1199,15 @@ priv fn Compositor.hold_commit(mut c: Compositor, surface: SurfaceId, seq: u64, 
 priv fn Compositor.commit_surface(mut c: Compositor, rec: SurfaceRec, mut out: Vec<CompositorEvent>)
     needs { SocketIo, std.sys.Fs, DmabufBackend } fails { Fault } {
     let waiting = c.held_count(rec.surface)
-    if waiting >= MAX_HELD_COMMITS { fail no_memory("too many commits wait for an acquire point") }
+    if waiting >= MAX_HELD_COMMITS { fail no_memory("too many commits wait to latch") }
     c.check_shell_commit(rec)?
     let blocker = c.stamp_commit(rec)?
-    if waiting > 0 || blocker != .None {
+    let acked = c.surfaces.xdg_acked_serial(rec.surface)
+    let gated = c.gates.lookup(rec.surface.raw) is .Some(gate) && (gate.first_seq.is_some() || serial_at_or_after(acked, gate.serial))
+    if waiting > 0 || blocker != .None || gated {
         c.check_quota(ClientUsage { pending_commits: c.client_held_count(rec.client) + 1 })?
         let seq = c.next_commit - 1
-        if (try c.hold_commit(rec.surface, seq, blocker)) is .Err(e) { fail surface_fault(rec, e) }
+        if (try c.hold_commit(rec.surface, seq, blocker, acked)) is .Err(e) { fail surface_fault(rec, e) }
         if blocker is .SyncobjAcquire { point } { c.want_acquire(rec.surface, seq, point) }
         return
     }
@@ -1415,6 +1496,7 @@ pub fn Compositor.window_snapshot(c: Compositor, surface: SurfaceId) -> Option<W
         width,
         height,
         damage_seq: rec.damage_seq,
+        acked_serial: toplevel.acked_serial,
         mapped: toplevel.mapped,
         popup_count,
         subsurface_count,
@@ -1587,7 +1669,8 @@ pub fn Compositor.close_window(mut c: Compositor, surface: SurfaceId) needs { So
 
 /// Asks the client to give a window the size `width` by `height`, which counts without its shadows. The window
 /// changes when the client commits its answer. One still waiting for its first configure gets the size with that.
-pub fn Compositor.resize_window(mut c: Compositor, surface: SurfaceId, width: u32, height: u32)
+/// Returns the serial queued now, or None when no configure went out.
+pub fn Compositor.resize_window(mut c: Compositor, surface: SurfaceId, width: u32, height: u32) -> Option<u32>
     needs { SocketIo } fails { CompositorError } {
     let limit = std.i32.MAX.to_u32()
     if width == 0 || height == 0 || width > limit || height > limit {
@@ -2257,15 +2340,21 @@ priv fn Compositor.handle_message(mut c: Compositor, mut poller: std.sys.Poller,
 /// their descriptors closed; that takes a client's own string with a NUL inside.
 priv fn Compositor.emit(mut c: Compositor, client: ClientId, build: (mut WireWriter) -> Result<(), WireError>)
     needs { SocketIo } {
+    // A client that is gone, or stuck, is reported by the next step.
+    let _ = c.try_emit(client, build)
+}
+
+/// Serial-bearing requests only become outstanding if the server accepts the event.
+priv fn Compositor.try_emit(mut c: Compositor, client: ClientId, build: (mut WireWriter) -> Result<(), WireError>) -> bool
+    needs { SocketIo } {
     let w = WireWriter.new()
     if build(mut w).is_err() {
         for fd in w.fds {
             SocketIo.close_fd(fd)
         }
-        return
+        return false
     }
-    // A client that is gone, or stuck, is reported by the next step.
-    let _ = c.server.queue_writer(client, mut w)
+    c.server.queue_writer(client, mut w)
 }
 
 /// Registers the object a request creates under the client's `id`.
@@ -2375,6 +2464,10 @@ priv fn Compositor.bind_global(mut c: Compositor, at: Target, name: u32, id: Unt
     c.add_object(client, obj, id.interface, version, 0)?
     if (id.interface == "wp_color_manager_v1" || !GlobalScopePolicy.agent().allows(globals[which].class)) && !c.privileged.contains(client) { c.privileged.push(client) }
     match id.interface {
+        "xdg_wm_base" => {
+            if !c.pings.contains(client.raw) { c.pings.insert(client.raw, ClientPing { bindings: [] }) }
+            let _ = c.pings.modify(client.raw) { mut ping => ping.bindings.push(obj) }
+        }
         "wl_shm" => c.emit(client) { mut w =>
             try {
                 bwl.proto.wayland.encode_wl_shm_format(mut w, obj, ShmFormat.to_wl(.Argb8888))?
@@ -2919,7 +3012,7 @@ priv fn Compositor.after_commit(mut c: Compositor, surface: SurfaceId, move outc
     c.release_points(surface, outcome.released_points)
     c.drop_dead_grabs()
     if outcome.needs_initial_configure {
-        c.send_configure(surface, true)
+        let _ = c.send_configure(surface, true)
     }
     if outcome.newly_mapped {
         let placed = c.place_surface(rec)
@@ -2928,6 +3021,7 @@ priv fn Compositor.after_commit(mut c: Compositor, surface: SurfaceId, move outc
         }
     }
     if outcome.unmapped {
+        let _ = c.release_commit_gate(surface)
         c.put_rec(SurfaceRec { announced: false, output: 0, ..rec })
         if rec.announced {
             out.push(.WindowUnmapped { surface, client: rec.client })
@@ -3273,11 +3367,11 @@ priv fn Compositor.until_next_frame(c: Compositor, timeout_ns: Option<u64>) -> O
 
 /// Sends the role's size and an `xdg_surface.configure` to be acknowledged. `initial` adds what a client
 /// must know before its first buffer.
-priv fn Compositor.send_configure(mut c: Compositor, surface: SurfaceId, initial: bool) needs { SocketIo } {
-    let .Some(rec) = c.recs.lookup(surface.raw) else { return }
+priv fn Compositor.send_configure(mut c: Compositor, surface: SurfaceId, initial: bool) -> Option<u32> needs { SocketIo } {
+    let .Some(rec) = c.recs.lookup(surface.raw) else { return .None }
     let shown_as = c.objects_of(rec.slot).states
     let (toplevel, popup) = {
-        let .Some(state) = c.surfaces.get_view(surface) else { return }
+        let .Some(state) = c.surfaces.get_view(surface) else { return .None }
         let size: Option<(i32, i32, bool)> = match state.toplevel {
             .Some(top) => .Some((top.configured_w, top.configured_h, top.activated && shown_as.activated))
             .None => .None
@@ -3294,7 +3388,7 @@ priv fn Compositor.send_configure(mut c: Compositor, surface: SurfaceId, initial
     if c.config.desktop_protocols {
         for capability in 1..=4u32 { able.push_u32_le(capability) }
     }
-    c.emit(rec.client) { mut w =>
+    let queued = c.try_emit(rec.client) { mut w =>
         try {
             if toplevel is .Some(top) {
                 if initial && role_version >= 5 {
@@ -3333,15 +3427,17 @@ priv fn Compositor.send_configure(mut c: Compositor, surface: SurfaceId, initial
             bwl.proto.xdg_shell.encode_xdg_surface_configure(mut w, rec.xdg_obj, serial)?
         }
     }
+    if !queued { return .None }
     // Refused only without an xdg role, and then there was nothing to configure.
     let _ = (try c.surfaces.xdg_mark_configure_sent(surface, serial)).ok()
+    .Some(serial)
 }
 
 /// Configures a window again. Before the first commit, the initial configure will do.
-priv fn Compositor.reconfigure(mut c: Compositor, surface: SurfaceId) needs { SocketIo } {
+priv fn Compositor.reconfigure(mut c: Compositor, surface: SurfaceId) -> Option<u32> needs { SocketIo } {
     if c.is_configured(surface) {
         c.send_configure(surface, false)
-    }
+    } else { .None }
 }
 
 /// Whether `surface` was sent its initial configure.
@@ -3363,7 +3459,7 @@ priv fn put_decoration(mut w: WireWriter, decoration: u32) fails { WireError } {
 priv fn Compositor.configure_decoration(mut c: Compositor, rec: SurfaceRec) needs { SocketIo } {
     if c.is_configured(rec.surface) {
         c.emit(rec.client) { mut w => try put_decoration(mut w, rec.decoration_obj) }
-        c.send_configure(rec.surface, false)
+        let _ = c.send_configure(rec.surface, false)
     }
 }
 
@@ -3517,6 +3613,7 @@ priv fn Compositor.retire_surface(mut c: Compositor, surface: SurfaceId, mut out
         above = surface_tree_parent(state)
     }
     let released: Vec<BufferRef> = []
+    let _ = c.release_commit_gate(surface)
     let waiting = c.drop_held(surface)
     for h in waiting { callbacks.append_copy(h.change.frame_callbacks) }
     if c.surfaces.destroy_surface(surface) is .Some(buffer) {
@@ -3685,9 +3782,44 @@ priv fn Compositor.set_sync(mut c: Compositor, rec: SurfaceRec, sync: bool, mut 
     }
 }
 
+/// Sends at most one ping per client. Repeated probes return its serial without moving the deadline.
+pub fn Compositor.ping_client(mut c: Compositor, client: ClientId, now_ns: u64) -> Option<u32> needs { SocketIo } {
+    let obj = {
+        let .Some(ping) = c.pings.get_view(client.raw) else { return .None }
+        if ping.pending_serial.is_some() { return ping.pending_serial }
+        ping.bindings[0]
+    }
+    let serial = c.next_serial(client)
+    let queued = c.try_emit(client) { mut w => try bwl.proto.xdg_shell.encode_xdg_wm_base_ping(mut w, obj, serial) }
+    if !queued { return .None }
+    let _ = c.pings.modify(client.raw) { mut ping =>
+        ping.pending_serial = .Some(serial)
+        ping.sent_ns = now_ns
+    }
+    .Some(serial)
+}
+
+/// The caller supplies both times in the same monotonic clock domain.
+pub fn Compositor.client_unresponsive(c: Compositor, client: ClientId, now_ns: u64, timeout_ns: u64) -> bool {
+    let .Some(ping) = c.pings.get_view(client.raw) else { return false }
+    ping.pending_serial.is_some() && now_ns >= ping.sent_ns && now_ns - ping.sent_ns >= timeout_ns
+}
+
+/// Discards a pending deadline, e.g. after thawing a World. Late replies then have no effect.
+pub fn Compositor.reset_client_ping(mut c: Compositor, client: ClientId) {
+    let _ = c.pings.modify(client.raw) { mut ping => ping.pending_serial = .None }
+}
+
 priv fn Compositor.on_wm_base(mut c: Compositor, at: Target, q: bwl.proto.xdg_shell.XdgWmBaseRequest) fails { Fault } {
     match q {
-        .Destroy => c.drop_object(at)
+        .Destroy => {
+            if c.pings.remove(at.client.raw) is .Some(ping) {
+                if ping.bindings[0] == at.object { ping.pending_serial = .None }
+                ping.bindings.retain { obj => obj != at.object }
+                if !ping.bindings.is_empty() { c.pings.insert(at.client.raw, move ping) }
+            }
+            c.drop_object(at)
+        }
         .CreatePositioner(id) => {
             let tag = c.take_tag()
             let state = XdgPositionerState { width: 0, height: 0, anchor_rect: Rect { x: 0, y: 0, width: 0, height: 0 } }
@@ -3711,7 +3843,14 @@ priv fn Compositor.on_wm_base(mut c: Compositor, at: Target, q: bwl.proto.xdg_sh
             c.put_rec(SurfaceRec { wm_base_obj: at.object, xdg_obj: id, ..rec })
             c.add_object(at.client, id, bwl.proto.xdg_shell.XDG_SURFACE_INTERFACE, at.version, rec.slot)?
         }
-        .Pong(_) => ()
+        .Pong(serial) => {
+            let _ = c.pings.modify(at.client.raw) { mut ping =>
+                if ping.pending_serial == .Some(serial) {
+                    ping.pending_serial = .None
+                    ping.pong_count += 1
+                }
+            }
+        }
     }
 }
 
@@ -3893,7 +4032,7 @@ priv fn Compositor.on_toplevel(mut c: Compositor, at: Target, q: bwl.proto.xdg_s
         // Each of these is owed a configure, whatever the owner makes of it.
         .SetMaximized | .UnsetMaximized => {
             c.tell(.MaximizeRequested { surface, enabled: q is .SetMaximized })
-            c.reconfigure(surface)
+            let _ = c.reconfigure(surface)
         }
         .SetFullscreen(output) => {
             let wanted: Option<u32> = match output {
@@ -3901,11 +4040,11 @@ priv fn Compositor.on_toplevel(mut c: Compositor, at: Target, q: bwl.proto.xdg_s
                 .None => .None
             }
             c.tell(.FullscreenRequested { surface, enabled: true, output: wanted })
-            c.reconfigure(surface)
+            let _ = c.reconfigure(surface)
         }
         .UnsetFullscreen => {
             c.tell(.FullscreenRequested { surface, enabled: false, output: .None })
-            c.reconfigure(surface)
+            let _ = c.reconfigure(surface)
         }
         .ShowWindowMenu { serial, x, y, .. } => c.tell(.WindowMenuRequested { surface, serial, x, y })
         .Move { serial, .. } => c.tell(.MoveRequested { surface, serial })
@@ -3934,7 +4073,7 @@ priv fn Compositor.on_popup(mut c: Compositor, at: Target, q: bwl.proto.xdg_shel
             if c.desktop.orphan_popups.contains(rec.slot) { c.desktop.orphan_popups.insert(rec.slot, rules) }
             move_popup(mut c.surfaces, rec.surface, compute_popup_rect(rules))
             c.emit(at.client) { mut w => try bwl.proto.xdg_shell.encode_xdg_popup_repositioned(mut w, at.object, token) }
-            c.reconfigure(rec.surface)
+            let _ = c.reconfigure(rec.surface)
             c.damage_window(rec.surface, mut out)
         }
     }
@@ -4434,6 +4573,7 @@ priv fn Compositor.send_offer(mut c: Compositor, client: ClientId, device: u32, 
 /// Releases everything a disconnected client had.
 priv fn Compositor.forget_client(mut c: Compositor, mut poller: std.sys.Poller, client: ClientId, mut out: Vec<CompositorEvent>)
     needs { std.sys.Poll, SocketIo, std.sys.Fs, DmabufBackend } {
+    c.pings.remove(client.raw)
     let owned = [rec for rec in c.recs.values_view() if rec.client == client]
     c.grabs.retain { _, grab => grab.client_id != client.raw }
     c.desktop.captures.retain { _, f => f.request.client != client }
@@ -4901,7 +5041,7 @@ pub fn Compositor.set_window_states(mut c: Compositor, surface: SurfaceId, state
     let rec = c.toplevel_rec(surface)?
     let before = c.objects_of(rec.slot)
     c.desktop.objects.insert(rec.slot, SurfaceObjects { states, ..before })
-    if before.states != states { c.reconfigure(surface) }
+    if before.states != states { let _ = c.reconfigure(surface) }
 }
 
 /// Gives `surface`, a window, a layer or a lock surface with content, the keyboard focus.

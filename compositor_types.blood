@@ -55,6 +55,8 @@ pub struct WindowSnapshot {
     pub width: u32
     pub height: u32
     pub damage_seq: u64
+    /// Most recent xdg_surface acknowledgement, even before its commit latches. Zero until the first ack.
+    pub acked_serial: u32
     pub mapped: bool
     pub popup_count: u32
     pub subsurface_count: u32

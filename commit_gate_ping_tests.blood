@@ -1,0 +1,346 @@
+/// Live peers exercise configure acknowledgements, latch holds and xdg client liveness.
+namespace bwl
+
+priv fn gate_ack(p: TestPeer, serial: u32) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_surface_ack_configure(mut w, 21, serial) }?
+}
+
+priv fn gate_resize(mut c: Compositor, surface: SurfaceId, size: u32) -> u32 needs { SocketIo } fails { CompositorError, std.NotFound } {
+    let .Some(serial) = c.resize_window(surface, size, size)? else { fail std.NotFound {} }
+    assert c.arm_commit_gate(surface, serial)
+    serial
+}
+
+test "commit gate: serial ordering wraps but excludes zero and the half-range boundary" {
+    assert serial_at_or_after(1, std.u32.MAX) && serial_at_or_after(5, 5)
+    assert !serial_at_or_after(std.u32.MAX, 1) && !serial_at_or_after(0, std.u32.MAX)
+    assert !serial_at_or_after(0x8000_0001, 1)
+}
+
+@timeout(ms: 30000)
+test "commit gate: resize returns only emitted serials and ack is visible before commit" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("cg")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_worlds(short_dir_join(dir, ""), DEFAULT_CLIENT_QUOTA, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 20)?
+                bwl.proto.xdg_shell.encode_xdg_wm_base_get_xdg_surface(mut w, PEER_WM_BASE, 21, 20)?
+                bwl.proto.xdg_shell.encode_xdg_surface_get_toplevel(mut w, 21, 22)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        let window = last_window(c)
+        assert c.resize_window(window, 4, 4)? is .None
+        assert c.windows()[0].acked_serial == 0
+        assert !c.arm_commit_gate(window, 0) && !c.arm_commit_gate(SurfaceId { raw: 999 }, 1)
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        let configure = bwl.proto.xdg_shell.XDG_SURFACE_EVT_CONFIGURE
+        let initial = peer_arg(p, 21, configure, 0)?
+        assert initial != 0 && peer_count(p, 21, configure) == 1
+        let .Some(first) = c.resize_window(window, 5, 5)? else { fail std.NotFound {} }
+        let next = gate_resize(mut c, window, 6)?
+        assert next > first && first > initial
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_arg(p, 21, configure, 0)? == next
+        gate_ack(p, first)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.windows()[0].acked_serial == first
+        gate_ack(p, next)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.windows()[0].acked_serial == next && !c.commit_gate_ready(window)
+    }
+}
+
+@timeout(ms: 30000)
+test "commit gate: two clients keep painting until their answers latch in one drain" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("cg")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_worlds(short_dir_join(dir, ""), DEFAULT_CLIENT_QUOTA, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        let q = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut q)
+        map_window(mut c, mut poller, mut p, mut seen)?
+        let a = last_window(c)
+        map_window(mut c, mut poller, mut q, mut seen)?
+        let b = last_window(c)
+        gate_resize(mut c, a, 5)?
+        gate_resize(mut c, b, 6)?
+        peer_buffer(p, c"bwl-pre", 40, 4, 4, 0xff11_0000)?
+        peer_buffer(p, c"bwl-next", 42, 5, 5, 0xff22_0000)?
+        peer_buffer(q, c"bwl-next", 40, 6, 6, 0xff33_0000)?
+        peer_draw(p, 20, 41)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_read(mut q)?
+        assert red_of(c, a)? == 0x11 && !c.commit_gate_ready(a) && held_len(c, a) == 0
+        seen.clear()
+        peer_show(p, 20, 21, 43)?
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.commit_gate_ready(a) && !c.commit_gate_ready(b) && held_len(c, a) == 2
+        assert red_of(c, a)? == 0x11 && red_of(c, b)? == 0x10
+        peer_show(q, 20, 21, 41)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.commit_gate_ready(b) && red_of(c, b)? == 0x10
+        assert damage_count(seen, a) == 0 && damage_count(seen, b) == 0
+        assert c.release_commit_gate(a) && c.release_commit_gate(b) && !c.release_commit_gate(a)
+        assert red_of(c, a)? == 0x11 && red_of(c, b)? == 0x10
+        c.drain_ready_commits(mut poller, mut seen)
+        assert red_of(c, a)? == 0x22 && red_of(c, b)? == 0x33
+        assert damage_count(seen, a) == 1 && damage_count(seen, b) == 1
+        assert c.held.is_empty() && c.commits.pending.is_empty()
+    }
+}
+
+@timeout(ms: 30000)
+test "commit gate: explicit sync and release must both arrive, in either order" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Linear(.None)
+    } {
+        let dir = short_dir_open("cg")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        map_window(mut c, mut poller, mut p, mut seen)?
+        let window = last_window(c)
+        peer_sync(p)?
+        for (point, id, old, next) in [(5u32, 40u32, 0x10u8, 0x11u8), (7, 42, 0x11, 0x22)] {
+            gate_resize(mut c, window, 2)?
+            let pixel = 0xff00_0000 | next.to_u32() << 16
+            peer_dmabuf(p, id, id + 1, c"bwl-gated", 2, 1, [pixel, pixel])?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)?
+            peer_points(p, .Some(point), .Some(point + 1))?
+            peer_show(p, 20, 21, id + 1)?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert c.commit_gate_ready(window) && held_len(c, window) == 1
+            let events = c.take_desktop_events()
+            let .Some(i) = events.find_index({ e => e is .SyncAcquireWanted { .. } }) else { fail std.NotFound {} }
+            let .SyncAcquireWanted { timeline, commit_seq, .. } = events[i] else { fail std.NotFound {} }
+            if point == 5 {
+                c.notify_sync_point(timeline, point.to_u64())
+            } else {
+                assert c.release_commit_gate(window)
+            }
+            c.drain_ready_commits(mut poller, mut seen)
+            assert red_of(c, window)? == old && held_len(c, window) == 1
+            assert c.commits.pending.contains(window)
+            if point == 5 {
+                assert c.release_commit_gate(window)
+            } else {
+                c.notify_sync_point(timeline, point.to_u64())
+            }
+            c.drain_ready_commits(mut poller, mut seen)
+            assert red_of(c, window)? == next && c.surface_commit(window) == .Some(commit_seq)
+            assert c.held.is_empty() && c.commits.pending.is_empty()
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "commit gate: superseding re-evaluates held acknowledgements and preserves an older fence" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("cg")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_worlds(short_dir_join(dir, ""), DEFAULT_CLIENT_QUOTA, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        map_window(mut c, mut poller, mut p, mut seen)?
+        let window = last_window(c)
+        let first = gate_resize(mut c, window, 5)?
+        peer_buffer(p, c"bwl-old", 40, 5, 5, 0xff44_0000)?
+        peer_buffer(p, c"bwl-new", 42, 6, 6, 0xff55_0000)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        gate_ack(p, first)?
+        peer_prepare(p, 20, 41, 101)?
+        peer_turn(mut c, mut poller, mut seen)?
+        c.enqueue_commit(window, acquire(77))?
+        assert c.commit_gate_ready(window)
+        let next = gate_resize(mut c, window, 6)?
+        assert !c.commit_gate_ready(window)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && red_of(c, window)? == 0x10
+        peer_show(p, 20, 21, 43)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.arm_commit_gate(window, next) && c.commit_gate_ready(window)
+        assert held_len(c, window) == 2
+        c.notify_sync_eventfd(77)
+        c.drain_ready_commits(mut poller, mut seen)
+        assert red_of(c, window)? == 0x44 && held_len(c, window) == 1
+        gate_resize(mut c, window, 7)?
+        assert !c.commit_gate_ready(window)
+        c.drain_ready_commits(mut poller, mut seen)
+        assert red_of(c, window)? == 0x55 && c.commit_gate_armed(window)
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_surface_attach(mut w, 20, .None, 0, 0) }?
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert !c.windows()[0].mapped && !c.commit_gate_armed(window)
+        assert c.arm_commit_gate(window, next)
+        peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_toplevel_destroy(mut w, 22) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert !c.commit_gate_armed(window) && !c.arm_commit_gate(window, next)
+    }
+}
+
+@timeout(ms: 30000)
+test "commit gate: quota overflow disconnects and cleans up the held state" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("cg")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_worlds(short_dir_join(dir, ""), ClientQuota { max_pending_commits: 2, ..DEFAULT_CLIENT_QUOTA }, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        map_window(mut c, mut poller, mut p, mut seen)?
+        let window = last_window(c)
+        let serial = gate_resize(mut c, window, 5)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        gate_ack(p, serial)?
+        peer_commit(p, 20)?
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert held_len(c, window) == 2 && c.commit_gate_ready(window)
+        assert (try c.enqueue_commit(window, .None)) is .Err(.InvalidInput(_))
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert !still_open(mut p)?
+        assert_peer_error(p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_ERROR_NO_MEMORY)?
+        assert !c.commit_gate_armed(window) && c.held.is_empty() && c.commits.pending.is_empty()
+    }
+}
+
+priv fn expect_ping(p: TestPeer, obj: u32, serial: u32) fails { WireError, std.NotFound } {
+    let opcode = bwl.proto.xdg_shell.XDG_WM_BASE_EVT_PING
+    assert peer_count(p, obj, opcode) == 1
+    let .Some(i) = peer_index(p, obj, opcode) else { fail std.NotFound {} }
+    let r = WireReader.begin(p.log[i].frame, 0, 0)?
+    let event = bwl.proto.xdg_shell.decode_xdg_wm_base_event(opcode, mut r, p.log[i].frame, [])?
+    assert event == .Some(.Ping { serial })
+}
+
+@timeout(ms: 30000)
+test "ping: real wire serial, fixed deadline, stale replies, thaw reset and disconnect" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("cg")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_worlds(short_dir_join(dir, ""), DEFAULT_CLIENT_QUOTA, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        map_window(mut c, mut poller, mut p, mut seen)?
+        let client = c.windows()[0].client_id
+        assert !c.client_unresponsive(client, 100, 0)
+        let .Some(serial) = c.ping_client(client, 100) else { fail std.NotFound {} }
+        assert c.ping_client(client, 109) == .Some(serial)
+        assert !c.client_unresponsive(client, 99, 0) && !c.client_unresponsive(client, 109, 10)
+        assert c.client_unresponsive(client, 110, 10)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        expect_ping(p, PEER_WM_BASE, serial)?
+        peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_wm_base_pong(mut w, PEER_WM_BASE, serial + 1) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.client_unresponsive(client, 111, 10)
+        peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_wm_base_pong(mut w, PEER_WM_BASE, serial) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert !c.client_unresponsive(client, 112, 10)
+        assert c.pings.get_view(client.raw) is .Some(state) && state.pong_count == 1
+        let .Some(second) = c.ping_client(client, 113) else { fail std.NotFound {} }
+        assert second != serial && c.client_unresponsive(client, 123, 10)
+        c.reset_client_ping(client)
+        assert !c.client_unresponsive(client, 124, 0)
+        let .Some(third) = c.ping_client(client, 125) else { fail std.NotFound {} }
+        assert third != second
+        peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_wm_base_pong(mut w, PEER_WM_BASE, second) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.client_unresponsive(client, 135, 10)
+        assert c.arm_commit_gate(last_window(c), 123)
+        peer_close(mut p)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert !c.client_unresponsive(client, 136, 0) && c.ping_client(client, 137) is .None
+        assert c.gates.is_empty() && c.pings.is_empty()
+    }
+}
+
+@timeout(ms: 30000)
+test "ping: destroying the ping target expires its deadline and selects the next live binding" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("cg")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_worlds(short_dir_join(dir, ""), DEFAULT_CLIENT_QUOTA, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        let client = ClientId { raw: 1 }
+        peer_bind(p, 4, 1, 55)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let .Some(first) = c.ping_client(client, 10) else { fail std.NotFound {} }
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        expect_ping(p, PEER_WM_BASE, first)?
+        peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_wm_base_destroy(mut w, PEER_WM_BASE) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert !c.client_unresponsive(client, 20, 10)
+        let .Some(second) = c.ping_client(client, 21) else { fail std.NotFound {} }
+        assert second != first
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        expect_ping(p, 55, second)?
+        peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_wm_base_destroy(mut w, 55) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && c.ping_client(client, 31) is .None && !c.client_unresponsive(client, 31, 10)
+    }
+}

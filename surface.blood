@@ -887,6 +887,17 @@ pub fn SurfaceTable.xdg_set_window_geometry(mut t: SurfaceTable, id: SurfaceId, 
     t.surfaces[at].pending_window_geometry = .Some(rect)
 }
 
+/// The latest configure acknowledgement, or zero without an acknowledged xdg role.
+pub fn SurfaceTable.xdg_acked_serial(t: SurfaceTable, id: SurfaceId) -> u32 {
+    let .Some(s) = t.get_view(id) else { return 0 }
+    let .Some(state) = surface_configure_state(s) else { return 0 }
+    state.acked
+}
+
+priv fn serial_at_or_after(acked: u32, target: u32) -> bool {
+    acked != 0 && acked.wrapping_sub(target) < SERIAL_HALF_RANGE
+}
+
 /// Records that a configure went out with `serial`, which is not `0` and follows the one before it.
 pub fn SurfaceTable.xdg_mark_configure_sent(mut t: SurfaceTable, id: SurfaceId, serial: u32) fails { SurfaceError } {
     let at = t.index_of(id)?
