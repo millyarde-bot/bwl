@@ -261,7 +261,7 @@ test "worlds: a World that cannot be opened leaves the others alone" {
         ]
         for config in bad {
             let name = if config.socket_name.is_empty() { "" } else { short_dir_join(dir, config.socket_name) }
-            assert (try c.add_world(mut poller, WorldConfig { socket_name: name, ..config })) is .Err(.InvalidInput(_))
+            assert (try c.add_world(mut poller, WorldConfig { socket_name: name, ..config.clone() })) is .Err(.InvalidInput(_))
         }
         assert c.world_ids() == [HUMAN]
         // The compositor's own World has no place here, and asking for it does nothing.

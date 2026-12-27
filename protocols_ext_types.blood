@@ -257,7 +257,7 @@ pub fn SessionLockState.add_surface(mut s: SessionLockState, owner: ClientId, it
 pub fn SessionLockState.confirm(mut s: SessionLockState, owner: ClientId) -> bool {
     let .Locking { client, lock_surfaces } = s else { return false }
     if client != owner { return false }
-    s = .Locked { client, lock_surfaces: move lock_surfaces }
+    s = .Locked { client, lock_surfaces: lock_surfaces.clone() }
     true
 }
 
