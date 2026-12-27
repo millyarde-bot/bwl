@@ -383,12 +383,28 @@ test "desktop: a layer surface is configured, reserves its room, maps, adopts po
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut h)? && peer_arg(h, PEER_POINTER, bwl.proto.wayland.WL_POINTER_EVT_ENTER, 1)? == 40
 
+        // An empty committed region lets input pass through the whole bar.
+        let one = Fixed.from_int(1)
+        assert c.surface_accepts_input(bar, one, one)
+        peer_region(h, 44, [])?
+        peer_set_region(h, 40, .Some(44))?
+        peer_commit(h, 40)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert !c.surface_accepts_input(bar, one, one)
+        peer_region_ops(h, 44, [test_op(true, 1, 1, 2, 2)])?
+        peer_set_region(h, 40, .Some(44))?
+        peer_commit(h, 40)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_accepts_input(bar, one, one)
+        assert !c.surface_accepts_input(bar, Fixed.from_int(3), one)
+
         // A popup made without a parent is the layer surface's.
         peer_send(h) { mut w =>
             try {
                 bwl.proto.xdg_shell.encode_xdg_wm_base_create_positioner(mut w, PEER_WM_BASE, 50)?
                 bwl.proto.xdg_shell.encode_xdg_positioner_set_size(mut w, 50, 8, 4)?
                 bwl.proto.xdg_shell.encode_xdg_positioner_set_anchor_rect(mut w, 50, 1, 2, 1, 1)?
+                bwl.proto.xdg_shell.encode_xdg_positioner_set_offset(mut w, 50, 8, 40)?
                 bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 51)?
                 bwl.proto.xdg_shell.encode_xdg_wm_base_get_xdg_surface(mut w, PEER_WM_BASE, 52, 51)?
                 bwl.proto.xdg_shell.encode_xdg_surface_get_popup(mut w, 52, 53, .None, 50)?
@@ -405,6 +421,21 @@ test "desktop: a layer surface is configured, reserves its room, maps, adopts po
         let popup = id_of(c, 1, 51)
         assert [l.surface for l in c.surface_layers(bar)] == [bar, popup] && c.popup_grab(HUMAN) == .Some(popup) && c.popup_grab(AGENT_A).is_none()
         assert c.take_desktop_events().contains(.PopupGrabbed { popup, root: bar })
+        let menu = c.surface_layers(bar)[1]
+        assert menu.y >= c.layer_surfaces(HUMAN)[0].rect.height
+        let x = Fixed.from_int(menu.x + 1)
+        let y = Fixed.from_int(menu.y + 1)
+        assert c.surface_accepts_input(bar, x, y)
+        c.inject_pointer_move(bar, 2, x, y)?
+        let next = Fixed.from_int(menu.x + 2)
+        c.inject_pointer_move(bar, 3, next, y)?
+        c.inject_pointer_button(bar, 4, 272, true, next, y)?
+        c.inject_pointer_button(bar, 5, 272, false, next, y)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut h)? && peer_arg(h, PEER_POINTER, bwl.proto.wayland.WL_POINTER_EVT_ENTER, 1)? == 51
+        assert peer_arg(h, PEER_POINTER, bwl.proto.wayland.WL_POINTER_EVT_MOTION, 1)? == 2 * 256
+        assert peer_arg(h, PEER_POINTER, bwl.proto.wayland.WL_POINTER_EVT_MOTION, 2)? == 256
+        assert peer_count(h, PEER_POINTER, bwl.proto.wayland.WL_POINTER_EVT_BUTTON) == 2
         c.dismiss_popups(HUMAN)
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut h)? && peer_count(h, 53, bwl.proto.xdg_shell.XDG_POPUP_EVT_POPUP_DONE) == 1 && c.popup_grab(HUMAN).is_none()

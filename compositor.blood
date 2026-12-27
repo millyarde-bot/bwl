@@ -4217,6 +4217,16 @@ priv fn Compositor.drop_dead_grabs(mut c: Compositor) {
 priv fn Compositor.resolve_pointer_target(c: Compositor, root: SurfaceId, wx: Fixed, wy: Fixed) -> PointerAim
     fails { CompositorError } {
     let (root_client, root_obj) = c.input_target(root)?
+    c.pointer_hit(root, wx, wy) ?? PointerAim { client_id: root_client, target: root, target_obj: root_obj, x: wx, y: wy }
+}
+
+/// Whether any mapped surface in the tree, including popups outside the root,
+/// accepts this root-relative point. Ignores grabs and the injection fallback.
+pub fn Compositor.surface_accepts_input(c: Compositor, root: SurfaceId, x: Fixed, y: Fixed) -> bool {
+    c.pointer_hit(root, x, y).is_some()
+}
+
+priv fn Compositor.pointer_hit(c: Compositor, root: SurfaceId, wx: Fixed, wy: Fixed) -> Option<PointerAim> {
     let layers = c.surfaces.collect_window_layers(root)
     for back in 0..layers.len() {
         let layer = layers[layers.len() - 1 - back]
@@ -4232,11 +4242,11 @@ priv fn Compositor.resolve_pointer_target(c: Compositor, root: SurfaceId, wx: Fi
                 .None => false
             }
             if accepts {
-                return PointerAim { client_id: rec.client.raw, target: layer.surface, target_obj: rec.surface_obj, x: sx, y: sy }
+                return .Some(PointerAim { client_id: rec.client.raw, target: layer.surface, target_obj: rec.surface_obj, x: sx, y: sy })
             }
         }
     }
-    PointerAim { client_id: root_client, target: root, target_obj: root_obj, x: wx, y: wy }
+    .None
 }
 
 /// `at` seen from `start`, clamped, since the client chooses `start`.
@@ -7254,6 +7264,7 @@ priv struct CaptureFrame {
     request: ScreencopyRequest
     object: u32
     name: u32
+    is_ext: bool
     session: u64
     buffer: Option<u64> = .None
     pending: bool = false
@@ -7294,7 +7305,7 @@ priv fn Compositor.offer_capture(mut c: Compositor, at: Target, frame: u32, outp
     if c.output_desc(at.client, name) is .Some(desc) {
         let full = full_capture(desc)
         if clip_capture(area ?? full, full) is .Some(r#region) && r#region.width <= std.i32.MAX / 4 {
-            c.track_capture(at.client, frame, tag, name, desc.id, r#region, overlay, 0)
+            c.track_capture(at.client, frame, tag, name, desc.id, r#region, overlay, .None)
             let (width, height) = (r#region.width.to_u32(), r#region.height.to_u32())
             c.emit(at.client) { mut w =>
                 try {
@@ -7309,12 +7320,13 @@ priv fn Compositor.offer_capture(mut c: Compositor, at: Target, frame: u32, outp
     c.emit(at.client) { mut w => try bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_failed(mut w, frame) }
 }
 
-priv fn Compositor.track_capture(mut c: Compositor, client: ClientId, object: u32, tag: u64, name: u32, output: u32, r#region: Rect, overlay: bool, session: u64) {
+priv fn Compositor.track_capture(mut c: Compositor, client: ClientId, object: u32, tag: u64, name: u32, output: u32, r#region: Rect, overlay: bool, session: Option<u64>) {
     let .Some(world) = c.homes.lookup(client.raw) else { return }
+    let is_ext = session.is_some()
     let request = ScreencopyRequest {
-        frame: ScreencopyFrameId { raw: tag }, world, client, output, r#region, overlay_cursor: overlay, with_damage: session != 0,
+        frame: ScreencopyFrameId { raw: tag }, world, client, output, r#region, overlay_cursor: overlay, with_damage: is_ext,
     }
-    c.desktop.captures.insert(tag, CaptureFrame { request, object, name, session })
+    c.desktop.captures.insert(tag, CaptureFrame { request, object, name, is_ext, session: session ?? 0 })
 }
 
 priv fn Compositor.on_screencopy_frame(mut c: Compositor, at: Target, q: bwl.proto.wlr_screencopy_v1.ZwlrScreencopyFrameV1Request)
@@ -7427,14 +7439,21 @@ priv fn Compositor.refresh_captures(mut c: Compositor) needs { SocketIo } {
         }
         let r#region = full_capture(desc)
         if r#region != s.r#region {
-            c.reject_capture(s.frame, 1)
+            c.reject_capture(s.frame, bwl.proto.ext_image_copy_capture_v1.EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS)
             c.set_capture_size(tag, CaptureSession { r#region, ..s })
         }
     }
     let frames = [f.clone() for f in c.desktop.captures.values_view() if f.session == 0]
     for f in frames {
-        if c.output_desc(f.request.client, f.name) is .Some(desc) && clip_capture(f.request.r#region, full_capture(desc)) == .Some(f.request.r#region) { continue }
-        c.reject_capture(f.request.frame.raw, 1)
+        let .Some(desc) = c.output_desc(f.request.client, f.name) else {
+            c.reject_capture(f.request.frame.raw, bwl.proto.ext_image_copy_capture_v1.EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED)
+            continue
+        }
+        let full = full_capture(desc)
+        let area: Option<Rect> = if f.is_ext { .Some(full) } else { clip_capture(f.request.r#region, full) }
+        if area != .Some(f.request.r#region) {
+            c.reject_capture(f.request.frame.raw, bwl.proto.ext_image_copy_capture_v1.EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS)
+        }
     }
 }
 
@@ -7442,20 +7461,26 @@ priv fn Compositor.on_image_session(mut c: Compositor, at: Target, q: bwl.proto.
     needs { SocketIo } fails { Fault } {
     match q {
         .Destroy => {
-            c.stop_capture_session(at.tag)
+            // Destroying the session does not stop or change the protocol of its frame.
+            if c.desktop.sessions.remove(at.tag) is .Some(s) && c.desktop.captures.remove(s.frame) is .Some(f) {
+                c.desktop.captures.insert(s.frame, CaptureFrame { session: 0, ..f })
+            }
             c.drop_object(at)
         }
         .CreateFrame(frame) => {
+            let session = c.desktop.sessions.lookup(at.tag)
+            if session is .Some(s) && s.frame != 0 {
+                fail fault(at.object, bwl.proto.ext_image_copy_capture_v1.EXT_IMAGE_COPY_CAPTURE_SESSION_V1_ERROR_DUPLICATE_FRAME, "duplicate frame")
+            }
             let tag = c.take_tag()
             c.add_object(at.client, frame, bwl.proto.ext_image_copy_capture_v1.EXT_IMAGE_COPY_CAPTURE_FRAME_V1_INTERFACE, 1, tag)?
-            let .Some(s) = c.desktop.sessions.lookup(at.tag) else {
-                c.emit(at.client) { mut w => try bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_failed(mut w, frame, 2) }
+            let .Some(s) = session else {
+                c.emit(at.client) { mut w => try bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_failed(mut w, frame, bwl.proto.ext_image_copy_capture_v1.EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED) }
                 return
             }
-            if s.frame != 0 { fail fault(at.object, bwl.proto.ext_image_copy_capture_v1.EXT_IMAGE_COPY_CAPTURE_SESSION_V1_ERROR_DUPLICATE_FRAME, "duplicate frame") }
             let .Some(desc) = c.output_desc(at.client, s.name) else { return }
             c.desktop.sessions.insert(at.tag, CaptureSession { frame: tag, ..s })
-            c.track_capture(at.client, frame, tag, s.name, desc.id, s.r#region, s.overlay, at.tag)
+            c.track_capture(at.client, frame, tag, s.name, desc.id, s.r#region, s.overlay, .Some(at.tag))
         }
     }
 }
@@ -7531,10 +7556,10 @@ priv fn Compositor.drop_capture(mut c: Compositor, at: Target) {
     c.desktop.captures.remove(at.tag)
     c.discard_cancelled_captures()
     // Even a completed ext frame occupies its session until its destructor.
-    for tag in c.desktop.sessions.keys_view() {
+    let sessions = [tag for tag in c.desktop.sessions.keys_view()]
+    for tag in sessions {
         if c.desktop.sessions.lookup(tag) is .Some(s) && s.frame == at.tag {
-            let key = tag
-            c.desktop.sessions.insert(key, CaptureSession { frame: 0, ..s })
+            c.desktop.sessions.insert(tag, CaptureSession { frame: 0, ..s })
             break
         }
     }
@@ -7545,14 +7570,20 @@ priv fn Compositor.reject_capture(mut c: Compositor, tag: u64, reason: u32) need
     let .Some(f) = c.desktop.captures.remove(tag) else { return }
     c.discard_cancelled_captures()
     c.emit(f.request.client) { mut w =>
-        if f.session == 0 { try bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_failed(mut w, f.object) }
+        if !f.is_ext { try bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_failed(mut w, f.object) }
         else { try bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_failed(mut w, f.object, reason) }
     }
 }
 
+/// Whether the client still has a pending copy for this frame.
+pub fn Compositor.has_screencopy(c: Compositor, frame: ScreencopyFrameId) -> bool {
+    let .Some(f) = c.desktop.captures.get_view(frame.raw) else { return false }
+    f.pending
+}
+
 /// Declines a pending request. A frame already finished or cancelled is a no-op.
 pub fn Compositor.fail_screencopy(mut c: Compositor, frame: ScreencopyFrameId) needs { SocketIo } {
-    if c.desktop.captures.get_cloned(frame.raw) is .Some(f) && f.pending { c.reject_capture(frame.raw, 1) }
+    if c.has_screencopy(frame) { c.reject_capture(frame.raw, bwl.proto.ext_image_copy_capture_v1.EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN) }
 }
 
 /// Writes tightly packed RGBA8 to the pending frame. Damage is relative to the frame.
@@ -7589,21 +7620,21 @@ pub fn Compositor.complete_screencopy_rgba(mut c: Compositor, frame: ScreencopyF
 priv fn put_capture_ready(mut w: WireWriter, f: CaptureFrame, tv_sec: u64, tv_nsec: u32, damage: [Rect]) fails { WireError } {
     let (hi, lo) = ((tv_sec >> 32).to_u32(), (tv_sec & 0xffff_ffff).to_u32())
     let obj = f.object
-    if f.session == 0 { bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_flags(mut w, obj, 0)? }
+    if !f.is_ext { bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_flags(mut w, obj, 0)? }
     else { bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_transform(mut w, obj, 0)? }
     if f.request.with_damage {
         let full = Rect { x: 0, y: 0, ..f.request.r#region }
         for i in 0..std.num.max(damage.len(), 1) {
             let rect = if damage.is_empty() { full } else { damage[i] }
             let .Some(d) = clip_capture(rect, full) else { continue }
-            if f.session == 0 {
+            if !f.is_ext {
                 bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_damage(mut w, obj, d.x.to_u32(), d.y.to_u32(), d.width.to_u32(), d.height.to_u32())?
             } else {
                 bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_damage(mut w, obj, d.x, d.y, d.width, d.height)?
             }
         }
     }
-    if f.session == 0 { bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_ready(mut w, obj, hi, lo, tv_nsec)? }
+    if !f.is_ext { bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_ready(mut w, obj, hi, lo, tv_nsec)? }
     else {
         bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_presentation_time(mut w, obj, hi, lo, tv_nsec)?
         bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_ready(mut w, obj)?

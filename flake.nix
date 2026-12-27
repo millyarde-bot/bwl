@@ -39,6 +39,7 @@
           pkgs.wlr-protocols
           pkgs.wayland-utils
           pkgs.foot
+          pkgs.grim
         ];
 
         BWL_WAYLAND_XML = "${pkgs.wayland-scanner}/share/wayland/wayland.xml";
