@@ -252,3 +252,42 @@ test "lease: reject same-client conflicts and held keys; restore plain keymap an
         }
     }
 }
+
+
+@timeout(ms: 30000)
+test "world_client_pids tracks windowless, rehomed and disconnected clients" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("mp")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        assert c.world_client_pids(AGENT_A).is_empty()
+        assert c.world_client_pids(WorldId { raw: 99 }).is_empty()
+        let windowless = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        let second = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        let pids_a = c.world_client_pids(AGENT_A)
+        assert pids_a.len() == 1 && pids_a[0] > 0
+        assert c.world_client_pids(AGENT_B).is_empty()
+        let cid_windowless = ClientId { raw: 1 }
+        let cid_second = ClientId { raw: 2 }
+        c.rehome_client(cid_windowless, AGENT_B)?
+        assert c.world_client_pids(AGENT_A) == pids_a
+        assert c.world_client_pids(AGENT_B) == pids_a
+        peer_close(mut windowless)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.world_client_pids(AGENT_B).is_empty()
+        assert c.world_client_pids(AGENT_A) == pids_a
+        c.rehome_client(cid_second, AGENT_B)?
+        assert c.world_client_pids(AGENT_A).is_empty()
+        assert c.world_client_pids(AGENT_B) == pids_a
+        peer_close(mut second)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.world_client_pids(AGENT_B).is_empty()
+    }
+}

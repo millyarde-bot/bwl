@@ -682,6 +682,21 @@ pub fn Compositor.world_suspended(c: Compositor, world: WorldId) -> bool {
     c.worlds[at].suspended
 }
 
+/// PIDs of every live client currently homed in `world`, including windowless and rehomed clients.
+pub fn Compositor.world_client_pids(c: Compositor, world: WorldId) -> Vec<i32> {
+    let out: Vec<i32> = []
+    if c.world_at(world).is_none() { return out }
+    let ids = c.homes.keys()
+    ids.sort()
+    for raw in ids {
+        if c.homes.lookup(raw) != .Some(world) { continue }
+        if c.server.client_view(ClientId { raw }) is .Some(conn) {
+            if conn.pid > 0 && !out.contains(conn.pid) { out.push(conn.pid) }
+        }
+    }
+    move out
+}
+
 priv fn Compositor.client_suspended(c: Compositor, client: ClientId) -> bool {
     let .Some(at) = c.home(client) else { return false }
     c.worlds[at].suspended
