@@ -138,6 +138,7 @@ priv struct SurfaceRec {
 priv struct SurfaceObjects {
     fractional: u32 = 0
     alpha: u32 = 0
+    color: u32 = 0
     background_effect: u32 = 0
     tearing: u32 = 0
     sync: u32 = 0
@@ -150,6 +151,8 @@ priv struct SurfaceObjects {
 /// An output of a World and the registry name of its global.
 priv struct WorldOutput {
     name: u32
+    color: SurfaceColorDesc = SurfaceColorDesc { identity: 1 }
+    parametric_id: u32 = 1
     desc: OutputDescriptor
 }
 
@@ -349,6 +352,13 @@ priv enum Request {
     DmabufParams(bwl.proto.linux_dmabuf_v1.ZwpLinuxBufferParamsV1Request)
     DmabufFeedback(bwl.proto.linux_dmabuf_v1.ZwpLinuxDmabufFeedbackV1Request)
     Presentation(bwl.proto.presentation_time.WpPresentationRequest)
+    ColorManager(bwl.proto.color_management_v1.WpColorManagerV1Request)
+    ColorOutput(bwl.proto.color_management_v1.WpColorManagementOutputV1Request)
+    ColorSurface(bwl.proto.color_management_v1.WpColorManagementSurfaceV1Request)
+    ColorFeedback(bwl.proto.color_management_v1.WpColorManagementSurfaceFeedbackV1Request)
+    ColorParams(bwl.proto.color_management_v1.WpImageDescriptionCreatorParamsV1Request)
+    ColorIcc(bwl.proto.color_management_v1.WpImageDescriptionCreatorIccV1Request)
+    ColorImage(bwl.proto.color_management_v1.WpImageDescriptionV1Request)
     AlphaModifier(bwl.proto.alpha_modifier_v1.WpAlphaModifierV1Request)
     AlphaSurface(bwl.proto.alpha_modifier_v1.WpAlphaModifierSurfaceV1Request)
     BackgroundManager(bwl.proto.ext_background_effect_v1.ExtBackgroundEffectManagerV1Request)
@@ -799,6 +809,7 @@ pub fn Compositor.rehome_client(mut c: Compositor, client: ClientId, target: Wor
         c.fire_surface_frames(rec.surface)
     }
     c.enter_world(client, to)
+    c.desktop.colors.outputs.retain({ output => output.client != client })
     // What it bound of the outputs of any World before is inert from here on, once every surface has left them.
     c.outputs.retain({ o => o.client != client })
     c.desktop.xdg_outputs.retain({ o => o.client != client })
@@ -1170,6 +1181,7 @@ priv fn take_pending_state(mut t: SurfaceTable, at: u64) -> SurfaceChange {
         frame_callbacks: std.mem.replace(mut t.surfaces[at].pending_frame_callbacks, []),
         window_geometry: std.mem.replace(mut t.surfaces[at].pending_window_geometry, .None),
         input_region: std.mem.replace(mut t.surfaces[at].pending_input_region, .None),
+        color_desc: std.mem.replace(mut t.surfaces[at].pending_color_desc, .None),
         blur_region: std.mem.replace(mut t.surfaces[at].pending_blur_region, .None),
         buffer_scale: std.mem.replace(mut t.surfaces[at].pending_buffer_scale, .None),
         viewport: std.mem.replace(mut t.surfaces[at].pending_viewport, .None),
@@ -1215,6 +1227,7 @@ priv fn put_pending_state(mut t: SurfaceTable, at: u64, move state: SurfaceChang
     t.surfaces[at].pending_frame_callbacks = state.frame_callbacks.clone()
     t.surfaces[at].pending_window_geometry = state.window_geometry
     t.surfaces[at].pending_input_region = state.input_region.clone()
+    t.surfaces[at].pending_color_desc = state.color_desc.clone()
     t.surfaces[at].pending_blur_region = state.blur_region.clone()
     t.surfaces[at].pending_buffer_scale = state.buffer_scale
     t.surfaces[at].pending_viewport = state.viewport
@@ -1320,6 +1333,7 @@ priv fn Compositor.turn(mut c: Compositor, mut poller: std.sys.Poller, timeout_n
         }
     }
     c.events = move events
+    c.refresh_colors()
     // What an eventfd let through shows in the step it woke.
     c.drain_ready_commits(mut poller, mut out)
     c.return_keymaps()
@@ -1868,6 +1882,8 @@ priv fn Compositor.globals_of(c: Compositor, at: u64) -> Vec<Global> {
         for i in 0..DESKTOP_GLOBAL_COUNT {
             let name = DESKTOP_GLOBAL_BASE + i
             let .Some(g) = desktop_global_at(name) else { continue }
+            // Color is core desktop functionality. Agent Worlds always use deterministic SDR.
+            if g.0 == "wp_color_manager_v1" && c.worlds[at].config.kind is .Agent { continue }
             if g.2 != .Syncobj || c.config.explicit_sync {
                 found.push(Global { name, interface: g.0.clone(), version: g.1, class: g.2 })
             }
@@ -1965,6 +1981,20 @@ priv fn decode_request(interface: str, opcode: u16, mut r: WireReader, data: [u8
             (bwl.proto.ext_background_effect_v1.decode_ext_background_effect_manager_v1_request(opcode, mut r, data, fds)?).map { move q => Request.BackgroundManager(q) }
         "ext_background_effect_surface_v1" =>
             (bwl.proto.ext_background_effect_v1.decode_ext_background_effect_surface_v1_request(opcode, mut r, data, fds)?).map { move q => Request.BackgroundSurface(q) }
+        "wp_color_manager_v1" =>
+            (bwl.proto.color_management_v1.decode_wp_color_manager_v1_request(opcode, mut r, data, fds)?).map { move q => Request.ColorManager(q) }
+        "wp_color_management_output_v1" =>
+            (bwl.proto.color_management_v1.decode_wp_color_management_output_v1_request(opcode, mut r, data, fds)?).map { move q => Request.ColorOutput(q) }
+        "wp_color_management_surface_v1" =>
+            (bwl.proto.color_management_v1.decode_wp_color_management_surface_v1_request(opcode, mut r, data, fds)?).map { move q => Request.ColorSurface(q) }
+        "wp_color_management_surface_feedback_v1" =>
+            (bwl.proto.color_management_v1.decode_wp_color_management_surface_feedback_v1_request(opcode, mut r, data, fds)?).map { move q => Request.ColorFeedback(q) }
+        "wp_image_description_creator_params_v1" =>
+            (bwl.proto.color_management_v1.decode_wp_image_description_creator_params_v1_request(opcode, mut r, data, fds)?).map { move q => Request.ColorParams(q) }
+        "wp_image_description_creator_icc_v1" =>
+            (bwl.proto.color_management_v1.decode_wp_image_description_creator_icc_v1_request(opcode, mut r, data, fds)?).map { move q => Request.ColorIcc(q) }
+        "wp_image_description_v1" =>
+            (bwl.proto.color_management_v1.decode_wp_image_description_v1_request(opcode, mut r, data, fds)?).map { move q => Request.ColorImage(q) }
         "wp_alpha_modifier_v1" =>
             (bwl.proto.alpha_modifier_v1.decode_wp_alpha_modifier_v1_request(opcode, mut r, data, fds)?).map { move q => Request.AlphaModifier(q) }
         "wp_alpha_modifier_surface_v1" =>
@@ -2141,6 +2171,13 @@ priv fn Compositor.handle_message(mut c: Compositor, mut poller: std.sys.Poller,
         // What it was told does not change, so there is nothing to stop.
         .DmabufFeedback(.Destroy) => c.drop_object(at)
         .Presentation(q) => c.on_presentation(at, q)?
+        .ColorManager(q) => c.on_color_manager(at, q)?
+        .ColorOutput(q) => c.on_color_output(at, q)?
+        .ColorSurface(q) => c.on_color_surface(at, q)?
+        .ColorFeedback(q) => c.on_color_feedback(at, q)?
+        .ColorParams(q) => c.on_color_params(at, q)?
+        .ColorIcc(q) => c.on_color_icc(at, q)?
+        .ColorImage(q) => c.on_color_image(at, q)?
         .AlphaModifier(q) => c.on_alpha_modifier(at, q)?
         .BackgroundManager(q) => c.on_background_manager(at, q)?
         .BackgroundSurface(q) => c.on_background_surface(at, q)?
@@ -2336,7 +2373,7 @@ priv fn Compositor.bind_global(mut c: Compositor, at: Target, name: u32, id: Unt
         fail fault(at.object, invalid, "invalid global ${id.interface} version $version ($name)")
     }
     c.add_object(client, obj, id.interface, version, 0)?
-    if !GlobalScopePolicy.agent().allows(globals[which].class) && !c.privileged.contains(client) { c.privileged.push(client) }
+    if (id.interface == "wp_color_manager_v1" || !GlobalScopePolicy.agent().allows(globals[which].class)) && !c.privileged.contains(client) { c.privileged.push(client) }
     match id.interface {
         "wl_shm" => c.emit(client) { mut w =>
             try {
@@ -2377,6 +2414,7 @@ priv fn Compositor.bind_global(mut c: Compositor, at: Target, name: u32, id: Unt
                 mut w, obj, bwl.proto.ext_background_effect_v1.EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR,
             )
         }
+        "wp_color_manager_v1" => c.emit(client) { mut w => try put_color_caps(mut w, obj) }
         "wp_presentation" => c.emit(client) { mut w => try bwl.proto.presentation_time.encode_wp_presentation_clock_id(mut w, obj, CLOCK_MONOTONIC) }
         _ => ()
     }
@@ -3524,6 +3562,7 @@ priv fn Compositor.renew_surface(mut c: Compositor, rec: SurfaceRec, mut out: Ve
         if area is .Some(ops) { c.surfaces.surfaces[i].input_region = ops.clone() }
         if c.held.get_view(rec.surface.raw) is .Some(waiting) {
             for h in waiting.view_of() {
+                if h.change.color_desc is .Some(desc) { c.surfaces.surfaces[i].color_desc = desc.clone() }
                 if h.change.blur_region is .Some(blur) { c.surfaces.surfaces[i].blur_region = blur.clone() }
                 apply_extra(mut c.surfaces.surfaces[i], h.change.extra)
             }
@@ -3545,11 +3584,13 @@ priv fn copy_surface_state(mut t: SurfaceTable, from: SurfaceId, to: SurfaceId) 
     let .Some(old) = surface_find(t, from) else { return }
     let .Some(new) = surface_find(t, to) else { return }
     let current = t.surfaces[old].input_region.clone()
+    let color = t.surfaces[old].color_desc.clone()
     let blur = t.surfaces[old].blur_region.clone()
     let scale = t.surfaces[old].buffer_scale
     let viewport = t.surfaces[old].viewport
     if t.surfaces[old].cached is .Some(change) {
         if change.input_region is .Some(waiting) { current = waiting.clone() }
+        if change.color_desc is .Some(waiting) { color = waiting.clone() }
         if change.blur_region is .Some(waiting) { blur = waiting.clone() }
         scale = change.buffer_scale ?? scale
         viewport = change.viewport ?? viewport
@@ -3563,6 +3604,8 @@ priv fn copy_surface_state(mut t: SurfaceTable, from: SurfaceId, to: SurfaceId) 
     t.surfaces[new].pending_extra = ExtraChange { release: .None, ..t.surfaces[old].pending_extra.clone() }
     t.surfaces[new].input_region = move current
     t.surfaces[new].pending_input_region = move pending
+    t.surfaces[new].color_desc = move color
+    t.surfaces[new].pending_color_desc = t.surfaces[old].pending_color_desc.clone()
     t.surfaces[new].blur_region = move blur
     t.surfaces[new].pending_blur_region = t.surfaces[old].pending_blur_region.clone()
     t.surfaces[new].buffer_scale = scale
@@ -4449,7 +4492,7 @@ priv fn Compositor.forget_client(mut c: Compositor, mut poller: std.sys.Poller, 
 
 // The desktop protocols of `CompositorConfig.desktop_protocols`.
 
-priv const DESKTOP_GLOBAL_COUNT: u32 = 24
+priv const DESKTOP_GLOBAL_COUNT: u32 = 25
 
 /// `CLOCK_MONOTONIC`, the clock of the timestamps clients get.
 priv const CLOCK_MONOTONIC: u32 = 1
@@ -4647,6 +4690,7 @@ priv struct DesktopState {
     shortcuts: Vec<ShortcutsRec>
     idle_inhibitors: Vec<IdleInhibitorRec>
     idles: Vec<IdleRec>
+    colors: ColorState = ColorState {}
     xdg_outputs: Vec<OutputRec>
     feedback: PresentationFeedbackQueue
     /// Feedback objects that wait for the next commit, and the commits that have some, by `SurfaceId`.
@@ -4697,6 +4741,7 @@ priv fn desktop_global_at(name: u32) -> Option<(str, u32, GlobalClass)> {
         20 => .Some((bwl.proto.wlr_screencopy_v1.ZWLR_SCREENCOPY_MANAGER_V1_INTERFACE, 3, .Screencopy))
         21 => .Some((bwl.proto.ext_image_capture_source_v1.EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_INTERFACE, 1, .ImageCopyCapture))
         22 => .Some((bwl.proto.ext_image_copy_capture_v1.EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_INTERFACE, 1, .ImageCopyCapture))
+        24 => .Some((bwl.proto.color_management_v1.WP_COLOR_MANAGER_V1_INTERFACE, 1, .Core))
         23 => .Some((bwl.proto.ext_background_effect_v1.EXT_BACKGROUND_EFFECT_MANAGER_V1_INTERFACE, 1, .Core))
         _ => .None
     }
@@ -7295,6 +7340,10 @@ priv fn Compositor.forget_desktop_client(mut c: Compositor, client: ClientId) ne
     if !c.config.desktop_protocols { return }
     let home = c.home(client)
     if home is .Some(at) { c.leave_world(client, at) }
+    c.desktop.colors.images.retain({ image => image.of.client != client })
+    c.desktop.colors.creators.retain({ creator => creator.of.client != client })
+    c.desktop.colors.feedback.retain({ feedback => feedback.of.client != client })
+    c.desktop.colors.outputs.retain({ output => output.client != client })
     c.desktop.token_objects.retain({ t => t.of.client != client })
     c.desktop.locks.retain({ l => l.of.client != client })
     for i in 0..c.desktop.constraints.len() {
@@ -7717,4 +7766,491 @@ priv fn put_capture_ready(mut w: WireWriter, f: CaptureFrame, tv_sec: u64, tv_ns
         bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_presentation_time(mut w, obj, hi, lo, tv_nsec)?
         bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_ready(mut w, obj)?
     }
+}
+
+// Color management v1. The desktop stores immutable snapshots, not references to
+// the originating creator, output, or surface. One is reserved for default SDR.
+priv struct ColorState {
+    next_id: u32 = 2
+    creators: Vec<ColorCreator> = []
+    images: Vec<ColorImage> = []
+    feedback: Vec<ColorFeedback> = []
+    outputs: Vec<OutputRec> = []
+}
+
+priv struct ColorImage {
+    of: ObjectRef
+    desc: SurfaceColorDesc
+    information: bool
+}
+
+@derive(Copy)
+priv struct ColorFeedback {
+    of: ObjectRef
+    slot: u64
+    last: u32
+}
+
+priv struct ColorCreator {
+    of: ObjectRef
+    transfer: Option<ColorTransfer> = .None
+    primaries: Option<ColorPrimaries> = .None
+    luminances: Option<(u32, u32, u32)> = .None
+    target: Option<MasteringMetadata> = .None
+    range: Option<(u32, u32)> = .None
+    cll: Option<u32> = .None
+    fall: Option<u32> = .None
+    icc: Option<Result<Vec<u8>, u32>> = .None
+}
+
+priv fn ColorState.fresh(mut colors: ColorState) -> u32 {
+    let id = colors.next_id
+    colors.next_id = if id == std.u32.MAX { 2 } else { id + 1 }
+    id
+}
+
+priv fn put_color_caps(mut w: WireWriter, id: u32) fails { WireError } {
+    let intents: Vec<u32> = [0, 1, 4]
+    let functions: Vec<u32> = [2, 9, 10, 5, 11, 13]
+    let primaries: Vec<u32> = [1, 9, 6]
+    for value in intents { bwl.proto.color_management_v1.encode_wp_color_manager_v1_supported_intent(mut w, id, value)? }
+    for value in 0..=bwl.proto.color_management_v1.WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_SCRGB {
+        bwl.proto.color_management_v1.encode_wp_color_manager_v1_supported_feature(mut w, id, value)?
+    }
+    for value in functions { bwl.proto.color_management_v1.encode_wp_color_manager_v1_supported_tf_named(mut w, id, value)? }
+    for value in primaries { bwl.proto.color_management_v1.encode_wp_color_manager_v1_supported_primaries_named(mut w, id, value)? }
+    bwl.proto.color_management_v1.encode_wp_color_manager_v1_done(mut w, id)?
+}
+
+priv fn Compositor.on_color_manager(mut c: Compositor, at: Target, q: bwl.proto.color_management_v1.WpColorManagerV1Request)
+    needs { SocketIo } fails { Fault } {
+    match q {
+        .Destroy => c.drop_object(at)
+        .GetSurface { id, surface } => {
+            let rec = c.surface_arg(at.client, surface)?
+            if c.objects_of(rec.slot).color != 0 {
+                fail fault(at.object, bwl.proto.color_management_v1.WP_COLOR_MANAGER_V1_ERROR_SURFACE_EXISTS, "surface already has color management")
+            }
+            c.add_object(at.client, id, bwl.proto.color_management_v1.WP_COLOR_MANAGEMENT_SURFACE_V1_INTERFACE, 1, rec.slot)?
+            c.desktop.objects.insert(rec.slot, SurfaceObjects { color: id, ..c.objects_of(rec.slot) })
+        }
+        .GetSurfaceFeedback { id, surface } => {
+            let rec = c.surface_arg(at.client, surface)?
+            c.add_object(at.client, id, bwl.proto.color_management_v1.WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1_INTERFACE, 1, rec.slot)?
+            let last = c.preferred_identity(rec)
+            c.desktop.colors.feedback.push(ColorFeedback { of: at.ref_of(id), slot: rec.slot, last })
+        }
+        .GetOutput { id, output } => {
+            let name = c.output_arg(at.client, output)?
+            c.add_object(at.client, id, bwl.proto.color_management_v1.WP_COLOR_MANAGEMENT_OUTPUT_V1_INTERFACE, 1, 0)?
+            c.desktop.colors.outputs.push(OutputRec { client: at.client, obj: id, name })
+        }
+        .CreateIccCreator { obj } | .CreateParametricCreator { obj } => {
+            let interface = if q is .CreateIccCreator { .. } { bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_INTERFACE } else { bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_INTERFACE }
+            c.add_object(at.client, obj, interface, 1, 0)?
+            c.desktop.colors.creators.push(ColorCreator { of: at.ref_of(obj) })
+        }
+        .CreateWindowsScrgb { image_description } => {
+            c.color_ready(at, image_description, SurfaceColorDesc { transfer: .Linear, min_lum: 0, max_lum: 10000 }, false)?
+        }
+        .GetImageDescription { .. } | .CreateWindowsBt2100 { .. } =>
+            fail fault(at.object, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_METHOD, "requires color management v2")
+    }
+}
+
+priv fn Compositor.color_ready(mut c: Compositor, at: Target, id: u32, move desc: SurfaceColorDesc, information: bool)
+    needs { SocketIo } fails { Fault } {
+    c.add_object(at.client, id, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_INTERFACE, 1, 0)?
+    if desc.identity == 0 { desc.identity = c.desktop.colors.fresh() }
+    let identity = desc.identity
+    c.desktop.colors.images.push(ColorImage { of: at.ref_of(id), desc: move desc, information })
+    c.emit(at.client) { mut w => try bwl.proto.color_management_v1.encode_wp_image_description_v1_ready(mut w, id, identity) }
+}
+
+/// Failed images retain their wire object, but have no entry in the ready set.
+priv fn Compositor.color_failed(mut c: Compositor, at: Target, id: u32, cause: u32, why: str)
+    needs { SocketIo } fails { Fault } {
+    c.add_object(at.client, id, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_INTERFACE, 1, 0)?
+    c.emit(at.client) { mut w => try bwl.proto.color_management_v1.encode_wp_image_description_v1_failed(mut w, id, cause, why) }
+}
+
+/// The color state of the most recently applied commit, not a held or pending change.
+pub fn Compositor.surface_color_desc(c: Compositor, surface: SurfaceId) -> Option<SurfaceColorDesc> {
+    let .Some(s) = c.surfaces.get_view(surface) else { return .None }
+    s.color_desc.clone()
+}
+
+priv fn Compositor.on_color_surface(mut c: Compositor, at: Target, q: bwl.proto.color_management_v1.WpColorManagementSurfaceV1Request) fails { Fault } {
+    let live = c.rec_of_slot(at.tag)
+    if q is .Destroy {
+        c.drop_object(at)
+        if live is .None { return }
+        c.desktop.objects.insert(at.tag, SurfaceObjects { color: 0, ..c.objects_of(at.tag) })
+    }
+    let .Some(rec) = live else { fail fault(at.object, bwl.proto.color_management_v1.WP_COLOR_MANAGEMENT_SURFACE_V1_ERROR_INERT, "surface is gone") }
+    let .Some(i) = surface_find(c.surfaces, rec.surface) else { fail bad_object(at.object) }
+    match q {
+        .UnsetImageDescription | .Destroy => c.surfaces.surfaces[i].pending_color_desc = .Some(.None)
+        .SetImageDescription { image_description, render_intent } => {
+            let intent: RenderIntent = match render_intent {
+                0 => .Perceptual
+                1 => .Relative
+                4 => .RelativeBpc
+                _ => fail fault(at.object, bwl.proto.color_management_v1.WP_COLOR_MANAGEMENT_SURFACE_V1_ERROR_RENDER_INTENT, "intent not advertised")
+            }
+            c.tag_of(at.client, image_description, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_INTERFACE)?
+            let .Some(j) = c.desktop.colors.images.find_index({ image => image.of.client == at.client && image.of.obj == image_description }) else {
+                fail fault(at.object, bwl.proto.color_management_v1.WP_COLOR_MANAGEMENT_SURFACE_V1_ERROR_IMAGE_DESCRIPTION, "image not ready")
+            }
+            let desc = SurfaceColorDesc { intent, ..c.desktop.colors.images[j].desc.clone() }
+            c.surfaces.surfaces[i].pending_color_desc = .Some(.Some(move desc))
+        }
+    }
+}
+
+/// The current immutable snapshot for this World's output ID. Missing and
+/// unconfigured outputs share the default SDR description.
+pub fn Compositor.output_color_desc(c: Compositor, world: WorldId, output_id: u32) -> SurfaceColorDesc {
+    if c.world_at(world) is .Some(at) {
+        for output in c.worlds[at].outputs {
+            if output.desc.id == output_id { return output.color.clone() }
+        }
+    }
+    SurfaceColorDesc { identity: 1 }
+}
+
+/// Publishes a new snapshot. Output IDs are World-local, registry names are
+/// compositor-wide. Never direct a human output's color events to an agent.
+pub fn Compositor.set_output_color_desc(mut c: Compositor, world: WorldId, output_id: u32, desc: SurfaceColorDesc) needs { SocketIo } {
+    let .Some(at) = c.world_at(world) else { return }
+    if c.worlds[at].config.kind is .Agent { return }
+    let .Some(i) = c.worlds[at].outputs.find_index({ o => o.desc.id == output_id }) else { return }
+    let name = c.worlds[at].outputs[i].name
+    let identity = c.desktop.colors.fresh()
+    c.worlds[at].outputs[i].color = SurfaceColorDesc { identity, ..desc.clone() }
+    c.worlds[at].outputs[i].parametric_id = if desc.icc_bytes.is_empty() { identity } else { c.desktop.colors.fresh() }
+    let told: Vec<ClientId> = []
+    for o in c.desktop.colors.outputs.clone() {
+        if o.name != name { continue }
+        told.push(o.client)
+        c.emit(o.client) { mut w => try bwl.proto.color_management_v1.encode_wp_color_management_output_v1_image_description_changed(mut w, o.obj) }
+    }
+    for o in c.outputs.clone() {
+        if o.name == name && told.contains(o.client) && c.object_version(o.client, o.obj) >= 2 {
+            c.emit(o.client) { mut w => try bwl.proto.wayland.encode_wl_output_done(mut w, o.obj) }
+        }
+    }
+    c.refresh_colors()
+}
+
+priv fn Compositor.color_output_view(c: Compositor, client: ClientId, name: u32) -> Option<view WorldOutput> {
+    let .Some(at) = c.home(client) else { return .None }
+    let .Some(i) = c.worlds[at].outputs.find_index({ o => o.name == name }) else { return .None }
+    c.worlds[at].outputs.get_view(i)
+}
+
+priv fn Compositor.preferred_identity(c: Compositor, rec: SurfaceRec) -> u32 {
+    match c.color_output_view(rec.client, c.output_for(rec)) {
+        .Some(o) => o.color.identity
+        .None => 1
+    }
+}
+
+/// Also handles output removal, migration and a change of surface role.
+priv fn Compositor.refresh_colors(mut c: Compositor) needs { SocketIo } {
+    for i in 0..c.desktop.colors.feedback.len() {
+        let f = c.desktop.colors.feedback[i]
+        let .Some(rec) = c.rec_of_slot(f.slot) else { continue }
+        let identity = c.preferred_identity(rec)
+        if identity == f.last { continue }
+        c.desktop.colors.feedback[i].last = identity
+        c.emit(f.of.client) { mut w => try bwl.proto.color_management_v1.encode_wp_color_management_surface_feedback_v1_preferred_changed(mut w, f.of.obj, identity) }
+    }
+}
+
+priv fn Compositor.on_color_output(mut c: Compositor, at: Target, q: bwl.proto.color_management_v1.WpColorManagementOutputV1Request)
+    needs { SocketIo } fails { Fault } {
+    match q {
+        .Destroy => {
+            c.desktop.colors.outputs.retain({ o => o.client != at.client || o.obj != at.object })
+            c.drop_object(at)
+        }
+        .GetImageDescription { image_description } => {
+            let name = match c.desktop.colors.outputs.find_index({ o => o.client == at.client && o.obj == at.object }) {
+                .Some(i) => c.desktop.colors.outputs[i].name
+                .None => 0
+            }
+            let .Some(output) = c.color_output_view(at.client, name) else {
+                return c.color_failed(at, image_description, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_CAUSE_NO_OUTPUT, "output is gone")?
+            }
+            let desc = output.color.clone()
+            c.color_ready(at, image_description, move desc, true)?
+        }
+    }
+}
+
+priv fn Compositor.on_color_feedback(mut c: Compositor, at: Target, q: bwl.proto.color_management_v1.WpColorManagementSurfaceFeedbackV1Request)
+    needs { SocketIo } fails { Fault } {
+    match q {
+        .Destroy => {
+            c.desktop.colors.feedback.retain({ f => !f.of.is(at) })
+            c.drop_object(at)
+        }
+        .GetPreferred { image_description } | .GetPreferredParametric { image_description } => {
+            let .Some(rec) = c.rec_of_slot(at.tag) else {
+                fail fault(at.object, bwl.proto.color_management_v1.WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1_ERROR_INERT, "surface is gone")
+            }
+            let desc = match c.color_output_view(at.client, c.output_for(rec)) {
+                .Some(o) => if q is .GetPreferredParametric { .. } {
+                    SurfaceColorDesc { identity: o.parametric_id, icc_bytes: [], ..o.color.clone() }
+                } else { o.color.clone() }
+                .None => SurfaceColorDesc { identity: 1 }
+            }
+            c.color_ready(at, image_description, move desc, true)?
+        }
+    }
+}
+
+priv fn primary_xy(p: ColorPrimaries) -> MasteringMetadata {
+    match p {
+        .Srgb => MasteringMetadata { rx: 640000, ry: 330000, gx: 300000, gy: 600000, bx: 150000, by: 60000, wx: 312700, wy: 329000 }
+        .DisplayP3 => MasteringMetadata { rx: 680000, ry: 320000, gx: 265000, gy: 690000, bx: 150000, by: 60000, wx: 312700, wy: 329000 }
+        .Bt2020 => MasteringMetadata { rx: 708000, ry: 292000, gx: 170000, gy: 797000, bx: 131000, by: 46000, wx: 312700, wy: 329000 }
+        .Custom { rx, ry, gx, gy, bx, by, wx, wy } => MasteringMetadata { rx, ry, gx, gy, bx, by, wx, wy }
+    }
+}
+
+priv fn above_min(value: u32, minimum: u32) -> bool { value.to_u64() * 10000 > minimum.to_u64() }
+
+priv fn bad_luminance(at: Target) -> Fault {
+    fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_LUMINANCE, "invalid luminance range or light level")
+}
+
+priv fn ColorCreator.finish_params(p: ColorCreator, at: Target) -> SurfaceColorDesc fails { Fault } {
+    let incomplete = fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INCOMPLETE_SET, "missing primaries or transfer")
+    let .Some(primaries) = p.primaries else { fail incomplete }
+    let .Some(transfer) = p.transfer else { fail incomplete }
+    let defaults: (u32, u32, u32) = match transfer {
+        .St2084Pq => (50, 10000, 203)
+        .Hlg => (50, 1000, 203)
+        _ => (2000, 80, 80)
+    }
+    let (min_lum, peak, ref_lum) = p.luminances ?? defaults
+    // PQ spans 10000 cd/m², independent of the requested maximum.
+    let max_lum = if transfer == .St2084Pq { 10000 + min_lum / 10000 } else { peak }
+    if !above_min(max_lum, min_lum) { fail bad_luminance(at) }
+    let (low, high) = p.range ?? (min_lum, max_lum)
+    for value in [p.cll, p.fall] {
+        if value is .Some(level) && (!above_min(level, low) || level > high) { fail bad_luminance(at) }
+    }
+    if p.cll is .Some(cll) && p.fall is .Some(fall) && fall > cll { fail bad_luminance(at) }
+    let mastering: Option<MasteringMetadata> = if p.target.is_some() || p.range.is_some() || p.cll.is_some() || p.fall.is_some() {
+        .Some(MasteringMetadata { min_lum: low, max_lum: high, max_cll: p.cll ?? 0, max_fall: p.fall ?? 0, ..(p.target ?? primary_xy(primaries)) })
+    } else { .None }
+    SurfaceColorDesc { primaries, transfer, min_lum, max_lum, ref_lum, mastering }
+}
+
+priv fn Compositor.on_color_params(mut c: Compositor, at: Target, q: bwl.proto.color_management_v1.WpImageDescriptionCreatorParamsV1Request)
+    needs { SocketIo } fails { Fault } {
+    let .Some(i) = c.desktop.colors.creators.find_index({ p => p.of.is(at) }) else { fail bad_object(at.object) }
+    if q is .Create { image_description } {
+        let desc = c.desktop.colors.creators[i].finish_params(at)?
+        c.color_ready(at, image_description, move desc, false)?
+        let _ = c.desktop.colors.creators.try_remove(i)
+        c.drop_object(at)
+        return
+    }
+    c.desktop.colors.creators[i].set_param(at, q)?
+}
+
+priv fn ColorCreator.set_param(mut p: ColorCreator, at: Target, q: bwl.proto.color_management_v1.WpImageDescriptionCreatorParamsV1Request) fails { Fault } {
+    let duplicate = fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_ALREADY_SET, "property already set")
+    let invalid_tf = fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_TF, "invalid transfer function")
+    match q {
+        .Create { .. } => fail bad_object(at.object)
+        .SetTfNamed { tf } => {
+            if p.transfer.is_some() { fail duplicate }
+            p.transfer = match tf {
+                2 => .Some(.Gamma22)
+                5 => .Some(.Linear)
+                9 => .Some(.Srgb)
+                10 => .Some(.ExtSrgb)
+                11 => .Some(.St2084Pq)
+                13 => .Some(.Hlg)
+                _ => fail invalid_tf
+            }
+        }
+        .SetTfPower { eexp } => {
+            if p.transfer.is_some() { fail duplicate }
+            if eexp < 10000 || eexp > 100000 { fail invalid_tf }
+            p.transfer = .Some(.Power(eexp))
+        }
+        .SetPrimariesNamed { primaries } => {
+            if p.primaries.is_some() { fail duplicate }
+            p.primaries = match primaries {
+                1 => .Some(.Srgb)
+                6 => .Some(.Bt2020)
+                9 => .Some(.DisplayP3)
+                _ => fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_PRIMARIES_NAMED, "unsupported primaries")
+            }
+        }
+        .SetPrimaries { r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y } => {
+            if p.primaries.is_some() { fail duplicate }
+            p.primaries = .Some(.Custom { rx: r_x, ry: r_y, gx: g_x, gy: g_y, bx: b_x, by: b_y, wx: w_x, wy: w_y })
+        }
+        .SetLuminances { min_lum, max_lum, reference_lum } => {
+            if p.luminances.is_some() { fail duplicate }
+            if !above_min(reference_lum, min_lum) || (p.transfer != .Some(.St2084Pq) && !above_min(max_lum, min_lum)) { fail bad_luminance(at) }
+            p.luminances = .Some((min_lum, max_lum, reference_lum))
+        }
+        .SetMasteringDisplayPrimaries { r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y } => {
+            if p.target.is_some() { fail duplicate }
+            p.target = .Some(MasteringMetadata { rx: r_x, ry: r_y, gx: g_x, gy: g_y, bx: b_x, by: b_y, wx: w_x, wy: w_y })
+        }
+        .SetMasteringLuminance { min_lum, max_lum } => {
+            if p.range.is_some() { fail duplicate }
+            if !above_min(max_lum, min_lum) { fail bad_luminance(at) }
+            p.range = .Some((min_lum, max_lum))
+        }
+        .SetMaxCll { max_cll } => {
+            if p.cll.is_some() { fail duplicate }
+            p.cll = .Some(max_cll)
+        }
+        .SetMaxFall { max_fall } => {
+            if p.fall.is_some() { fail duplicate }
+            p.fall = .Some(max_fall)
+        }
+    }
+}
+
+/// The protocol's file bound is 32 MiB. Larger than the compositor's 4 MiB
+/// profile budget but within the protocol bound is unsupported, not bad_size.
+priv fn read_icc(at: Target, fd: i32, offset: u32, length: u32) -> Result<Vec<u8>, u32> needs { ScmSys } fails { Fault } {
+    if length == 0 || length > 33554432 {
+        fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_BAD_SIZE, "invalid ICC length")
+    }
+    let bad = fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_BAD_FD, "ICC file must be readable and seekable")
+    let size = scm_fd_size(fd) catch { _ => fail bad }
+    if offset.to_u64() + length.to_u64() > size {
+        // Pipes have a reported size of zero. Distinguish ESPIPE from an empty file.
+        let probe: Vec<u8> = [0]
+        if (try scm_pread_exact(fd, mut probe, 0)) is .Err(e) && e.code != 5 { fail bad }
+        fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_OUT_OF_FILE, "ICC range outside file")
+    }
+    if length > 4194304 { return .Err(bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_CAUSE_UNSUPPORTED) }
+    let bytes = Vec.filled<u8>(length.to_u64(), 0)
+    if (try scm_pread_exact(fd, mut bytes, offset.to_u64())) is .Err(e) {
+        if e.code == 9 || e.code == 29 || e.code == 21 || e.code == 22 { fail bad }
+        return .Err(bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_CAUSE_OPERATING_SYSTEM)
+    }
+    .Ok(move bytes)
+}
+
+/// Check the declared profile envelope, class, three-channel device space,
+/// PCS and signature before handing profile data to the color engine.
+priv fn supported_icc(bytes: [u8]) -> bool {
+    if bytes.len() < 128 || (bytes[8] != 2 && bytes[8] != 4) { return false }
+    let size = bytes[0].to_u64() * 16777216 + bytes[1].to_u64() * 65536 + bytes[2].to_u64() * 256 + bytes[3].to_u64()
+    if size != bytes.len() || bytes[36..40] != std.bytes.of_str("acsp").view_of() { return false }
+    if bytes[12..16] != std.bytes.of_str("mntr").view_of() && bytes[12..16] != std.bytes.of_str("spac").view_of() { return false }
+    if bytes[20..24] != std.bytes.of_str("XYZ ").view_of() && bytes[20..24] != std.bytes.of_str("Lab ").view_of() { return false }
+    for space in ["RGB ", "XYZ ", "Lab ", "Luv ", "YCbr", "Yxy ", "HSV ", "HLS ", "CMY ", "3CLR"] {
+        if bytes[16..20] == std.bytes.of_str(space).view_of() { return true }
+    }
+    false
+}
+
+priv fn Compositor.on_color_icc(mut c: Compositor, at: Target, q: bwl.proto.color_management_v1.WpImageDescriptionCreatorIccV1Request)
+    needs { SocketIo, ScmSys } fails { Fault } {
+    match q {
+        .SetIccFile { icc_profile, offset, length } => {
+            defer SocketIo.close_fd(icc_profile)
+            let .Some(i) = c.desktop.colors.creators.find_index({ p => p.of.is(at) }) else { fail bad_object(at.object) }
+            if c.desktop.colors.creators[i].icc.is_some() {
+                fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_ALREADY_SET, "ICC file already set")
+            }
+            c.desktop.colors.creators[i].icc = .Some(read_icc(at, icc_profile, offset, length)?)
+        }
+        .Create { image_description } => {
+            let .Some(i) = c.desktop.colors.creators.find_index({ p => p.of.is(at) }) else { fail bad_object(at.object) }
+            let .Some(p) = c.desktop.colors.creators.try_remove(i) else { fail bad_object(at.object) }
+            let .Some(result) = p.icc else { fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_INCOMPLETE_SET, "missing ICC file") }
+            match move result {
+                .Err(cause) => c.color_failed(at, image_description, cause, "ICC profile unavailable")?
+                .Ok(bytes) => if supported_icc(bytes) {
+                    c.color_ready(at, image_description, SurfaceColorDesc { icc_bytes: move bytes }, false)?
+                } else {
+                    c.color_failed(at, image_description, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_CAUSE_UNSUPPORTED, "unsupported ICC header")?
+                }
+            }
+            c.drop_object(at)
+        }
+    }
+}
+
+priv fn Compositor.on_color_image(mut c: Compositor, at: Target, q: bwl.proto.color_management_v1.WpImageDescriptionV1Request)
+    needs { SocketIo, ScmSys } fails { Fault } {
+    match q {
+        .Destroy => {
+            c.desktop.colors.images.retain({ image => !image.of.is(at) })
+            c.drop_object(at)
+        }
+        .GetInformation { information } => {
+            let .Some(i) = c.desktop.colors.images.find_index({ image => image.of.is(at) }) else {
+                fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_ERROR_NOT_READY, "image not ready")
+            }
+            if !c.desktop.colors.images[i].information {
+                fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_ERROR_NO_INFORMATION, "client image has no information")
+            }
+            c.add_object(at.client, information, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_INFO_V1_INTERFACE, 1, 0)?
+            let desc = c.desktop.colors.images[i].desc.clone()
+            if desc.icc_bytes.is_empty() {
+                c.emit(at.client) { mut w => try put_color_info(mut w, information, desc) }
+            } else {
+                let fd = match try memfd_from_bytes(c"bwl-icc", desc.icc_bytes, true) {
+                    .Ok(file) => std.os.into_raw(move file)
+                    .Err(_) => fail no_memory("cannot share ICC profile")
+                }
+                c.emit(at.client) { mut w =>
+                    try {
+                        bwl.proto.color_management_v1.encode_wp_image_description_info_v1_icc_file(mut w, information, fd, desc.icc_bytes.len().to_u32())?
+                        bwl.proto.color_management_v1.encode_wp_image_description_info_v1_done(mut w, information)?
+                    }
+                }
+            }
+            c.forget_object(at.client, information)
+        }
+    }
+}
+
+priv fn put_color_info(mut w: WireWriter, id: u32, desc: SurfaceColorDesc) fails { WireError } {
+    let p = primary_xy(desc.primaries)
+    bwl.proto.color_management_v1.encode_wp_image_description_info_v1_primaries(mut w, id, p.rx, p.ry, p.gx, p.gy, p.bx, p.by, p.wx, p.wy)?
+    let named: u32 = match desc.primaries {
+        .Srgb => 1
+        .DisplayP3 => 9
+        .Bt2020 => 6
+        .Custom { .. } => 0
+    }
+    if named != 0 { bwl.proto.color_management_v1.encode_wp_image_description_info_v1_primaries_named(mut w, id, named)? }
+    let tf: u32 = match desc.transfer {
+        .Gamma22 => 2
+        .Linear => 5
+        .Srgb => 9
+        .ExtSrgb => 10
+        .St2084Pq => 11
+        .Hlg => 13
+        .Power(e) => {
+            bwl.proto.color_management_v1.encode_wp_image_description_info_v1_tf_power(mut w, id, e)?
+            0
+        }
+    }
+    if tf != 0 { bwl.proto.color_management_v1.encode_wp_image_description_info_v1_tf_named(mut w, id, tf)? }
+    bwl.proto.color_management_v1.encode_wp_image_description_info_v1_luminances(mut w, id, desc.min_lum, desc.max_lum, desc.ref_lum)?
+    let target = desc.mastering ?? MasteringMetadata { min_lum: desc.min_lum, max_lum: desc.max_lum, ..p }
+    bwl.proto.color_management_v1.encode_wp_image_description_info_v1_target_primaries(mut w, id, target.rx, target.ry, target.gx, target.gy, target.bx, target.by, target.wx, target.wy)?
+    bwl.proto.color_management_v1.encode_wp_image_description_info_v1_target_luminance(mut w, id, target.min_lum, target.max_lum)?
+    if target.max_cll != 0 { bwl.proto.color_management_v1.encode_wp_image_description_info_v1_target_max_cll(mut w, id, target.max_cll)? }
+    if target.max_fall != 0 { bwl.proto.color_management_v1.encode_wp_image_description_info_v1_target_max_fall(mut w, id, target.max_fall)? }
+    bwl.proto.color_management_v1.encode_wp_image_description_info_v1_done(mut w, id)?
 }

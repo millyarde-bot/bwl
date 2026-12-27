@@ -23,6 +23,7 @@ priv const D_IDLE_INHIBIT: u32 = 116
 priv const D_KEYBOARDS: u32 = 117
 priv const D_LAYERS: u32 = 118
 priv const D_LOCKS: u32 = 119
+priv const D_COLOR: u32 = 124
 priv const D_BACKGROUND: u32 = 123
 
 priv const BUTTON: u32 = 272
@@ -117,8 +118,8 @@ test "desktop: each World has the globals its policy allows, and a forged bind e
             let name = DESKTOP_GLOBAL_BASE + i
             let .Some(g) = desktop_global_at(name) else { fail std.NotFound {} }
             assert all.contains((name, g.0.clone(), g.1))
-            let allowed = GlobalScopePolicy.agent().allows(g.2)
-            assert some.any({ s => s.0 == name }) == allowed && allowed == !(g.2 is .LayerShell | .SessionLock)
+            let allowed = GlobalScopePolicy.agent().allows(g.2) && g.0 != "wp_color_manager_v1"
+            assert some.any({ s => s.0 == name }) == allowed && allowed == (!(g.2 is .LayerShell | .SessionLock) && g.0 != "wp_color_manager_v1")
             if allowed { continue }
             let forger = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
             defer peer_close(mut forger)
@@ -477,7 +478,7 @@ test "desktop: a layer surface is configured, reserves its room, maps, adopts po
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut h)? && peer_count(h, 41, sizes) == before + 1
         // The output goes, and the surface with it.
-        c.apply_output_change(HUMAN, .Removed(1))?
+        c.apply_output_change(HUMAN, .Removed { id: 1 })?
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut h)? && peer_count(h, 41, bwl.proto.wlr_layer_shell_v1.ZWLR_LAYER_SURFACE_V1_EVT_CLOSED) == 1
         peer_send(h) { mut w =>
@@ -2168,7 +2169,7 @@ test "desktop: a scale is told whenever a surface is placed or its output change
         assert c.surface_extras(layer) is .Some(extras) && extras.fractional_scale_x120 == .Some(150)
         assert peer_arg(h, 40, bwl.proto.wayland.WL_SURFACE_EVT_ENTER, 0)? == 90
         // The first output goes: the window and the surface without content belong to the second now.
-        c.apply_output_change(HUMAN, .Removed(1))?
+        c.apply_output_change(HUMAN, .Removed { id: 1 })?
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut h)?
         for obj in [42u32, 46] { assert peer_count(h, obj, preferred) == 3 && peer_arg(h, obj, preferred, 0)? == 150 }
@@ -3264,7 +3265,7 @@ test "desktop live: wayland-info lists the desktop globals of each World and exi
             for i in 0..EXTENSION_GLOBAL_BASE - DESKTOP_GLOBAL_BASE {
                 let .Some(global) = desktop_global_at(DESKTOP_GLOBAL_BASE + i) else { break }
                 // Explicit synchronization is an offer of its own, which this owner does not make.
-                let offered = global.2 != .Syncobj && (human || GlobalScopePolicy.agent().allows(global.2))
+                let offered = global.2 != .Syncobj && (human || (global.0 != "wp_color_manager_v1" && GlobalScopePolicy.agent().allows(global.2)))
                 assert listing.contains("interface: '${global.0}',") == offered
             }
             for name in ["wp_presentation", "wp_fractional_scale_manager_v1", "xdg_activation_v1", "zxdg_output_manager_v1", "wp_cursor_shape_manager_v1"] {
@@ -3338,5 +3339,388 @@ test "desktop live: foot maps, draws text and leaves cleanly among the desktop p
         assert seen.contains(.ClientDisconnected(snapshot.client_id))
         assert c.windows().is_empty() && c.recs.is_empty() && c.buffers.is_empty() && c.pools.is_empty() && c.desktop.objects.is_empty()
         assert c.desktop.xdg_outputs.is_empty() && c.outputs.is_empty() && c.held.is_empty() && c.sync_watches.is_empty()
+    }
+}
+
+test "color management codec matches the pinned protocol XML" {
+    provide { std.sys.Host } {
+        let xml = load_spec(pinned("BWL_WAYLAND_PROTOCOLS_DIR", "/staging/color-management/color-management-v1.xml")?)?
+        let code = codegen_protocol(xml, "bwl.proto.color_management_v1")
+        assert code == std.sys.Fs.read_text("proto/color_management_v1.blood")?
+    }
+}
+
+priv fn hdr_snapshot(identity: u32) -> SurfaceColorDesc {
+    SurfaceColorDesc {
+        identity, primaries: .Bt2020, transfer: .St2084Pq, min_lum: 50, max_lum: 10000, ref_lum: 203,
+        mastering: .Some(MasteringMetadata {
+            rx: 680000, ry: 320000, gx: 265000, gy: 690000, bx: 150000, by: 60000, wx: 312700, wy: 329000,
+            min_lum: 10, max_lum: 1200, max_cll: 1000, max_fall: 400,
+        }),
+    }
+}
+
+priv fn color_words(p: TestPeer, opcode: u16) -> Vec<u32> fails { WireError } {
+    let words: Vec<u32> = []
+    for event in p.log {
+        if event.obj == D_COLOR && event.opcode == opcode {
+            let r = WireReader.begin(event.frame, 0, 0)?
+            words.push(r.read_u32(event.frame)?)
+        }
+    }
+    words
+}
+
+test "color management: bind, HDR10 commits, unset, destroy, and color-only damage" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("cm")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        assert color_words(p, 0)? == [0, 1, 4]
+        assert color_words(p, 1)? == [0, 1, 2, 3, 4, 5, 6, 7]
+        assert color_words(p, 2)? == [2, 9, 10, 5, 11, 13]
+        assert color_words(p, 3)? == [1, 9, 6]
+        assert peer_count(p, D_COLOR, 4) == 1
+        let _ = map_window(mut c, mut poller, mut p, mut seen)?
+        let surface = last_window(c)
+        let .Some(s) = c.surfaces.get_view(surface) else { fail NotFound {} }
+        let damage = s.damage_seq
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.color_management_v1.encode_wp_color_manager_v1_get_surface(mut w, D_COLOR, 40, 20)?
+                bwl.proto.color_management_v1.encode_wp_color_manager_v1_create_parametric_creator(mut w, D_COLOR, 41)?
+                bwl.proto.color_management_v1.encode_wp_image_description_creator_params_v1_set_tf_named(mut w, 41, 11)?
+                bwl.proto.color_management_v1.encode_wp_image_description_creator_params_v1_set_primaries_named(mut w, 41, 6)?
+                bwl.proto.color_management_v1.encode_wp_image_description_creator_params_v1_set_luminances(mut w, 41, 50, 1200, 203)?
+                bwl.proto.color_management_v1.encode_wp_image_description_creator_params_v1_set_mastering_display_primaries(mut w, 41, 680000, 320000, 265000, 690000, 150000, 60000, 312700, 329000)?
+                bwl.proto.color_management_v1.encode_wp_image_description_creator_params_v1_set_mastering_luminance(mut w, 41, 10, 1200)?
+                bwl.proto.color_management_v1.encode_wp_image_description_creator_params_v1_set_max_cll(mut w, 41, 1000)?
+                bwl.proto.color_management_v1.encode_wp_image_description_creator_params_v1_set_max_fall(mut w, 41, 400)?
+                bwl.proto.color_management_v1.encode_wp_image_description_creator_params_v1_create(mut w, 41, 42)?
+                bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_set_image_description(mut w, 40, 42, 4)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && c.surface_color_desc(surface).is_none()
+        let identity = peer_arg(p, 42, 1, 0)?
+        assert identity != 0 && c.desktop.colors.creators.is_empty()
+        let expected = SurfaceColorDesc { intent: .RelativeBpc, ..hdr_snapshot(identity) }
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_color_desc(surface) == .Some(expected.clone())
+        assert c.surfaces.get_view(surface) is .Some(now) && now.damage_seq == damage + 1
+        peer_send(p) { mut w => try bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_unset_image_description(mut w, 40) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_color_desc(surface) == .Some(expected.clone())
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_color_desc(surface).is_none()
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_set_image_description(mut w, 40, 42, 4)?
+                bwl.proto.color_management_v1.encode_wp_image_description_v1_destroy(mut w, 42)?
+                bwl.proto.wayland.encode_wl_surface_commit(mut w, 20)?
+                bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_destroy(mut w, 40)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_color_desc(surface) == .Some(expected.clone())
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_color_desc(surface).is_none() && still_open(mut p)?
+    }
+}
+
+test "color management: output and preferred snapshots, full information and output removal" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("cm")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 20)?
+                bwl.proto.color_management_v1.encode_wp_color_manager_v1_get_output(mut w, D_COLOR, 40, PEER_OUTPUT)?
+                bwl.proto.color_management_v1.encode_wp_color_manager_v1_get_surface_feedback(mut w, D_COLOR, 41, 20)?
+                bwl.proto.color_management_v1.encode_wp_color_management_output_v1_get_image_description(mut w, 40, 42)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        let original = peer_arg(p, 42, 1, 0)?
+        let done = peer_count(p, PEER_OUTPUT, 2)
+        c.set_output_color_desc(HUMAN, 1, hdr_snapshot(0))
+        c.set_output_color_desc(AGENT_A, 1, hdr_snapshot(0))
+        assert c.output_color_desc(AGENT_A, 1) == SurfaceColorDesc { identity: original }
+        let identity = c.output_color_desc(HUMAN, 1).identity
+        assert identity != original && original != 0 && identity != 0
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.color_management_v1.encode_wp_color_management_output_v1_get_image_description(mut w, 40, 43)?
+                bwl.proto.color_management_v1.encode_wp_color_management_surface_feedback_v1_get_preferred(mut w, 41, 44)?
+                bwl.proto.color_management_v1.encode_wp_color_management_surface_feedback_v1_get_preferred_parametric(mut w, 41, 45)?
+                bwl.proto.color_management_v1.encode_wp_image_description_v1_get_information(mut w, 42, 46)?
+                bwl.proto.color_management_v1.encode_wp_image_description_v1_get_information(mut w, 43, 47)?
+                bwl.proto.color_management_v1.encode_wp_image_description_v1_get_information(mut w, 44, 48)?
+                bwl.proto.color_management_v1.encode_wp_image_description_v1_get_information(mut w, 45, 49)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        assert peer_count(p, PEER_OUTPUT, 2) == done + 1 && peer_count(p, 40, 0) == 1
+        assert peer_count(p, 41, 0) == 1 && peer_arg(p, 41, 0, 0)? == identity
+        assert peer_arg(p, 46, 3, 0)? == 1 && peer_arg(p, 46, 5, 0)? == 9 && peer_arg(p, 46, 6, 1)? == 80
+        for index in 47..=49 {
+            let id = index.to_u32()
+            assert peer_arg(p, id - 4, 1, 0)? == identity
+            assert [e.opcode for e in p.log if e.obj == id] == [2, 3, 5, 6, 7, 8, 9, 10, 0]
+            assert peer_arg(p, id, 2, 0)? == 708000 && peer_arg(p, id, 3, 0)? == 6 && peer_arg(p, id, 5, 0)? == 11
+            assert peer_arg(p, id, 6, 0)? == 50 && peer_arg(p, id, 6, 1)? == 10000 && peer_arg(p, id, 6, 2)? == 203
+            assert peer_arg(p, id, 7, 0)? == 680000 && peer_arg(p, id, 7, 7)? == 329000
+            assert peer_arg(p, id, 8, 0)? == 10 && peer_arg(p, id, 8, 1)? == 1200
+            assert peer_arg(p, id, 9, 0)? == 1000 && peer_arg(p, id, 10, 0)? == 400
+        }
+        c.apply_output_change(HUMAN, .Removed { id: 1 })?
+        peer_send(p) { mut w => try bwl.proto.color_management_v1.encode_wp_color_management_output_v1_get_image_description(mut w, 40, 50) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_arg(p, 50, 0, 0)? == 3 && peer_arg(p, 41, 0, 0)? == original
+    }
+}
+
+test "color management: scRGB, held state, role renewal and cached subsurface merges" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("cc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        let win = map_window(mut c, mut poller, mut p, mut seen)?
+        let surface = last_window(c)
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.color_management_v1.encode_wp_color_manager_v1_get_surface(mut w, D_COLOR, 40, 20)?
+                bwl.proto.color_management_v1.encode_wp_color_manager_v1_create_windows_scrgb(mut w, D_COLOR, 41)?
+                bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_set_image_description(mut w, 40, 41, 1)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        let id = peer_arg(p, 41, 1, 0)?
+        let expected = SurfaceColorDesc { identity: id, transfer: .Linear, min_lum: 0, max_lum: 10000, intent: .Relative }
+        c.enqueue_commit(surface, acquire_at(7, 5))?
+        peer_send(p) { mut w => try bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_unset_image_description(mut w, 40) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert held_len(c, surface) == 1 && c.surface_color_desc(surface).is_none()
+        c.notify_sync_point(7, 5)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_color_desc(surface) == .Some(expected.clone())
+        peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_toplevel_destroy(mut w, win.toplevel) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        let fresh = id_of(c, 1, 20)
+        assert fresh != surface && c.surface_color_desc(fresh) == .Some(expected.clone()) && c.surface_color_desc(surface).is_none()
+        peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_surface_get_toplevel(mut w, win.xdg, 42) }?
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_color_desc(fresh).is_none() && still_open(mut p)?
+        peer_subsurface(p, 50, 20, 0, 0)?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.color_management_v1.encode_wp_color_manager_v1_get_surface(mut w, D_COLOR, 52, 50)?
+                bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_set_image_description(mut w, 52, 41, 1)?
+            }
+        }?
+        peer_commit(p, 50)?
+        peer_commit(p, 50)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let child = id_of(c, 1, 50)
+        assert c.surface_color_desc(child).is_none()
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_color_desc(child) == .Some(expected.clone())
+        peer_send(p) { mut w => try bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_set_image_description(mut w, 52, 41, 0) }?
+        peer_commit(p, 50)?
+        peer_send(p) { mut w => try bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_unset_image_description(mut w, 52) }?
+        peer_commit(p, 50)?
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.surface_color_desc(child).is_none() && still_open(mut p)?
+    }
+}
+
+priv fn test_icc_header() -> Vec<u8> {
+    let profile = Vec.filled<u8>(132, 0)
+    profile[3] = 132
+    profile[8] = 4
+    for i in 0..12 { profile[12 + i] = "mntrRGB XYZ ".byte(i) }
+    for i in 0..4 { profile[36 + i] = "acsp".byte(i) }
+    profile
+}
+
+test "color management: ICC memfd offset, lifetime, unsupported header and read-only information" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("cc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        let _ = map_window(mut c, mut poller, mut p, mut seen)?
+        let data: Vec<u8> = [2, 4, 6]
+        data.append_move(test_icc_header())
+        let file = memfd_from_bytes(c"bwl-color-icc", data, true)?
+        defer std.sys.Net.close_quiet(move file)
+        let raw = file.borrow().raw_fd()
+        let link = std.sys.Fs.read_link("/proc/self/fd/$raw")?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.color_management_v1.encode_wp_color_manager_v1_get_surface(mut w, D_COLOR, 40, 20)?
+                bwl.proto.color_management_v1.encode_wp_color_manager_v1_create_icc_creator(mut w, D_COLOR, 41)?
+                bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_set_icc_file(mut w, 41, raw, 3, 132)?
+                bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_create(mut w, 41, 42)?
+                bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_set_image_description(mut w, 40, 42, 0)?
+                bwl.proto.color_management_v1.encode_wp_image_description_v1_destroy(mut w, 42)?
+                bwl.proto.color_management_v1.encode_wp_color_manager_v1_create_icc_creator(mut w, D_COLOR, 43)?
+                bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_set_icc_file(mut w, 43, raw, 0, 132)?
+                bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_create(mut w, 43, 44)?
+                bwl.proto.color_management_v1.encode_wp_image_description_v1_destroy(mut w, 44)?
+            }
+        }?
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && open_count(link)? == 1
+        assert peer_arg(p, 44, 0, 0)? == 1 && peer_count(p, 44, 1) == 0
+        let identity = peer_arg(p, 42, 1, 0)?
+        assert c.surface_color_desc(last_window(c)) == .Some(SurfaceColorDesc { identity, icc_bytes: test_icc_header() })
+        c.set_output_color_desc(HUMAN, 1, SurfaceColorDesc { icc_bytes: test_icc_header() })
+        let before = p.fds.len()
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.color_management_v1.encode_wp_color_manager_v1_get_surface_feedback(mut w, D_COLOR, 45, 20)?
+                bwl.proto.color_management_v1.encode_wp_color_management_surface_feedback_v1_get_preferred(mut w, 45, 46)?
+                bwl.proto.color_management_v1.encode_wp_color_management_surface_feedback_v1_get_preferred_parametric(mut w, 45, 47)?
+                bwl.proto.color_management_v1.encode_wp_image_description_v1_get_information(mut w, 46, 48)?
+                bwl.proto.color_management_v1.encode_wp_image_description_v1_get_information(mut w, 47, 49)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && p.fds.len() == before + 1
+        assert peer_arg(p, 46, 1, 0)? != peer_arg(p, 47, 1, 0)?
+        assert peer_arg(p, 48, 1, 0)? == 132 && peer_count(p, 48, 0) == 1
+        assert peer_count(p, 49, 1) == 0 && peer_arg(p, 49, 3, 0)? == 1
+        let read = Vec.filled<u8>(132, 0)
+        scm_pread_exact(p.fds[before], mut read, 0)?
+        assert read == test_icc_header()
+    }
+}
+
+@timeout(ms: 60000)
+test "color management: protocol errors name the responsible object and disconnect only its owner" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("cc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let file = memfd_from_bytes(c"bwl-color-bad", [1], false)?
+        defer std.sys.Net.close_quiet(move file)
+        let raw = file.borrow().raw_fd()
+        let link = std.sys.Fs.read_link("/proc/self/fd/$raw")?
+        let errors: Vec<(u32, u32)> = [
+            (D_COLOR, 1), (41, 1), (42, 1), (42, 0), (40, 2), (40, 0), (42, 3), (42, 4), (42, 5), (42, 5),
+            (43, 0), (43, 3), (43, 4), (43, 1), (44, 0), (40, 1), (45, 0),
+        ]
+        for case in 0..errors.len() {
+            let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+            defer peer_close(mut p)
+            peer_send(p) { mut w =>
+                try {
+                    bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 20)?
+                    bwl.proto.color_management_v1.encode_wp_color_manager_v1_get_surface(mut w, D_COLOR, 40, 20)?
+                    bwl.proto.color_management_v1.encode_wp_color_manager_v1_create_windows_scrgb(mut w, D_COLOR, 41)?
+                    bwl.proto.color_management_v1.encode_wp_color_manager_v1_create_parametric_creator(mut w, D_COLOR, 42)?
+                    bwl.proto.color_management_v1.encode_wp_color_manager_v1_create_icc_creator(mut w, D_COLOR, 43)?
+                    bwl.proto.color_management_v1.encode_wp_color_manager_v1_get_surface_feedback(mut w, D_COLOR, 45, 20)?
+                    match case {
+                        0 => bwl.proto.color_management_v1.encode_wp_color_manager_v1_get_surface(mut w, D_COLOR, 50, 20)?
+                        1 => bwl.proto.color_management_v1.encode_wp_image_description_v1_get_information(mut w, 41, 50)?
+                        2 => {
+                            bwl.proto.color_management_v1.encode_wp_image_description_creator_params_v1_set_tf_named(mut w, 42, 9)?
+                            bwl.proto.color_management_v1.encode_wp_image_description_creator_params_v1_set_tf_power(mut w, 42, 22000)?
+                        }
+                        3 => bwl.proto.color_management_v1.encode_wp_image_description_creator_params_v1_create(mut w, 42, 50)?
+                        4 => {
+                            bwl.proto.wayland.encode_wl_surface_destroy(mut w, 20)?
+                            bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_unset_image_description(mut w, 40)?
+                        }
+                        5 => bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_set_image_description(mut w, 40, 41, 2)?
+                        6 => bwl.proto.color_management_v1.encode_wp_image_description_creator_params_v1_set_tf_power(mut w, 42, 9999)?
+                        7 => bwl.proto.color_management_v1.encode_wp_image_description_creator_params_v1_set_primaries_named(mut w, 42, 7)?
+                        8 => bwl.proto.color_management_v1.encode_wp_image_description_creator_params_v1_set_luminances(mut w, 42, 10000, 1, 80)?
+                        9 => {
+                            bwl.proto.color_management_v1.encode_wp_image_description_creator_params_v1_set_tf_named(mut w, 42, 13)?
+                            bwl.proto.color_management_v1.encode_wp_image_description_creator_params_v1_set_primaries_named(mut w, 42, 9)?
+                            bwl.proto.color_management_v1.encode_wp_image_description_creator_params_v1_set_max_cll(mut w, 42, 800)?
+                            bwl.proto.color_management_v1.encode_wp_image_description_creator_params_v1_set_max_fall(mut w, 42, 801)?
+                            bwl.proto.color_management_v1.encode_wp_image_description_creator_params_v1_create(mut w, 42, 50)?
+                        }
+                        10 => bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_create(mut w, 43, 50)?
+                        11 => bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_set_icc_file(mut w, 43, raw, 0, 0)?
+                        12 => bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_set_icc_file(mut w, 43, raw, std.u32.MAX, 1)?
+                        13 => {
+                            bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_set_icc_file(mut w, 43, raw, 0, 1)?
+                            bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_set_icc_file(mut w, 43, raw, 0, 1)?
+                        }
+                        14 | 15 => {
+                            bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_set_icc_file(mut w, 43, raw, 0, 1)?
+                            bwl.proto.color_management_v1.encode_wp_image_description_creator_icc_v1_create(mut w, 43, 44)?
+                            if case == 14 { bwl.proto.color_management_v1.encode_wp_image_description_v1_get_information(mut w, 44, 50)? } else { bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_set_image_description(mut w, 40, 44, 0)? }
+                        }
+                        _ => {
+                            bwl.proto.wayland.encode_wl_surface_destroy(mut w, 20)?
+                            bwl.proto.color_management_v1.encode_wp_color_management_surface_feedback_v1_get_preferred(mut w, 45, 50)?
+                        }
+                    }
+                }
+            }?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert_ended(mut p, errors[case].0, errors[case].1)?
+            assert open_count(link)? == 1
+        }
+        assert c.desktop.colors.images.is_empty() && c.desktop.colors.creators.is_empty() && c.desktop.colors.feedback.is_empty()
     }
 }

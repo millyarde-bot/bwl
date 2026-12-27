@@ -652,3 +652,64 @@ pub fn PresentationFeedbackQueue.resolve(mut q: PresentationFeedbackQueue, surfa
 pub fn PresentationFeedbackQueue.discard_surface(mut q: PresentationFeedbackQueue, surface: SurfaceId) -> Vec<PresentationEvent> {
     q.drain(surface, .None, .Discarded)
 }
+
+/// CIE 1931 xy coordinates in millionths, as in color-management-v1.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum ColorPrimaries {
+    Srgb
+    DisplayP3
+    Bt2020
+    Custom { rx: i32, ry: i32, gx: i32, gy: i32, bx: i32, by: i32, wx: i32, wy: i32 }
+}
+
+/// Linear is extended linear. Power exponents are in ten-thousandths.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum ColorTransfer {
+    Srgb
+    ExtSrgb
+    Linear
+    Gamma22
+    St2084Pq
+    Hlg
+    Power(u32)
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum RenderIntent {
+    Perceptual
+    Relative
+    Saturation
+    RelativeBpc
+}
+
+/// Target volume and HDR light levels. Zero CLL or FALL means unspecified.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct MasteringMetadata {
+    pub rx: i32 = 0
+    pub ry: i32 = 0
+    pub gx: i32 = 0
+    pub gy: i32 = 0
+    pub bx: i32 = 0
+    pub by: i32 = 0
+    pub wx: i32 = 0
+    pub wy: i32 = 0
+    pub min_lum: u32 = 0
+    pub max_lum: u32 = 0
+    pub max_cll: u32 = 0
+    pub max_fall: u32 = 0
+}
+
+/// An immutable image description and the intent selected at attachment. Luminances
+/// are in cd/m² except both minima, in units of 0.0001 cd/m². Zero identity is unassigned.
+@derive(std.Eq, std.Hash, std.Show)
+pub struct SurfaceColorDesc {
+    pub identity: u32 = 0
+    pub primaries: ColorPrimaries = .Srgb
+    pub transfer: ColorTransfer = .Srgb
+    pub min_lum: u32 = 2000
+    pub max_lum: u32 = 80
+    pub ref_lum: u32 = 80
+    pub mastering: Option<MasteringMetadata> = .None
+    pub icc_bytes: Vec<u8> = []
+    pub intent: RenderIntent = .Perceptual
+}
