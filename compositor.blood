@@ -135,6 +135,11 @@ priv struct WorldOutput {
 
 /// What the clients of one socket share.
 priv struct WorldState {
+    /// The keymap of its keyboards; without one, [[MINIMAL_XKB_KEYMAP]].
+    keymap: Option<str> = .None
+    /// Characters a second a held key repeats, and how long it is held before it does.
+    repeat_rate: i32 = KEY_REPEAT_RATE
+    repeat_delay_ms: i32 = KEY_REPEAT_DELAY_MS
     suspended: bool = false
     deferred_selection: bool = false
     /// Leaves its clients are told of when it thaws.
@@ -416,6 +421,8 @@ pub linear struct Compositor {
     priv cursors: Map<u64, CursorImageState>
     /// Popups that hold a grab, the newest last.
     priv popup_grabs: Vec<SurfaceId>
+    /// Clients that moved to a World with another keymap, which the next step sends.
+    priv rekeyed: Vec<ClientId>
 }
 
 /// Listens on `path`, an absolute socket path that must not exist yet, for the clients of [[DEFAULT_WORLD]].
@@ -487,6 +494,7 @@ priv fn Compositor.over(move server: Server, config: CompositorConfig) -> Compos
         desktop: DesktopState.new(),
         cursors: Map.new(),
         popup_grabs: [],
+        rekeyed: [],
     }
 }
 
@@ -586,6 +594,81 @@ pub fn Compositor.client_world(c: Compositor, client: ClientId) -> Option<WorldI
 pub fn Compositor.world_suspended(c: Compositor, world: WorldId) -> bool {
     let .Some(at) = compositor_world_at(c, world) else { return false }
     c.worlds[at].suspended
+}
+
+/// Gives the keyboards of `world`, those there are and those made later, the XKB keymap `keymap`, a text without
+/// a NUL of at most 1 MiB. bwl does not parse it. [[MINIMAL_XKB_KEYMAP]] is the one a World starts with.
+///
+/// It takes its place among the injected keys as [[Compositor.set_unicode_keymap]] describes. A client typed into by
+/// a virtual keyboard gets it once that lets go of its keys. Fails, and changes nothing, for an unknown World or an
+/// invalid keymap. Fails with `.Io` when descriptors run out: the World has the keymap then, but some clients were
+/// not told, and calling again is safe.
+pub fn Compositor.set_world_keymap(mut c: Compositor, world: WorldId, keymap: str)
+    needs { SocketIo, ScmSys } fails { CompositorError } {
+    let at = c.known_world(world)?
+    if keymap.is_empty() || keymap.len() > MAX_KEYMAP_BYTES.to_u64() {
+        fail .InvalidInput { detail: "a keymap of ${keymap.len()} bytes" }
+    }
+    if keymap.contains("\0") { fail .InvalidInput { detail: "the keymap holds a NUL" } }
+    c.worlds[at].keymap = .Some(keymap.clone())
+    for client in c.clients_in(world) {
+        // What was lent comes back as the World's.
+        if !c.has_lent_keymap(client) { compositor_send_world_keymap(mut c, client)? }
+    }
+}
+
+/// Sets how the clients of `world` repeat a held key: `rate` times a second, or never for 0, after `delay_ms`.
+/// Keyboards older than version 4 cannot be told. Fails, and changes nothing, for an unknown World or a negative value.
+pub fn Compositor.set_world_repeat_info(mut c: Compositor, world: WorldId, rate: i32, delay_ms: i32)
+    needs { SocketIo } fails { CompositorError } {
+    let at = c.known_world(world)?
+    if rate < 0 || delay_ms < 0 { fail .InvalidInput { detail: "key repeat of rate $rate after $delay_ms ms" } }
+    c.worlds[at].repeat_rate = rate
+    c.worlds[at].repeat_delay_ms = delay_ms
+    for client in c.clients_in(world) { compositor_send_repeat_info(mut c, client) }
+}
+
+/// The clients of `world`, oldest first.
+priv fn Compositor.clients_in(c: Compositor, world: WorldId) -> Vec<ClientId> {
+    let ids = [raw for raw in c.homes.keys() if c.homes.lookup(raw) == .Some(world)]
+    ids.sort()
+    [ClientId { raw } for raw in ids]
+}
+
+priv fn world_keymap_text(c: Compositor, world_index: u64) -> str {
+    c.worlds[world_index].keymap.clone() ?? MINIMAL_XKB_KEYMAP
+}
+
+/// Whether the client's keyboards have the keymap of a virtual keyboard.
+priv fn Compositor.has_lent_keymap(c: Compositor, client: ClientId) -> bool {
+    c.desktop.keyboards.any({ k => k.lent == .Some(client) })
+}
+
+/// Gives the client's keyboards the keymap of its World, and the modifiers it forgets with the old one.
+priv fn compositor_send_world_keymap(mut c: Compositor, client: ClientId) needs { SocketIo, ScmSys } fails { CompositorError } {
+    let .Some(at) = compositor_home(c, client) else { return }
+    compositor_install_keymap(mut c, client.raw, world_keymap_text(c, at))?
+    // In a `SingleActive` World the modifiers go to whoever has the focus.
+    if !c.worlds[at].seat.keyboard_focus.any({ f => f.client_id == client.raw }) { return }
+    compositor_with_seat(mut c, client) { mut seat, mut out => seat.repeat_modifiers(client.raw, mut out) }
+}
+
+priv fn compositor_send_repeat_info(mut c: Compositor, client: ClientId) needs { SocketIo } {
+    let .Some(at) = compositor_home(c, client) else { return }
+    let (rate, delay_ms) = (c.worlds[at].repeat_rate, c.worlds[at].repeat_delay_ms)
+    for keyboard in c.worlds[at].seat.keyboards_of(client.raw) {
+        if compositor_object_version(c, client, keyboard) < 4 { continue }
+        compositor_emit(mut c, client) { mut w => try bwl.proto.wayland.encode_wl_keyboard_repeat_info(mut w, keyboard, rate, delay_ms) }
+    }
+}
+
+/// Sends the clients that moved the keymap of their World. Out of descriptors, the next step tries again.
+priv fn compositor_rekey_clients(mut c: Compositor) needs { SocketIo, ScmSys } {
+    for client in std.mem.replace(mut c.rekeyed, []) {
+        // What was lent comes back as the World's.
+        if c.has_lent_keymap(client) { continue }
+        if (try compositor_send_world_keymap(mut c, client)).is_err() { c.rekeyed.push(client) }
+    }
 }
 
 /// PIDs of every live client currently homed in `world`, including windowless, rehomed, and unknown-PID (`0`) clients.
@@ -774,7 +857,8 @@ priv fn Compositor.take_output_name(mut c: Compositor) -> u32 {
 /// Moves a connected client, with its windows, to another World. Its keyboards, pointers, text inputs and
 /// data devices become the target seat's; the `wl_seat` it bound keeps its name, which cannot change. The
 /// focus, pressed keys and buttons and a selection of its own end with the old World. It learns of the
-/// target's outputs before the old ones go.
+/// target's outputs before the old ones go. If the target has another key repeat it is told so at once; another
+/// keymap follows at the start of the next step, so inject no key before that.
 ///
 /// Fails, and changes nothing, for an unknown client or World, and for a client that bound a global the
 /// target does not allow.
@@ -817,6 +901,10 @@ pub fn Compositor.rehome_client(mut c: Compositor, client: ClientId, target: Wor
     let entered: Vec<SeatAction> = []
     seat_put_client(mut c.worlds[to].seat, client.raw, moved, mut entered)
     compositor_send_actions(mut c, entered)
+    if c.worlds[from].repeat_rate != c.worlds[to].repeat_rate || c.worlds[from].repeat_delay_ms != c.worlds[to].repeat_delay_ms {
+        compositor_send_repeat_info(mut c, client)
+    }
+    if world_keymap_text(c, from) != world_keymap_text(c, to) && !c.rekeyed.contains(client) { c.rekeyed.push(client) }
     let visible = c.worlds[to].config.kind is .Human
     for rec in c.recs.values() {
         if rec.client != client { continue }
@@ -956,6 +1044,7 @@ pub fn Compositor.step(mut c: Compositor, mut poller: std.sys.Poller, timeout_ns
     out.clear()
     out.append_move(std.mem.replace(mut c.backlog, []))
     compositor_reap_timelines(mut c)
+    compositor_rekey_clients(mut c)
     c.turn(mut poller, if out.is_empty() { timeout_ns } else { .Some(0) }, now_ms, mut out)?
 }
 
@@ -1322,15 +1411,17 @@ pub fn Compositor.inject_modifiers(mut c: Compositor, surface: SurfaceId, mods: 
 }
 
 /// Gives every keyboard of the client that owns `surface` a keymap that also types `codepoints`, as
-/// [[xkb_keymap_with_unicode]] lays them out; none restore the plain one.
+/// [[xkb_keymap_with_unicode]] lays them out; none restore the keymap of its World.
 ///
 /// It takes its place among the injected keys: those sent before mean what the old keymap said, those after
 /// what this one says. Release every key first. A client forgets its modifiers with the old keymap, so
-/// follow with [[Compositor.inject_modifiers]] if any are set. A keyboard made later gets the plain keymap.
+/// follow with [[Compositor.inject_modifiers]] if any are set. A keyboard made later gets the keymap of its World.
 pub fn Compositor.set_unicode_keymap(mut c: Compositor, surface: SurfaceId, codepoints: [u32])
     needs { SocketIo, ScmSys } fails { CompositorError } {
     let (client, _) = compositor_input_target(c, surface)?
-    compositor_install_keymap(mut c, client, xkb_keymap_with_unicode(codepoints)?)?
+    let .Some(at) = compositor_home(c, ClientId { raw: client }) else { return }
+    let keymap = if codepoints.is_empty() { world_keymap_text(c, at) } else { xkb_keymap_with_unicode(codepoints)? }
+    compositor_install_keymap(mut c, client, keymap)?
 }
 
 priv fn compositor_install_keymap(mut c: Compositor, client: u64, keymap: str) needs { SocketIo, ScmSys } fails { CompositorError } {
@@ -3488,9 +3579,11 @@ priv fn Compositor.on_seat(mut c: Compositor, at: Target, q: bwl.proto.wayland.W
     }
 }
 
-/// Sends a new keyboard its keymap, in a sealed file of its own, and its repeat rate.
+/// Sends a new keyboard the keymap of its World, in a sealed file of its own, and its repeat rate.
 priv fn Compositor.send_keymap(mut c: Compositor, at: Target, keyboard: u32) needs { SocketIo, ScmSys } fails { Fault } {
-    let text = std.bytes.of_str(MINIMAL_XKB_KEYMAP)
+    let .Some(home) = compositor_home(c, at.client) else { return }
+    let (rate, delay_ms) = (c.worlds[home].repeat_rate, c.worlds[home].repeat_delay_ms)
+    let text = std.bytes.of_str(world_keymap_text(c, home))
     text.push(0)
     let made = try memfd_from_bytes(c"bwl-keymap", text, true)
     let fd = match move made {
@@ -3503,7 +3596,7 @@ priv fn Compositor.send_keymap(mut c: Compositor, at: Target, keyboard: u32) nee
             let format = bwl.proto.wayland.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
             bwl.proto.wayland.encode_wl_keyboard_keymap(mut w, keyboard, format, fd, size)?
             if at.version >= 4 {
-                bwl.proto.wayland.encode_wl_keyboard_repeat_info(mut w, keyboard, KEY_REPEAT_RATE, KEY_REPEAT_DELAY_MS)?
+                bwl.proto.wayland.encode_wl_keyboard_repeat_info(mut w, keyboard, rate, delay_ms)?
             }
         }
     }

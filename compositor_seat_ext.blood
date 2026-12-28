@@ -1245,7 +1245,8 @@ priv fn compositor_return_keymaps(mut c: Compositor) needs { SocketIo, ScmSys } 
 priv fn Compositor.return_keymap(mut c: Compositor, i: u64) needs { SocketIo, ScmSys } {
     let .Some(client) = c.desktop.keyboards[i].lent else { return }
     c.desktop.keyboards[i].lent = .None
-    let text = std.bytes.of_str(MINIMAL_XKB_KEYMAP)
+    let .Some(at) = compositor_home(c, client) else { return }
+    let text = std.bytes.of_str(world_keymap_text(c, at))
     text.push(0)
     c.replace_keymap(client, text)
     compositor_with_seat(mut c, client) { mut seat, mut out => seat.repeat_modifiers(client.raw, mut out) }

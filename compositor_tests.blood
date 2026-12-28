@@ -1786,6 +1786,261 @@ test "compositor: a unicode keymap reaches every keyboard of its client, between
     }
 }
 
+/// A keymap the tests tell from the one a World starts with.
+priv const TEST_KEYMAP: str = "xkb_keymap { xkb_symbols { include \"pc+pl\" }; };"
+
+/// Asserts that the newest keymap of `keyboard` is `want` in the peer's newest descriptor, with its size.
+priv fn assert_keymap(p: TestPeer, keyboard: u32, want: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, WireError, std.NotFound } {
+    let keymap = bwl.proto.wayland.WL_KEYBOARD_EVT_KEYMAP
+    assert peer_arg(p, keyboard, keymap, 0)? == bwl.proto.wayland.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
+    assert peer_arg(p, keyboard, keymap, 1)?.to_u64() == want.len() + 1
+    assert peer_text(p.fds[p.fds.len() - 1])? == "$want\0"
+}
+
+/// Binds the seat again as 80, in version 3, and makes its keyboard 81.
+priv fn peer_old_keyboard(p: TestPeer) needs { ScmSys } fails { std.os.Errno, WireError } {
+    for g in live_globals(p)? {
+        if g.1 == "wl_seat" { bind_as(p, g.0, "wl_seat", 3, 80)? }
+    }
+    peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_seat_get_keyboard(mut w, 80, 81) }?
+}
+
+/// The rate and delay in the newest repeat info of `keyboard`.
+priv fn peer_repeat(p: TestPeer, keyboard: u32) -> (u32, u32) fails { WireError, std.NotFound } {
+    let info = bwl.proto.wayland.WL_KEYBOARD_EVT_REPEAT_INFO
+    (peer_arg(p, keyboard, info, 0)?, peer_arg(p, keyboard, info, 1)?)
+}
+
+@timeout(ms: 60000)
+test "compositor: a World's keymap and key repeat reach the keyboards it has and those made later, and no other World's" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("wk")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let (keymap, info) = (bwl.proto.wayland.WL_KEYBOARD_EVT_KEYMAP, bwl.proto.wayland.WL_KEYBOARD_EVT_REPEAT_INFO)
+        let mods = bwl.proto.wayland.WL_KEYBOARD_EVT_MODIFIERS
+        let a = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut a)
+        let b = join_desktop(mut c, mut poller, short_dir_join(dir, "b"), mut seen)?
+        defer peer_close(mut b)
+        assert_keymap(a, PEER_KEYBOARD, MINIMAL_XKB_KEYMAP)?
+        assert peer_repeat(a, PEER_KEYBOARD)? == (25, 600)
+        // A second keyboard of the same client, from a seat too old to hear of the repeat.
+        peer_old_keyboard(a)?
+        map_window(mut c, mut poller, mut a, mut seen)?
+        let window = last_window(c)
+        c.inject_modifiers(window, ModifierState { depressed: 1, latched: 0, locked: 2, group: 0 })?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && peer_read(mut b)? && peer_count(a, 81, info) == 0
+        let (had, others) = (a.fds.len(), b.log.len())
+        a.log.clear()
+
+        c.set_world_repeat_info(AGENT_A, 45, 250)?
+        c.set_world_keymap(AGENT_A, TEST_KEYMAP)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && peer_read(mut b)? && b.log.len() == others
+        assert peer_sequence(a, [PEER_KEYBOARD, 81]) == [(PEER_KEYBOARD, info), (PEER_KEYBOARD, keymap), (81, keymap), (PEER_KEYBOARD, mods), (81, mods)]
+        assert peer_repeat(a, PEER_KEYBOARD)? == (45, 250) && a.fds.len() == had + 2
+        assert_keymap(a, PEER_KEYBOARD, TEST_KEYMAP)?
+        assert_keymap(a, 81, TEST_KEYMAP)?
+        assert peer_text(a.fds[had])? == "$TEST_KEYMAP\0"
+        // A client forgets its modifiers with the old keymap.
+        assert peer_arg(a, PEER_KEYBOARD, mods, 1)? == 1 && peer_arg(a, PEER_KEYBOARD, mods, 3)? == 2
+
+        let late = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut late)
+        assert_keymap(late, PEER_KEYBOARD, TEST_KEYMAP)?
+        assert peer_repeat(late, PEER_KEYBOARD)? == (45, 250)
+        assert peer_count(late, PEER_KEYBOARD, keymap) == 1 && peer_count(late, PEER_KEYBOARD, info) == 1
+        let elsewhere = join_desktop(mut c, mut poller, short_dir_join(dir, "b"), mut seen)?
+        defer peer_close(mut elsewhere)
+        assert_keymap(elsewhere, PEER_KEYBOARD, MINIMAL_XKB_KEYMAP)?
+        assert peer_repeat(elsewhere, PEER_KEYBOARD)? == (25, 600)
+
+        // Typing characters the keymap lacks ends with the World's keymap, not the plain one.
+        c.set_unicode_keymap(window, [0x00e9])?
+        c.set_unicode_keymap(window, [])?
+        c.set_world_repeat_info(AGENT_A, 0, 0)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && peer_repeat(a, PEER_KEYBOARD)? == (0, 0)
+        assert_keymap(a, PEER_KEYBOARD, TEST_KEYMAP)?
+    }
+}
+
+@timeout(ms: 60000)
+test "compositor: a virtual keyboard gives back the keymap of the World, also one set while it had the keyboards" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("wv")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let keymap = bwl.proto.wayland.WL_KEYBOARD_EVT_KEYMAP
+        let a = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut a)
+        map_window(mut c, mut poller, mut a, mut seen)?
+        let v = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut v)
+        c.set_world_keymap(AGENT_A, TEST_KEYMAP)?
+        peer_send(v) { mut w => try bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(mut w, D_KEYBOARDS, PEER_SEAT, 40) }?
+        peer_keymap(v, 40, "xkb_keymap { }")?
+        let changed = "$TEST_KEYMAP// changed"
+        for during in [false, true] {
+            peer_send(v) { mut w => try bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_key(mut w, 40, 5, 30, 1) }?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut a)? && peer_read(mut v)?
+            let lent = peer_count(a, PEER_KEYBOARD, keymap)
+            assert_keymap(a, PEER_KEYBOARD, "xkb_keymap { }")?
+            if during {
+                let told = peer_count(v, PEER_KEYBOARD, keymap)
+                c.set_world_keymap(AGENT_A, changed)?
+                peer_turn(mut c, mut poller, mut seen)?
+                // The key that is down keeps its meaning; everyone else has the new keymap.
+                assert peer_read(mut a)? && peer_count(a, PEER_KEYBOARD, keymap) == lent
+                assert peer_read(mut v)? && peer_count(v, PEER_KEYBOARD, keymap) == told + 1
+                assert_keymap(v, PEER_KEYBOARD, changed)?
+            }
+            peer_send(v) { mut w => try bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_key(mut w, 40, 6, 30, 0) }?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut a)? && peer_count(a, PEER_KEYBOARD, keymap) == lent + 1
+            assert_keymap(a, PEER_KEYBOARD, if during { changed } else { TEST_KEYMAP })?
+        }
+
+        // It moves with the keymap still lent, and comes back to that of the World it is in then.
+        peer_send(v) { mut w => try bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_key(mut w, 40, 7, 30, 1) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)?
+        let lent = peer_count(a, PEER_KEYBOARD, keymap)
+        c.rehome_client(ClientId { raw: 1 }, AGENT_B)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && peer_count(a, PEER_KEYBOARD, keymap) == lent
+        peer_send(v) { mut w => try bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_destroy(mut w, 40) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && peer_count(a, PEER_KEYBOARD, keymap) == lent + 1
+        assert_keymap(a, PEER_KEYBOARD, MINIMAL_XKB_KEYMAP)?
+    }
+}
+
+@timeout(ms: 60000)
+test "compositor: a client that moves gets the keymap and key repeat of its new World where they differ" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("wr")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let (keymap, info) = (bwl.proto.wayland.WL_KEYBOARD_EVT_KEYMAP, bwl.proto.wayland.WL_KEYBOARD_EVT_REPEAT_INFO)
+        let a = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut a)
+        peer_old_keyboard(a)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)?
+        let client = ClientId { raw: 1 }
+        a.log.clear()
+
+        // Nothing differs yet.
+        c.rehome_client(client, AGENT_B)?
+        c.rehome_client(client, AGENT_A)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && peer_sequence(a, [PEER_KEYBOARD, 81]).is_empty()
+
+        c.set_world_keymap(AGENT_B, TEST_KEYMAP)?
+        c.set_world_repeat_info(AGENT_B, 45, 250)?
+        c.rehome_client(client, AGENT_B)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && peer_sequence(a, [PEER_KEYBOARD, 81]) == [(PEER_KEYBOARD, info), (PEER_KEYBOARD, keymap), (81, keymap)]
+        assert peer_repeat(a, PEER_KEYBOARD)? == (45, 250)
+        assert_keymap(a, PEER_KEYBOARD, TEST_KEYMAP)?
+        assert_keymap(a, 81, TEST_KEYMAP)?
+
+        a.log.clear()
+        c.rehome_client(client, AGENT_A)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && peer_sequence(a, [PEER_KEYBOARD, 81]) == [(PEER_KEYBOARD, info), (PEER_KEYBOARD, keymap), (81, keymap)]
+        assert peer_repeat(a, PEER_KEYBOARD)? == (25, 600)
+        assert_keymap(a, PEER_KEYBOARD, MINIMAL_XKB_KEYMAP)?
+
+        // Only the delay differs, so only that is told.
+        a.log.clear()
+        c.set_world_keymap(AGENT_B, MINIMAL_XKB_KEYMAP)?
+        c.set_world_repeat_info(AGENT_B, 25, 250)?
+        c.rehome_client(client, AGENT_B)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && peer_sequence(a, [PEER_KEYBOARD, 81]) == [(PEER_KEYBOARD, info)] && peer_repeat(a, PEER_KEYBOARD)? == (25, 250)
+
+        // One that is gone before the step that would tell it is forgotten.
+        c.set_world_keymap(AGENT_A, TEST_KEYMAP)?
+        c.rehome_client(client, AGENT_A)?
+        peer_close(mut a)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.rekeyed.is_empty() && c.client_world(client).is_none()
+    }
+}
+
+@timeout(ms: 60000)
+test "compositor: an invalid keymap or key repeat is refused, tells nobody and leaves no descriptor" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("wi")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let a = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut a)
+        c.set_world_keymap(AGENT_A, TEST_KEYMAP)?
+        c.set_world_repeat_info(AGENT_A, 45, 250)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)?
+        let (told, descriptors) = (a.log.len(), std.sys.Fs.list("/proc/self/fd")?.len())
+        let longest = "x".repeat(1_048_576)
+        for keymap in ["", "\0", "xkb_keymap {\0};", "xkb_keymap { };\0", "${longest}x"] {
+            assert (try c.set_world_keymap(AGENT_A, keymap)) is .Err(.InvalidInput(_))
+        }
+        for info in [(-1i32, 250i32), (45, -1), (std.i32.MIN, std.i32.MIN)] {
+            assert (try c.set_world_repeat_info(AGENT_A, info.0, info.1)) is .Err(.InvalidInput(_))
+        }
+        assert (try c.set_world_keymap(WorldId { raw: 99 }, TEST_KEYMAP)) is .Err(.InvalidInput(_))
+        assert (try c.set_world_repeat_info(WorldId { raw: 99 }, 45, 250)) is .Err(.InvalidInput(_))
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && a.log.len() == told && std.sys.Fs.list("/proc/self/fd")?.len() == descriptors
+
+        // What was refused left the old ones in place, and the longest keymap allowed arrives whole.
+        let late = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut late)
+        assert_keymap(late, PEER_KEYBOARD, TEST_KEYMAP)?
+        assert peer_repeat(late, PEER_KEYBOARD)? == (45, 250)
+        peer_close(mut late)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == descriptors
+        c.set_world_keymap(AGENT_A, longest)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && std.sys.Fs.list("/proc/self/fd")?.len() == descriptors + 1
+        assert_keymap(a, PEER_KEYBOARD, longest)?
+    }
+}
+
 @timeout(ms: 20000)
 test "compositor: a wheel names its source from version 5 on and its 120ths from version 8 on" {
     provide {
