@@ -539,3 +539,122 @@ test "since guard: a request newer than the object ends only its client, and its
         assert still_open(mut witness)? && c.server.client_count() >= 1
     }
 }
+
+@timeout(ms: 60000)
+test "security context regression: one client has a limited number of them, committed or not, and others are not kept from theirs" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("sl")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let descriptors = std.sys.Fs.list("/proc/self/fd")?.len()
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        let engines: Vec<Engine> = []
+        for i in 0..MAX_CLIENT_CONTEXTS.to_u32() + 1 {
+            // Half of them stay drafts, which the client's end takes along.
+            let id = CONTEXT + i
+            let listener = std.sys.Unix.listen_with_mode(short_dir_join(dir, "l$i"), 8, 0o600u32)?
+            defer std.sys.Net.close_quiet(move listener)
+            let (ended, hold) = scm_pipe_nonblock()?
+            defer std.sys.Net.close_quiet(move ended)
+            engines.push(Engine { hold: std.os.into_raw(move hold) })
+            let (listen_fd, close_fd) = (listener.borrow().raw_fd(), ended.borrow().raw_fd())
+            peer_send(p) { mut w =>
+                try {
+                    bwl.proto.security_context_v1.encode_wp_security_context_manager_v1_create_listener(mut w, D_CONTEXTS, id, listen_fd, close_fd)?
+                    if i % 2 == 0 { bwl.proto.security_context_v1.encode_wp_security_context_v1_commit(mut w, id)? }
+                }
+            }?
+            peer_turn(mut c, mut poller, mut seen)?
+            if i < MAX_CLIENT_CONTEXTS.to_u32() { assert still_open(mut p)? }
+        }
+        assert_ended(mut p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_ERROR_NO_MEMORY)?
+        peer_close(mut p)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.desktop.contexts.is_empty() && c.server.context_count() == MAX_CLIENT_CONTEXTS / 2
+        let q = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        engines.push(offer_context(q, short_dir_join(dir, "other"))?)
+        commit_context(q)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert still_open(mut q)? && c.server.context_count() == MAX_CLIENT_CONTEXTS / 2 + 1
+        peer_close(mut q)
+        for e in engines { end_context(e) }
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.server.context_count() == 0 && std.sys.Fs.list("/proc/self/fd")?.len() == descriptors
+    }
+}
+
+@timeout(ms: 60000)
+test "security context regression: texts have a limit, and a socket that listens is no close_fd" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("st")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let descriptors = std.sys.Fs.list("/proc/self/fd")?.len()
+        for case in 0..6u32 {
+            let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+            let engine = offer_context(p, short_dir_join(dir, "t$case"))?
+            let long = case >= 3
+            let text = Vec.filled<u8>(MAX_CONTEXT_TEXT + (if long { 1 } else { 0 }), 97).to_str()?
+            peer_send(p) { mut w =>
+                try {
+                    match case % 3 {
+                        0 => bwl.proto.security_context_v1.encode_wp_security_context_v1_set_sandbox_engine(mut w, CONTEXT, text)?
+                        1 => bwl.proto.security_context_v1.encode_wp_security_context_v1_set_app_id(mut w, CONTEXT, text)?
+                        _ => bwl.proto.security_context_v1.encode_wp_security_context_v1_set_instance_id(mut w, CONTEXT, text)?
+                    }
+                }
+            }?
+            peer_turn(mut c, mut poller, mut seen)?
+            if long { assert_ended(mut p, CONTEXT, bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_V1_ERROR_INVALID_METADATA)? } else { assert still_open(mut p)? }
+            peer_close(mut p)
+            end_context(engine)
+            peer_turn(mut c, mut poller, mut seen)?
+            assert std.sys.Fs.list("/proc/self/fd")?.len() == descriptors
+        }
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        {
+            let listener = std.sys.Unix.listen_with_mode(short_dir_join(dir, "twice"), 8, 0o600u32)?
+            defer std.sys.Net.close_quiet(move listener)
+            let fd = listener.borrow().raw_fd()
+            peer_send(p) { mut w => try bwl.proto.security_context_v1.encode_wp_security_context_manager_v1_create_listener(mut w, D_CONTEXTS, CONTEXT, fd, fd) }?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert_ended(mut p, D_CONTEXTS, bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_MANAGER_V1_ERROR_INVALID_LISTEN_FD)?
+        }
+        peer_close(mut p)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == descriptors
+    }
+}
+
+test "security context regression: one the poller refuses leaves no registration, and closes each descriptor once" {
+    let io = mock_new()
+    defer std.sync.Shared.release_mutex(move io)
+    provide { std.sys.Poll.Test, std.sys.Random.Fixed, MockSocketIo(io) } {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let s = Server.bind("/run/mock", mut poller)?
+        defer s.close(mut poller)
+        // Watched already, so that the poller refuses to watch it again.
+        std.sys.Poll.register(mut poller, 71, std.sys.Token { raw: 5 }, std.sys.Interest.of(.Readable))?
+        assert (try s.add_context(mut poller, DEFAULT_WORLD, 71, 72, SecurityContext {})).is_err()
+        assert std.sys.test_poll_interest(poller, 72) is .None && closes_of(io, 71) == 1 && closes_of(io, 72) == 1
+        assert (try s.add_context(mut poller, DEFAULT_WORLD, 73, 73, SecurityContext {})).is_err()
+        assert std.sys.test_poll_interest(poller, 73) is .None && closes_of(io, 73) == 1 && s.context_count() == 0
+        s.add_context(mut poller, DEFAULT_WORLD, 74, 75, SecurityContext {})?
+        assert s.context_count() == 1 && closes_of(io, 74) == 0 && closes_of(io, 75) == 0
+    }
+}

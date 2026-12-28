@@ -269,6 +269,12 @@ priv fn check_since(version: u32, since: Option<u32>) fails { RequestTooNew } {
 /// Most sockets of security contexts, in use or being prepared. Each holds two descriptors for as long as its sandbox runs.
 priv const MAX_CONTEXTS: u64 = 256
 
+/// Most of them that one client may ask for.
+priv const MAX_CLIENT_CONTEXTS: u64 = 32
+
+/// Longest name of a sandbox engine, app or instance, in bytes. One cut short could be another's, so a longer one is refused.
+priv const MAX_CONTEXT_TEXT: u64 = 256
+
 /// A wp_security_context_v1 that was not committed. It owns both descriptors.
 priv struct ContextDraft {
     client: ClientId
@@ -315,13 +321,16 @@ priv fn compositor_on_security(mut c: Compositor, mut poller: std.sys.Poller, at
         .Manager(.CreateListener { id, listen_fd, close_fd }) => {
             errdefer {
                 SocketIo.close_fd(listen_fd)
-                SocketIo.close_fd(close_fd)
+                if close_fd != listen_fd { SocketIo.close_fd(close_fd) }
             }
             if !is_context_socket(listen_fd, close_fd) {
                 let code = bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_MANAGER_V1_ERROR_INVALID_LISTEN_FD
                 fail fault(at.object, code, "listen_fd is no listening Unix socket, or close_fd cannot be watched")
             }
             if c.server.context_count() + c.desktop.contexts.len() >= MAX_CONTEXTS { fail no_memory("too many security contexts") }
+            let own = server_contexts_of(c.server, at.client)
+            for draft in c.desktop.contexts.values_view() { if draft.client == at.client { own += 1 } }
+            if own >= MAX_CLIENT_CONTEXTS { fail no_memory("too many security contexts of one client") }
             let tag = compositor_take_tag(mut c)
             compositor_add_object(mut c, at.client, id, bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_V1_INTERFACE, at.version, tag)?
             c.desktop.contexts.insert(tag, ContextDraft { client: at.client, listen_fd, close_fd, info: SecurityContext {} })
@@ -353,7 +362,7 @@ priv fn Compositor.on_security_context(mut c: Compositor, mut poller: std.sys.Po
             close_draft(draft)
             return
         }
-        c.server.add_context(mut poller, world, listen_fd, close_fd, info) catch { e => fail no_memory("the security context cannot be watched: $e") }
+        server_add_context(mut c.server, mut poller, world, listen_fd, close_fd, info, .Some(at.client)) catch { e => fail no_memory("the security context cannot be watched: $e") }
         return
     }
     let set = try set_metadata(mut info, at, q)
@@ -371,6 +380,7 @@ priv fn set_metadata(mut info: SecurityContext, at: Target, q: bwl.proto.securit
     }
     if known { fail fault(at.object, bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_V1_ERROR_ALREADY_SET, "that was set before") }
     if text.is_empty() { fail fault(at.object, bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_V1_ERROR_INVALID_METADATA, "an empty text names nothing") }
+    if text.len() > MAX_CONTEXT_TEXT { fail fault(at.object, bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_V1_ERROR_INVALID_METADATA, "a text of ${text.len()} bytes") }
     match q {
         .SetSandboxEngine { .. } => info.sandbox_engine = .Some(move text)
         .SetAppId { .. } => info.app_id = .Some(move text)
@@ -379,9 +389,9 @@ priv fn set_metadata(mut info: SecurityContext, at: Target, q: bwl.proto.securit
 }
 
 /// Whether listen_fd is a Unix stream socket that listens, which it then does without blocking, and close_fd something
-/// the poller can watch.
+/// the poller can watch, but no such socket: that would be the same one again, or end the context when somebody connects.
 priv fn is_context_socket(listen_fd: i32, close_fd: i32) -> bool needs { std.sys.Poll, ScmSys } {
-    if (try scm_adopt_listener(listen_fd)).is_err() { return false }
+    if listen_fd == close_fd || (try scm_adopt_listener(listen_fd)).is_err() || (try scm_adopt_listener(close_fd)).is_ok() { return false }
     try {
         let probe = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut probe) ?? () }

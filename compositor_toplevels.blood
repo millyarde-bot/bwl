@@ -2,7 +2,8 @@
 /// handle for every window with content in its client's World, whoever's it is.
 ///
 /// A manager remembers what it told, and [[compositor_refresh_toplevels]] tells it the difference to what is. Nothing
-/// that changes a window has to know of taskbars, and a client that moves to another World needs no care of its own.
+/// that changes a window has to know of taskbars. A client that moves to another World is told at once, so that it has no
+/// handle of the one it left.
 namespace bwl
 
 /// The states of zwlr_foreign_toplevel_handle_v1, which are positions of bits here.
@@ -17,7 +18,7 @@ priv struct ToplevelManager {
     of: ObjectRef
     /// Whether it is an ext_foreign_toplevel_list_v1.
     lists_only: bool
-    /// Whether it wants no new handles. Those it has are still told of their windows.
+    /// Whether it wants no new handles. Those it has are still told of their windows, and it goes with the last.
     stopped: bool = false
     /// The World its handles are of.
     world: WorldId
@@ -86,21 +87,21 @@ priv fn compositor_add_toplevel_manager(mut c: Compositor, of: ObjectRef, lists_
     c.desktop.toplevel_managers.push(move m)
 }
 
-/// Tells every taskbar what changed about the windows of its World.
-priv fn compositor_refresh_toplevels(mut c: Compositor) needs { SocketIo } {
+/// Tells every taskbar, or those of `only`, what changed about the windows of its World.
+priv fn compositor_refresh_toplevels(mut c: Compositor, only: Option<ClientId>) needs { SocketIo } {
     let managers = std.mem.replace(mut c.desktop.toplevel_managers, [])
-    for i in 0..managers.len() { compositor_update_toplevels(mut c, mut managers[i]) }
+    for i in 0..managers.len() { if concerns(managers[i].of, only) { compositor_update_toplevels(mut c, mut managers[i]) } }
     c.desktop.toplevel_managers = move managers
     drop_empty_lists(mut c)
 }
 
 priv fn compositor_update_toplevels(mut c: Compositor, mut m: ToplevelManager) needs { SocketIo } {
     let .Some(home) = c.homes.lookup(m.of.client.raw) else { return }
-    if c.world_suspended(home) { return }
     if home != m.world {
         tell_toplevels(mut c, mut m, [])
         m.world = home
     }
+    if c.world_suspended(home) { return }
     let windows = taskbar_windows(c, home)
     tell_toplevels(mut c, mut m, windows)
 }
@@ -303,6 +304,7 @@ priv fn compositor_on_toplevels(mut c: Compositor, at: Target, request: Toplevel
             if !c.desktop.toplevel_managers[i].stopped {
                 c.desktop.toplevel_managers[i].stopped = true
                 compositor_emit(mut c, at.client) { mut w => try bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_list_v1_finished(mut w, at.object) }
+                drop_empty_lists(mut c)
             }
         }
         .List(.Destroy) => {
@@ -324,21 +326,22 @@ priv fn compositor_on_toplevels(mut c: Compositor, at: Target, request: Toplevel
         }
         .Handle(q) => {
             let action = toplevel_action(c, at, q)?
-            // The window may be gone, or the manager stopped: such a handle does nothing.
+            // The window may be gone or in another World by now, or the manager stopped: such a handle does nothing.
             let .Some(surface) = window_of_handle(c, at) else { return }
-            if c.recs.lookup(surface.raw) is .Some(rec) && rec.announced { compositor_tell(mut c, .ForeignToplevelAction { surface, client: at.client, action }) }
+            if c.recs.lookup(surface.raw) is .Some(rec) && rec.announced && c.homes.lookup(rec.client.raw) == c.homes.lookup(at.client.raw) { compositor_tell(mut c, .ForeignToplevelAction { surface, client: at.client, action }) }
         }
     }
 }
 
-/// Forgets the lists that are gone and have no live handle left.
+/// Forgets the lists that were stopped or destroyed and have no live handle left.
 priv fn drop_empty_lists(mut c: Compositor) {
-    c.desktop.toplevel_managers.retain({ m => m.of.obj != 0 || m.handles.any({ h => h.obj != 0 }) })
+    c.desktop.toplevel_managers.retain({ m => !m.stopped || m.handles.any({ h => h.obj != 0 }) })
 }
 
+/// The window behind a handle of the World its client is in.
 priv fn window_of_handle(c: Compositor, at: Target) -> Option<SurfaceId> {
     for m in c.desktop.toplevel_managers {
-        if m.of.client != at.client { continue }
+        if m.of.client != at.client || c.homes.lookup(at.client.raw) != .Some(m.world) { continue }
         if m.handles.find_index({ h => h.obj == at.object }) is .Some(i) { return .Some(m.handles[i].surface) }
     }
     .None

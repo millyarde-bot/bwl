@@ -1712,7 +1712,7 @@ priv fn m16_interfaces() -> Vec<str> {
     ]
 }
 
-/// Has every event decoder of the eight modules read the message. Returns how many took it.
+/// Has every event decoder of the nine modules read the message. Returns how many took it.
 priv fn decode_events(opcode: u16, data: [u8], fds: [i32]) -> u64 fails { WireError } {
     let taken: u64 = 0
     let r0 = WireReader.begin(data, 0, 0)?
@@ -1751,6 +1751,10 @@ priv fn decode_events(opcode: u16, data: [u8], fds: [i32]) -> u64 fails { WireEr
     if (try bwl.proto.pointer_gestures_v1.decode_zwp_pointer_gesture_pinch_v1_event(opcode, mut r16, data, fds)) is .Ok(.Some(_)) { taken += 1 }
     let r17 = WireReader.begin(data, 0, 0)?
     if (try bwl.proto.pointer_gestures_v1.decode_zwp_pointer_gesture_hold_v1_event(opcode, mut r17, data, fds)) is .Ok(.Some(_)) { taken += 1 }
+    let r18 = WireReader.begin(data, 0, 0)?
+    if (try bwl.proto.ext_foreign_toplevel_list_v1.decode_ext_foreign_toplevel_list_v1_event(opcode, mut r18, data, fds)) is .Ok(.Some(_)) { taken += 1 }
+    let r19 = WireReader.begin(data, 0, 0)?
+    if (try bwl.proto.ext_foreign_toplevel_list_v1.decode_ext_foreign_toplevel_handle_v1_event(opcode, mut r19, data, fds)) is .Ok(.Some(_)) { taken += 1 }
     taken
 }
 
@@ -1887,7 +1891,7 @@ priv fn introduced_by(interface: str, opcode: u16) -> str {
 
 /// Asks for a configuration of every head the newest client has, as display settings do, or tests it.
 priv fn put_whole_config(mut f: DesktopFuzzer, c: Compositor, mut w: WireWriter) fails { WireError } {
-    let .Some(i) = c.desktop.output_managers.find_index({ m => m.of.client == newest_client(c) && !m.stopped }) else { return }
+    let .Some(i) = c.desktop.output_managers.find_index({ m => m.of.client == newest_client(c) }) else { return }
     let heads = [h.obj for h in c.desktop.output_managers[i].heads if h.obj != 0]
     let config = f.next_id + 1
     f.next_id += 1 + heads.len().to_u32()
@@ -2059,5 +2063,680 @@ test "m16 fuzz: whatever clients and owner do, one client's end takes everything
         assert asked > 50 && configs > 3 && ended > 3 && kinds.len() >= 30
         assert still_open(mut witness)?
         assert peer_count(witness, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_ERROR) == 0 && peer_count(watcher, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_ERROR) == 0
+    }
+}
+
+// Regressions.
+
+/// Sends the request `opcode` of `obj` with the one text "a\0b", which the encoder refuses to write, and `fd` if there is one.
+priv fn peer_nul(p: TestPeer, obj: u32, opcode: u16, fd: Option<i32>) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w =>
+        try {
+            w.begin_msg(obj, opcode)
+            // An array is written as a text is, so this one ends in the NUL a text ends in.
+            w.put_array([97u8, 0u8, 98u8, 0u8])?
+            if fd is .Some(raw) { w.put_fd(raw) }
+            w.finish_msg()?
+        }
+    }?
+}
+
+/// How many objects the client that connected last has.
+priv fn object_count(c: Compositor) -> u64 {
+    match c.server.client_view(newest_client(c)) {
+        .Some(conn) => conn.objects.len()
+        .None => 0
+    }
+}
+
+@timeout(ms: 60000)
+test "m16 regression: a NUL inside a type, title or app ID ends its client, keeps no descriptor and reaches no taskbar" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("rn")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let b = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut b)
+        let descriptors = std.sys.Fs.list("/proc/self/fd")?.len()
+        for case in 0..10u32 {
+            let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+            map_window(mut c, mut poller, mut p, mut seen)?
+            peer_send(p) { mut w =>
+                try {
+                    bwl.proto.wayland.encode_wl_data_device_manager_create_data_source(mut w, PEER_DATA_MANAGER, 50)?
+                    bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_manager_v1_create_source(mut w, D_PRIMARY, 51)?
+                    bwl.proto.ext_data_control_v1.encode_ext_data_control_manager_v1_create_data_source(mut w, D_CONTROL, 52)?
+                    bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_manager_v1_create_data_source(mut w, D_WLR_CONTROL, 53)?
+                    bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_source_v1_offer(mut w, 53, "text/a")?
+                    bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_manager_v1_get_data_device(mut w, D_WLR_CONTROL, 41, PEER_SEAT)?
+                    bwl.proto.ext_data_control_v1.encode_ext_data_control_manager_v1_get_data_device(mut w, D_CONTROL, 42, PEER_SEAT)?
+                    if case >= 6 {
+                        bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_device_v1_set_selection(mut w, 41, .Some(53))?
+                        bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_manager_v1_create_data_source(mut w, D_WLR_CONTROL, 54)?
+                        bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_source_v1_offer(mut w, 54, "text/b")?
+                        bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_device_v1_set_primary_selection(mut w, 41, .Some(54))?
+                    }
+                }
+            }?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)? && peer_read(mut b)?
+            let (task, listed) = (
+                peer_words(b, D_TASKBAR, bwl.proto.wlr_foreign_toplevel_management_v1.ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1_EVT_TOPLEVEL)?,
+                peer_words(b, D_LIST, bwl.proto.ext_foreign_toplevel_list_v1.EXT_FOREIGN_TOPLEVEL_LIST_V1_EVT_TOPLEVEL)?,
+            )
+            assert task.len() == 1 && listed.len() == 1
+            b.log.clear()
+            let object = match case {
+                0 | 1 | 2 | 3 => 50 + case
+                4 | 5 => 22u32
+                6 => peer_arg(p, 41, bwl.proto.wlr_data_control_v1.ZWLR_DATA_CONTROL_DEVICE_V1_EVT_SELECTION, 0)?
+                7 => peer_arg(p, 42, bwl.proto.ext_data_control_v1.EXT_DATA_CONTROL_DEVICE_V1_EVT_SELECTION, 0)?
+                8 => peer_arg(p, 41, bwl.proto.wlr_data_control_v1.ZWLR_DATA_CONTROL_DEVICE_V1_EVT_PRIMARY_SELECTION, 0)?
+                _ => peer_arg(p, 42, bwl.proto.ext_data_control_v1.EXT_DATA_CONTROL_DEVICE_V1_EVT_PRIMARY_SELECTION, 0)?
+            }
+            {
+                let (out, into) = scm_pipe_nonblock()?
+                defer std.sys.Net.close_quiet(move out)
+                let end = std.os.into_raw(move into)
+                // Each protocol has its offer and receive as the first request, and a toplevel its texts as the third and fourth.
+                peer_nul(p, object, if case == 4 { 2 } else if case == 5 { 3 } else { 0 }, if case >= 6 { .Some(end) } else { .None })?
+                SocketIo.close_fd(end)
+                peer_turn(mut c, mut poller, mut seen)?
+                assert_ended(mut p, object, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_METHOD)?
+                // Whoever reads waits for nobody: no end of the pipe to write to is left.
+                let got = std.bytes.Bytes.new()
+                assert std.sys.Fs.read_some(out, mut got)? == 0
+            }
+            peer_close(mut p)
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut b)?
+            // Of the window they hear nothing but its end.
+            assert peer_sequence(b, [task[0]]) == [(task[0], bwl.proto.wlr_foreign_toplevel_management_v1.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_EVT_CLOSED)]
+            assert peer_sequence(b, [listed[0]]) == [(listed[0], bwl.proto.ext_foreign_toplevel_list_v1.EXT_FOREIGN_TOPLEVEL_HANDLE_V1_EVT_CLOSED)]
+            b.log.clear()
+            assert std.sys.Fs.list("/proc/self/fd")?.len() == descriptors && still_open(mut b)?
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "m16 regression: a type that cannot be sent on has its descriptor closed, for every kind of source and wherever encoding fails" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("rs")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_data_device_manager_create_data_source(mut w, PEER_DATA_MANAGER, 50)?
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_manager_v1_create_source(mut w, D_PRIMARY, 51)?
+                bwl.proto.ext_data_control_v1.encode_ext_data_control_manager_v1_create_data_source(mut w, D_CONTROL, 52)?
+                bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_manager_v1_create_data_source(mut w, D_WLR_CONTROL, 53)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        let descriptors = std.sys.Fs.list("/proc/self/fd")?.len()
+        let had = p.fds.len()
+        // The first fails before the writer has the descriptor, the second after, being just too long for a message.
+        let long = Vec.filled<u8>(WIRE_MAX_MSG_SIZE - 8, 97).to_str()?
+        for obj in 50..54u32 {
+            for mime in ["a\0b", long.clone()] {
+                let (out, into) = scm_pipe_nonblock()?
+                let (kept, raw) = (std.os.into_raw(move out), std.os.into_raw(move into))
+                compositor_ask_source(mut c, SelectionSource { client_id: newest_client(c).raw, source_obj: obj, mime_types: [mime.clone()] }, mime, raw)
+                assert !std.sys.Fs.exists("/proc/self/fd/$raw")?
+                SocketIo.close_fd(kept)
+                assert std.sys.Fs.list("/proc/self/fd")?.len() == descriptors
+            }
+        }
+        peer_turn(mut c, mut poller, mut seen)?
+        assert still_open(mut p)? && p.fds.len() == had
+        // One that can be sent arrives, and one for a client that is gone does not stay.
+        for gone in [false, true] {
+            let client = newest_client(c).raw
+            if gone {
+                peer_close(mut p)
+                peer_turn(mut c, mut poller, mut seen)?
+            }
+            let (out, into) = scm_pipe_nonblock()?
+            let (kept, raw) = (std.os.into_raw(move out), std.os.into_raw(move into))
+            compositor_ask_source(mut c, SelectionSource { client_id: client, source_obj: 53, mime_types: ["text/x"] }, "text/x", raw)
+            if !gone {
+                peer_turn(mut c, mut poller, mut seen)?
+                assert peer_read(mut p)? && p.fds.len() == had + 1
+            }
+            SocketIo.close_fd(kept)
+        }
+        // The peer and the compositor each had an end of its connection, and the peer what it was sent before.
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == descriptors - 2 - had
+    }
+}
+
+@timeout(ms: 60000)
+test "m16 regression: a client moved to a World that is frozen at once can act on nothing of the World it left" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("rw")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let groups: Vec<WorkspaceGroup> = [WorkspaceGroup { id: 1, outputs: [1], can_create: true }]
+        c.set_workspaces(HUMAN, groups, [Workspace { id: 10, group: .Some(1), name: "human" }])?
+        // The same IDs, so that a mistaken World does not show as a missing workspace.
+        c.set_workspaces(DESK, groups, [Workspace { id: 10, group: .Some(1), name: "desk" }])?
+        let q = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut q)
+        map_window(mut c, mut poller, mut q, mut seen)?
+        let mover = newest_client(c)
+        let b = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut b)
+        let client = newest_client(c)
+        let (task, group, space, listed) = (
+            peer_words(b, D_TASKBAR, bwl.proto.wlr_foreign_toplevel_management_v1.ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1_EVT_TOPLEVEL)?, peer_words(b, D_WORKSPACES, bwl.proto.ext_workspace_v1.EXT_WORKSPACE_MANAGER_V1_EVT_WORKSPACE_GROUP)?,
+            peer_words(b, D_WORKSPACES, bwl.proto.ext_workspace_v1.EXT_WORKSPACE_MANAGER_V1_EVT_WORKSPACE)?, peer_words(b, D_LIST, bwl.proto.ext_foreign_toplevel_list_v1.EXT_FOREIGN_TOPLEVEL_LIST_V1_EVT_TOPLEVEL)?,
+        )
+        let head = peer_words(b, D_HEADS, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_MANAGER_V1_EVT_HEAD)?
+        assert task.len() == 1 && group.len() == 1 && space.len() == 1 && listed.len() == 1 && head.len() == 1
+        // Asked in the old World, committed in the new one.
+        peer_send(b) { mut w => try bwl.proto.ext_workspace_v1.encode_ext_workspace_handle_v1_activate(mut w, space[0]) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.desktop.workspace_managers.any({ m => m.of.client == client && m.asked.len() == 1 })
+        c.rehome_client(client, DESK)?
+        c.set_world_suspended(DESK, true)
+        // The move itself tells of the outputs.
+        c.take_desktop_events()
+        for m in c.desktop.toplevel_managers { assert m.of.client != client || (m.world == DESK && m.handles.is_empty()) }
+        for m in c.desktop.workspace_managers { assert m.of.client != client || (m.world == DESK && m.asked.is_empty() && !m.workspaces.any({ h => h.obj == space[0] })) }
+        for m in c.desktop.output_managers { assert m.of.client != client || (m.world == DESK && !m.heads.any({ h => h.obj == head[0] })) }
+        peer_send(b) { mut w =>
+            try {
+                bwl.proto.ext_workspace_v1.encode_ext_workspace_manager_v1_commit(mut w, D_WORKSPACES)?
+                bwl.proto.ext_workspace_v1.encode_ext_workspace_handle_v1_activate(mut w, space[0])?
+                bwl.proto.ext_workspace_v1.encode_ext_workspace_group_handle_v1_create_workspace(mut w, group[0], "new")?
+                bwl.proto.ext_workspace_v1.encode_ext_workspace_manager_v1_commit(mut w, D_WORKSPACES)?
+                bwl.proto.wlr_foreign_toplevel_management_v1.encode_zwlr_foreign_toplevel_handle_v1_close(mut w, task[0])?
+                bwl.proto.wlr_foreign_toplevel_management_v1.encode_zwlr_foreign_toplevel_handle_v1_set_maximized(mut w, task[0])?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.take_desktop_events().is_empty()
+        // Should a manager ever be left behind all the same, a frozen World does not keep it from being put right.
+        for m in mut c.desktop.workspace_managers {
+            if m.of.client != client { continue }
+            m.world = HUMAN
+            m.asked.push(.Activate { workspace: 10 })
+        }
+        let left = last_window(c)
+        for m in mut c.desktop.toplevel_managers {
+            if m.of.client != client { continue }
+            m.world = HUMAN
+            m.handles.push(ToplevelHandle { obj: task[0], surface: left, mapping: 1 })
+        }
+        peer_send(b) { mut w =>
+            try {
+                bwl.proto.ext_workspace_v1.encode_ext_workspace_manager_v1_commit(mut w, D_WORKSPACES)?
+                bwl.proto.wlr_foreign_toplevel_management_v1.encode_zwlr_foreign_toplevel_handle_v1_close(mut w, task[0])?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.take_desktop_events().is_empty() && !c.desktop.toplevel_managers.any({ m => m.of.client == client && (m.world != DESK || !m.handles.is_empty()) })
+        c.set_world_suspended(DESK, false)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut b)?
+        assert peer_count(b, listed[0], bwl.proto.ext_foreign_toplevel_list_v1.EXT_FOREIGN_TOPLEVEL_HANDLE_V1_EVT_CLOSED) == 1 && peer_count(b, space[0], bwl.proto.ext_workspace_v1.EXT_WORKSPACE_HANDLE_V1_EVT_REMOVED) == 1
+        assert peer_count(b, group[0], bwl.proto.ext_workspace_v1.EXT_WORKSPACE_GROUP_HANDLE_V1_EVT_REMOVED) == 1 && peer_count(b, head[0], bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_HEAD_V1_EVT_FINISHED) == 1
+        // What it has now it can use.
+        let there = peer_words(b, D_WORKSPACES, bwl.proto.ext_workspace_v1.EXT_WORKSPACE_MANAGER_V1_EVT_WORKSPACE)?
+        let now = there[there.len() - 1]
+        assert peer_strings(b, now, bwl.proto.ext_workspace_v1.EXT_WORKSPACE_HANDLE_V1_EVT_NAME)? == ["desk"]
+        peer_send(b) { mut w =>
+            try {
+                bwl.proto.ext_workspace_v1.encode_ext_workspace_handle_v1_activate(mut w, now)?
+                bwl.proto.ext_workspace_v1.encode_ext_workspace_manager_v1_commit(mut w, D_WORKSPACES)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.take_desktop_events() == [.WorkspacesRequested { world: DESK, client, actions: [.Activate { workspace: 10 }] }]
+
+        // The other way round: the window leaves, and its old World is frozen before a taskbar there hears of it.
+        c.rehome_client(client, HUMAN)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut b)?
+        let tasks = peer_words(b, D_TASKBAR, bwl.proto.wlr_foreign_toplevel_management_v1.ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1_EVT_TOPLEVEL)?
+        assert tasks.len() == 2
+        c.rehome_client(mover, DESK)?
+        c.set_world_suspended(HUMAN, true)
+        c.take_desktop_events()
+        peer_send(b) { mut w => try bwl.proto.wlr_foreign_toplevel_management_v1.encode_zwlr_foreign_toplevel_handle_v1_close(mut w, tasks[1]) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.take_desktop_events().is_empty() && still_open(mut b)?
+    }
+}
+
+@timeout(ms: 60000)
+test "m16 regression: heads and modes that end leave nothing with a client too old to release them, nor do managers that stop" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("rh")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        for version in 1..=4u32 {
+            let p = join_world(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+            defer peer_close(mut p)
+            let client = newest_client(c)
+            let bare = object_count(c)
+            c.set_output_heads(HUMAN, [monitor()])?
+            bind_as(p, DESKTOP_GLOBAL_BASE + 29, "zwlr_output_manager_v1", version, 60)?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)?
+            // The manager, a head and its three modes.
+            assert object_count(c) == bare + 5
+            let first = peer_words(p, 60, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_MANAGER_V1_EVT_HEAD)?[0]
+            let modes = peer_words(p, first, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_HEAD_V1_EVT_MODE)?
+            for round in 0..60u32 {
+                p.log.clear()
+                // Now another head, now the same one with other modes.
+                let head = OutputHead { serial_number: "s${round / 2}", ..monitor() }
+                if round % 2 == 0 { head.modes[1].refresh_mhz = 1000 + round }
+                c.set_output_heads(HUMAN, [head])?
+                peer_turn(mut c, mut poller, mut seen)?
+                assert peer_read(mut p)?
+                let ended = [e.obj for e in p.log if e.obj >= SERVER_ID_MIN && (e.opcode == bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_HEAD_V1_EVT_FINISHED || e.opcode == bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_MODE_V1_EVT_FINISHED) && e.frame.len() == 8]
+                let (heads, sizes) = (p.log.count({ e => e.obj == 60 && e.opcode == bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_MANAGER_V1_EVT_HEAD }), ended.len())
+                assert sizes >= (if round % 2 == 0 { 4 } else { 1 }) && heads == 1 - (round % 2).to_u64()
+                if version >= 3 {
+                    // It still has them all, and lets go of each in its own time.
+                    assert object_count(c) > bare + 5
+                    for obj in ended {
+                        let is_mode = c.server.client_view(client) is .Some(conn) && conn.objects.get_view(obj) is .Some(entry) && entry.interface == "zwlr_output_mode_v1"
+                        peer_send(p) { mut w =>
+                            try { if is_mode { bwl.proto.wlr_output_management_v1.encode_zwlr_output_mode_v1_release(mut w, obj)? } else { bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_release(mut w, obj)? } }
+                        }?
+                    }
+                    peer_turn(mut c, mut poller, mut seen)?
+                }
+                assert object_count(c) == bare + 5 && still_open(mut p)?
+            }
+            // One named before the client heard of its end is no mistake.
+            let serial = c.worlds[0].heads_serial
+            let live = c.desktop.output_managers[0].heads[0].obj
+            for (config, head) in [(200u32, first), (210, live)] {
+                if version >= 3 && head == first { continue }
+                peer_send(p) { mut w =>
+                    try {
+                        bwl.proto.wlr_output_management_v1.encode_zwlr_output_manager_v1_create_configuration(mut w, 60, config, serial)?
+                        bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_enable_head(mut w, config, config + 1, head)?
+                        if version < 3 { bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_head_v1_set_mode(mut w, config + 1, modes[0])? }
+                        bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_apply(mut w, config)?
+                        bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_destroy(mut w, config)?
+                    }
+                }?
+                peer_turn(mut c, mut poller, mut seen)?
+                assert still_open(mut p)?
+                assert peer_count(p, config, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_CONFIGURATION_V1_EVT_CANCELLED) == (if version < 3 { 1 } else { 0 })
+                assert c.take_desktop_events().is_empty() == (version < 3)
+            }
+            // Managers that come and go.
+            for _ in 0..40 {
+                p.log.clear()
+                bind_as(p, DESKTOP_GLOBAL_BASE + 29, "zwlr_output_manager_v1", version, 61)?
+                peer_turn(mut c, mut poller, mut seen)?
+                assert peer_read(mut p)? && object_count(c) == bare + 10 && c.desktop.output_managers.len() == 2
+                let head = peer_words(p, 61, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_MANAGER_V1_EVT_HEAD)?[0]
+                let its = peer_words(p, head, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_HEAD_V1_EVT_MODE)?
+                peer_send(p) { mut w =>
+                    try {
+                        bwl.proto.wlr_output_management_v1.encode_zwlr_output_manager_v1_stop(mut w, 61)?
+                        if version >= 3 {
+                            for mode in its { bwl.proto.wlr_output_management_v1.encode_zwlr_output_mode_v1_release(mut w, mode)? }
+                            bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_release(mut w, head)?
+                        }
+                    }
+                }?
+                peer_turn(mut c, mut poller, mut seen)?
+                assert peer_read(mut p)? && peer_count(p, 61, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_MANAGER_V1_EVT_FINISHED) == 1
+                assert object_count(c) == bare + 5 && c.desktop.output_managers.len() == 1
+            }
+            // One the server never gave out is a mistake in any version.
+            peer_send(p) { mut w =>
+                try {
+                    bwl.proto.wlr_output_management_v1.encode_zwlr_output_manager_v1_create_configuration(mut w, 60, 220, serial)?
+                    bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_disable_head(mut w, 220, SERVER_ID_MAX)?
+                }
+            }?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert_ended(mut p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_OBJECT)?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert c.desktop.output_managers.is_empty() && c.desktop.output_configs.is_empty()
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "m16 regression: a configuration takes heads and modes of the manager that made it only, and none of one that stopped" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("rx")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        c.set_output_heads(HUMAN, [monitor()])?
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        bind_as(p, DESKTOP_GLOBAL_BASE + 29, "zwlr_output_manager_v1", 4, 60)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        let (made, mode) = (bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_MANAGER_V1_EVT_HEAD, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_HEAD_V1_EVT_MODE)
+        let (other, own) = (peer_words(p, D_HEADS, made)?[0], peer_words(p, 60, made)?[0])
+        let (other_mode, own_mode) = (peer_words(p, other, mode)?[1], peer_words(p, own, mode)?[1])
+        let serial = c.worlds[0].heads_serial
+        c.take_desktop_events()
+        for stopped in [false, true] {
+            if stopped {
+                peer_send(p) { mut w => try bwl.proto.wlr_output_management_v1.encode_zwlr_output_manager_v1_stop(mut w, D_HEADS) }?
+                peer_turn(mut c, mut poller, mut seen)?
+                assert c.desktop.output_managers.len() == 1
+            }
+            for (head, wanted, taken) in [(other, own_mode, false), (own, other_mode, false), (own, own_mode, true)] {
+                p.log.clear()
+                peer_send(p) { mut w =>
+                    try {
+                        bwl.proto.wlr_output_management_v1.encode_zwlr_output_manager_v1_create_configuration(mut w, 60, 200, serial)?
+                        bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_enable_head(mut w, 200, 201, head)?
+                        bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_head_v1_set_mode(mut w, 201, wanted)?
+                        bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_test(mut w, 200)?
+                        bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_destroy(mut w, 200)?
+                    }
+                }?
+                peer_turn(mut c, mut poller, mut seen)?
+                assert still_open(mut p)?
+                assert peer_count(p, 200, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_CONFIGURATION_V1_EVT_CANCELLED) == (if taken { 0 } else { 1 })
+                let asked = c.take_desktop_events()
+                assert asked.len() == (if taken { 1 } else { 0 }) && (!taken || asked[0] is .OutputConfig { .. })
+            }
+        }
+        // What the stopped one left behind can still be let go of, once.
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_mode_v1_release(mut w, other_mode)?
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_release(mut w, other)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert still_open(mut p)?
+        // Its ID names another manager next, of which a configuration of the stopped one is none.
+        peer_send(p) { mut w => try bwl.proto.wlr_output_management_v1.encode_zwlr_output_manager_v1_create_configuration(mut w, 60, 202, serial) }?
+        peer_send(p) { mut w => try bwl.proto.wlr_output_management_v1.encode_zwlr_output_manager_v1_stop(mut w, 60) }?
+        p.log.clear()
+        bind_as(p, DESKTOP_GLOBAL_BASE + 29, "zwlr_output_manager_v1", 4, 60)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        let fresh = peer_words(p, 60, made)?[0]
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_enable_head(mut w, 202, 203, fresh)?
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_apply(mut w, 202)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert still_open(mut p)? && peer_count(p, 202, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_CONFIGURATION_V1_EVT_CANCELLED) == 1 && c.take_desktop_events().is_empty()
+    }
+}
+
+@timeout(ms: 60000)
+test "m16 regression: a stopped toplevel list is forgotten with its last handle, or at once without any" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("rl")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let b = join_world(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut b)
+        let bare = object_count(c)
+        for round in 0..50 {
+            bind_as(b, DESKTOP_GLOBAL_BASE + 36, "ext_foreign_toplevel_list_v1", 1, 60)?
+            peer_send(b) { mut w => try bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_list_v1_stop(mut w, 60) }?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert c.desktop.toplevel_managers.is_empty()
+            peer_send(b) { mut w =>
+                try {
+                    // Again, which says nothing more.
+                    if round % 2 == 0 { bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_list_v1_stop(mut w, 60)? }
+                    bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_list_v1_destroy(mut w, 60)?
+                }
+            }?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert object_count(c) == bare && still_open(mut b)?
+        }
+        assert peer_count(b, 60, bwl.proto.ext_foreign_toplevel_list_v1.EXT_FOREIGN_TOPLEVEL_LIST_V1_EVT_FINISHED) == 50
+        // With a handle it stays for as long as that has something to say: until the client lets go of it, or the window goes.
+        let q = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut q)
+        map_window(mut c, mut poller, mut q, mut seen)?
+        let others = c.desktop.toplevel_managers.len()
+        for by_client in [true, false] {
+            b.log.clear()
+            bind_as(b, DESKTOP_GLOBAL_BASE + 36, "ext_foreign_toplevel_list_v1", 1, 61)?
+            peer_send(b) { mut w => try bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_list_v1_stop(mut w, 61) }?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut b)? && c.desktop.toplevel_managers.len() == others + 1
+            let handle = peer_words(b, 61, bwl.proto.ext_foreign_toplevel_list_v1.EXT_FOREIGN_TOPLEVEL_LIST_V1_EVT_TOPLEVEL)?[0]
+            if by_client {
+                peer_send(b) { mut w => try bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_handle_v1_destroy(mut w, handle) }?
+            } else {
+                peer_attach(q, 20, .None)?
+                peer_commit(q, 20)?
+            }
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut b)? && peer_count(b, handle, bwl.proto.ext_foreign_toplevel_list_v1.EXT_FOREIGN_TOPLEVEL_HANDLE_V1_EVT_CLOSED) == (if by_client { 0 } else { 1 })
+            assert c.desktop.toplevel_managers.len() == others
+            peer_send(b) { mut w =>
+                try {
+                    if !by_client { bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_handle_v1_destroy(mut w, handle)? }
+                    bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_list_v1_destroy(mut w, 61)?
+                }
+            }?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert still_open(mut b)?
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "m16 regression: a window that loses its content or its role is no longer the child of another client's, and the owner hears so once" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("rp")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let a = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut a)
+        map_window(mut c, mut poller, mut a, mut seen)?
+        let parent = last_window(c)
+        let b = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut b)
+        map_window(mut c, mut poller, mut b, mut seen)?
+        let child = last_window(c)
+        peer_send(a) { mut w => try bwl.proto.xdg_foreign_v2.encode_zxdg_exporter_v2_export_toplevel(mut w, D_EXPORTER, 200, 20) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)?
+        let handle = peer_strings(a, 200, bwl.proto.xdg_foreign_v2.ZXDG_EXPORTED_V2_EVT_HANDLE)?[0].clone()
+        c.take_desktop_events()
+        peer_send(b) { mut w =>
+            try {
+                bwl.proto.xdg_foreign_v2.encode_zxdg_importer_v2_import_toplevel(mut w, D_IMPORTER, 210, handle)?
+                bwl.proto.xdg_foreign_v2.encode_zxdg_imported_v2_set_parent_of(mut w, 210, 20)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.take_desktop_events() == [.ForeignParentChanged { surface: child, parent: .Some(parent) }]
+        peer_attach(b, 20, .None)?
+        peer_commit(b, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.take_desktop_events() == [.ForeignParentChanged { surface: child, parent: .None }] && !c.desktop.imports.any({ m => !m.children.is_empty() })
+        // Shown again it has no parent, and what becomes of the import is nothing to it.
+        peer_commit(b, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut b)?
+        peer_show(b, 20, 21, 31)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let .Some(shot) = c.window_snapshot(child) else { fail std.NotFound {} }
+        assert shot.parent.is_none() && c.take_desktop_events().is_empty()
+        // Until it is made one again. This time the role goes, and later the client's end adds nothing.
+        peer_send(b) { mut w => try bwl.proto.xdg_foreign_v2.encode_zxdg_imported_v2_set_parent_of(mut w, 210, 20) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.take_desktop_events() == [.ForeignParentChanged { surface: child, parent: .Some(parent) }]
+        peer_send(b) { mut w => try bwl.proto.xdg_shell.encode_xdg_toplevel_destroy(mut w, 22) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.take_desktop_events() == [.ForeignParentChanged { surface: child, parent: .None }] && !c.desktop.imports.any({ m => !m.children.is_empty() })
+        assert still_open(mut b)? && peer_count(b, 210, bwl.proto.xdg_foreign_v2.ZXDG_IMPORTED_V2_EVT_DESTROYED) == 0
+        peer_attach(a, 20, .None)?
+        peer_commit(a, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.take_desktop_events().is_empty() && still_open(mut a)?
+    }
+}
+
+@timeout(ms: 60000)
+test "m16 regression: the name of a workspace a client asks for is cut to what a workspace may have, between characters" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("rc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        c.set_workspaces(HUMAN, [WorkspaceGroup { id: 1, can_create: true }], [])?
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        let group = peer_words(p, D_WORKSPACES, bwl.proto.ext_workspace_v1.EXT_WORKSPACE_MANAGER_V1_EVT_WORKSPACE_GROUP)?[0]
+        c.take_desktop_events()
+        // Two bytes each after the first, so that the limit falls inside one.
+        let long = "a"
+        for _ in 0..30_000 { long.push("ż") }
+        let exact = Vec.filled<u8>(MAX_WORKSPACE_TEXT, 98).to_str()?
+        for name in [long, exact, "ok"] {
+            peer_send(p) { mut w =>
+                try {
+                    bwl.proto.ext_workspace_v1.encode_ext_workspace_group_handle_v1_create_workspace(mut w, group, name)?
+                    bwl.proto.ext_workspace_v1.encode_ext_workspace_manager_v1_commit(mut w, D_WORKSPACES)?
+                }
+            }?
+            peer_turn(mut c, mut poller, mut seen)?
+            let asked = c.take_desktop_events()
+            assert asked.len() == 1
+            let .WorkspacesRequested { actions, .. } = asked[0] else { fail std.NotFound {} }
+            let .Create { name: got, .. } = actions[0] else { fail std.NotFound {} }
+            assert got == (if name.len() > MAX_WORKSPACE_TEXT { name[..MAX_WORKSPACE_TEXT - 1].clone() } else { name.clone() })
+            // The owner can take it as it is.
+            c.set_workspaces(HUMAN, [WorkspaceGroup { id: 1, can_create: true }], [Workspace { id: 1, group: .Some(1), name: got.clone() }])?
+        }
+        assert still_open(mut p)?
+    }
+}
+
+@timeout(ms: 60000)
+test "m16 regression: a gesture object that takes the ID of one destroyed in the middle of a gesture hears nothing of that" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("rg")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "desk"), mut seen)?
+        defer peer_close(mut p)
+        map_window(mut c, mut poller, mut p, mut seen)?
+        let window = last_window(c)
+        let (x, y) = at_point(1, 1)
+        c.inject_pointer_move(window, 1, x, y)?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.pointer_gestures_v1.encode_zwp_pointer_gestures_v1_get_swipe_gesture(mut w, D_GESTURES, 200, PEER_POINTER)?
+                bwl.proto.pointer_gestures_v1.encode_zwp_pointer_gestures_v1_get_swipe_gesture(mut w, D_GESTURES, 201, PEER_POINTER)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.inject_pointer_gesture(window, 10, .SwipeBegin { fingers: 3 })?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.pointer_gestures_v1.encode_zwp_pointer_gesture_swipe_v1_destroy(mut w, 200)?
+                bwl.proto.pointer_gestures_v1.encode_zwp_pointer_gestures_v1_get_swipe_gesture(mut w, D_GESTURES, 200, PEER_POINTER)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        p.log.clear()
+        assert c.inject_pointer_gesture(window, 11, .SwipeUpdate { dx: x, dy: y })? && c.inject_pointer_gesture(window, 12, .SwipeEnd { cancelled: false })?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        let (begin, update, end) = (bwl.proto.pointer_gestures_v1.ZWP_POINTER_GESTURE_SWIPE_V1_EVT_BEGIN, bwl.proto.pointer_gestures_v1.ZWP_POINTER_GESTURE_SWIPE_V1_EVT_UPDATE, bwl.proto.pointer_gestures_v1.ZWP_POINTER_GESTURE_SWIPE_V1_EVT_END)
+        assert peer_sequence(p, [200, 201]) == [(201, update), (201, end)]
+        // The next gesture is for both, and one that lost all its objects is nobody's.
+        assert c.inject_pointer_gesture(window, 13, .SwipeBegin { fingers: 3 })?
+        peer_send(p) { mut w =>
+            try {
+                for id in [200u32, 201] {
+                    bwl.proto.pointer_gestures_v1.encode_zwp_pointer_gesture_swipe_v1_destroy(mut w, id)?
+                    bwl.proto.pointer_gestures_v1.encode_zwp_pointer_gestures_v1_get_swipe_gesture(mut w, D_GESTURES, id, PEER_POINTER)?
+                }
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert !c.inject_pointer_gesture(window, 14, .SwipeUpdate { dx: x, dy: y })? && !c.inject_pointer_gesture(window, 15, .SwipeEnd { cancelled: false })?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        assert peer_sequence(p, [200, 201]) == [(201, update), (201, end), (201, begin), (200, begin)]
     }
 }

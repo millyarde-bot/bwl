@@ -255,8 +255,13 @@ priv fn compositor_on_seat_ext(mut c: Compositor, mut poller: std.sys.Poller, at
         .PrimaryDevice(q) => compositor_on_primary_device(mut c, at, q)?
         .PrimarySource(q) => compositor_on_primary_source(mut c, at, q)
         .RelativeManager(q) => compositor_on_relative_manager(mut c, at, q)?
-        .RelativePointer(.Destroy) | .SwipeGesture(.Destroy) | .PinchGesture(.Destroy) | .HoldGesture(.Destroy) => {
+        .RelativePointer(.Destroy) => {
             seat_ext_detach(mut c.desktop.seat_ext, at)
+            compositor_drop_object(mut c, at)
+        }
+        .SwipeGesture(.Destroy) | .PinchGesture(.Destroy) | .HoldGesture(.Destroy) => {
+            seat_ext_detach(mut c.desktop.seat_ext, at)
+            compositor_leave_gesture(mut c, at)
             compositor_drop_object(mut c, at)
         }
         .VirtualKeyboardManager(q) => compositor_on_virtual_keyboard_manager(mut c, at, q)?
@@ -1273,6 +1278,15 @@ priv fn compositor_on_gestures(mut c: Compositor, at: Target, q: bwl.proto.point
     seat_ext_attach(mut c.desktop.seat_ext, kind, ref_of(at, id))
 }
 
+/// Takes a gesture object that goes out of the gesture that runs: its ID may name another before that ends.
+priv fn compositor_leave_gesture(mut c: Compositor, at: Target) {
+    for w in mut c.worlds {
+        let .Some(g) = std.mem.replace(mut w.gesture, .None) else { continue }
+        if g.client == at.client { g.objects.retain({ o => o != at.object }) }
+        w.gesture = .Some(move g)
+    }
+}
+
 /// Passes a touchpad gesture on to the client of `surface`, for the surface of it the pointer is over: move the pointer
 /// there first. Returns whether anyone listens, so that the owner can make something of the gesture itself if not.
 ///
@@ -1392,20 +1406,27 @@ priv fn compositor_interface_of(c: Compositor, client: ClientId, obj: u32) -> st
     }
 }
 
-/// Has the owner of a selection or drag write its bytes to `fd`, which goes with the message.
+/// Has the owner of a selection or drag write its bytes to `fd`, which goes with the message, or is closed if that cannot be
+/// sent.
 priv fn compositor_ask_source(mut c: Compositor, source: SelectionSource, mime: str, fd: i32) needs { SocketIo } {
     let client = ClientId { raw: source.client_id }
     let (kind, obj) = (compositor_interface_of(c, client, source.source_obj), source.source_obj)
-    compositor_emit(mut c, client) { mut w =>
-        try {
-            match kind {
-                "zwp_primary_selection_source_v1" => bwl.proto.primary_selection_v1.encode_zwp_primary_selection_source_v1_send(mut w, obj, mime, fd)?
-                "ext_data_control_source_v1" => bwl.proto.ext_data_control_v1.encode_ext_data_control_source_v1_send(mut w, obj, mime, fd)?
-                "zwlr_data_control_source_v1" => bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_source_v1_send(mut w, obj, mime, fd)?
-                _ => bwl.proto.wayland.encode_wl_data_source_send(mut w, obj, mime, fd)?
-            }
+    let w = WireWriter.new()
+    let built = try {
+        match kind {
+            "zwp_primary_selection_source_v1" => bwl.proto.primary_selection_v1.encode_zwp_primary_selection_source_v1_send(mut w, obj, mime, fd)?
+            "ext_data_control_source_v1" => bwl.proto.ext_data_control_v1.encode_ext_data_control_source_v1_send(mut w, obj, mime, fd)?
+            "zwlr_data_control_source_v1" => bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_source_v1_send(mut w, obj, mime, fd)?
+            _ => bwl.proto.wayland.encode_wl_data_source_send(mut w, obj, mime, fd)?
         }
     }
+    if built.is_err() {
+        // The type comes before the descriptor, so the writer may not have it yet. It is the only one either way.
+        SocketIo.close_fd(fd)
+        return
+    }
+    // The server owns it from here, also when the client is gone.
+    let _ = c.server.queue_writer(client, mut w)
 }
 
 priv fn compositor_cancel_source(mut c: Compositor, client: ClientId, obj: u32) needs { SocketIo } {

@@ -1182,9 +1182,14 @@ priv fn compositor_revoke_import(mut c: Compositor, i: u64) needs { SocketIo } {
     compositor_emit(mut c, of.client) { mut w => try bwl.proto.xdg_foreign_v2.encode_zxdg_imported_v2_destroyed(mut w, of.obj) }
 }
 
+/// Takes a window that lost its parent with its content, or that ends, from the import that gave it one, and says so.
+priv fn compositor_orphan(mut c: Compositor, surface: SurfaceId) {
+    if compositor_disown(mut c, surface) { compositor_tell(mut c, .ForeignParentChanged { surface, parent: .None }) }
+}
+
 /// Forgets the relations of a toplevel that ends, while its children still know it.
 priv fn compositor_forget_family(mut c: Compositor, surface: SurfaceId) needs { SocketIo } {
-    compositor_disown(mut c, surface)
+    compositor_orphan(mut c, surface)
     for e in [e.of for e in c.desktop.exports if e.surface == surface] { compositor_revoke_export(mut c, e) }
     c.desktop.exports.retain({ e => e.surface != surface })
     c.desktop.dialogs.retain({ d => d.surface != surface })

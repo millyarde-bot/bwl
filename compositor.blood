@@ -838,6 +838,8 @@ pub fn Compositor.rehome_client(mut c: Compositor, client: ClientId, target: Wor
     if c.newest_window(client, .None) is .Some(window) && c.spoofs_focus(client) {
         c.focus_window(window)
     }
+    // Before anything else is heard of it: its handles name what is in the World it left, which it may not act on any more.
+    compositor_refresh_managers(mut c, .Some(client))
 }
 
 priv fn compositor_world_at(c: Compositor, world: WorldId) -> Option<u64> {
@@ -968,7 +970,7 @@ priv fn Compositor.turn(mut c: Compositor, mut poller: std.sys.Poller, timeout_n
         c.fire_surface_frames(surface)
     }
     // What the owner changed since goes out with this turn.
-    compositor_refresh_managers(mut c)
+    compositor_refresh_managers(mut c, .None)
     let events = std.mem.replace(mut c.events, [])
     let wait = c.until_next_frame(timeout_ns)
     let stepped = provide { RearmedSocketIo } { try c.server.step(mut poller, wait, mut events) }
@@ -995,18 +997,22 @@ priv fn Compositor.turn(mut c: Compositor, mut poller: std.sys.Poller, timeout_n
     c.drain_ready_commits(mut poller, mut out)
     compositor_return_keymaps(mut c)
     compositor_tick_idle(mut c, .None)
-    compositor_refresh_managers(mut c)
+    compositor_refresh_managers(mut c, .None)
     if stepped is .Err(e) {
         fail e
     }
 }
 
-/// Tells taskbars, pagers and display settings what became of the windows, workspaces and outputs they list.
-priv fn compositor_refresh_managers(mut c: Compositor) needs { SocketIo } {
-    compositor_refresh_toplevels(mut c)
-    compositor_refresh_workspaces(mut c)
-    compositor_refresh_outputs(mut c)
+/// Tells taskbars, pagers and display settings, or those of `only`, what became of the windows, workspaces and outputs they
+/// list.
+priv fn compositor_refresh_managers(mut c: Compositor, only: Option<ClientId>) needs { SocketIo } {
+    compositor_refresh_toplevels(mut c, only)
+    compositor_refresh_workspaces(mut c, only)
+    compositor_refresh_outputs(mut c, only)
 }
+
+/// Whether an object is one of `only`, or anybody's will do.
+priv fn concerns(of: ObjectRef, only: Option<ClientId>) -> bool { only.is_none() || only == .Some(of.client) }
 
 /// Disconnects every client, releases everything and removes the sockets.
 pub fn Compositor.close(move c: Compositor, mut poller: std.sys.Poller) needs { std.sys.Poll, SocketIo, std.sys.Fs, DmabufBackend } {
@@ -2525,6 +2531,7 @@ priv fn compositor_after_commit(mut c: Compositor, surface: SurfaceId, move outc
             out.push(.WindowUnmapped { surface, client: rec.client })
             c.refocus(rec)
         }
+        compositor_orphan(mut c, surface)
         compositor_follow_imports(mut c, surface)
         // They go with the title and the app ID, but the surface may be mapped again.
         if c.desktop.toplevel_tags.remove(surface.raw).is_some() {

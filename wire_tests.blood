@@ -140,3 +140,27 @@ test "wire codec property: multi-message framing round-trips arbitrary lengths a
     }
     assert off == data.len()
 }
+
+test "wire codec rejects a NUL inside a string, wherever it is, and takes an empty one" {
+    let texts: Vec<Vec<u8>> = [[97u8, 0u8, 98u8, 0u8], [0u8, 97u8, 0u8], [97u8, 0u8, 0u8]]
+    for bytes in texts {
+        let w = WireWriter.new()
+        w.begin_msg(1u32, 0u16)
+        // An array is written as a string is.
+        w.put_array(bytes)?
+        w.finish_msg()?
+        let data = w.bytes.view_of()
+        let r = WireReader.begin(data, 0u64, 0u64)?
+        assert (try r.read_str(data)) is .Err(.InteriorNul)
+        let o = WireReader.begin(data, 0u64, 0u64)?
+        assert (try o.read_str_opt(data)) is .Err(.InteriorNul)
+    }
+    let w = WireWriter.new()
+    w.begin_msg(1u32, 0u16)
+    w.put_str("")?
+    w.finish_msg()?
+    let data = w.bytes.view_of()
+    let r = WireReader.begin(data, 0u64, 0u64)?
+    assert r.read_str(data)? == ""
+    r.finish()?
+}

@@ -108,6 +108,8 @@ priv struct Listener {
 priv struct ContextSocket {
     info: SecurityContext
     close_fd: i32
+    /// The client that asked for it, if one did. It may be gone.
+    creator: Option<ClientId> = .None
 }
 
 /// A disconnected client.
@@ -179,24 +181,36 @@ pub fn Server.add_socket(mut s: Server, mut poller: std.sys.Poller, world: World
 }
 
 /// Accepts the clients of a security context on listen_fd, for world, until close_fd is readable or its other end is
-/// gone. Both descriptors are the server's from now on, also when this fails.
+/// gone. Both descriptors are the server's from now on, also when this fails, as it does for one that is given as both.
 ///
 /// The peer made listen_fd and may still hold it, so it accepts one client each time the poller sees one waiting.
 pub fn Server.add_context(mut s: Server, mut poller: std.sys.Poller, world: WorldId, listen_fd: i32, close_fd: i32, info: SecurityContext)
     needs { std.sys.Poll, SocketIo } fails { std.sys.IoError } {
+    server_add_context(mut s, mut poller, world, listen_fd, close_fd, info, .None)?
+}
+
+/// [[Server.add_context]] for the client that asked for it.
+priv fn server_add_context(mut s: Server, mut poller: std.sys.Poller, world: WorldId, listen_fd: i32, close_fd: i32, info: SecurityContext, creator: Option<ClientId>)
+    needs { std.sys.Poll, SocketIo } fails { std.sys.IoError } {
     errdefer {
         SocketIo.close_fd(listen_fd)
-        SocketIo.close_fd(close_fd)
+        if close_fd != listen_fd { SocketIo.close_fd(close_fd) }
     }
+    if close_fd == listen_fd { fail std.sys.io_of(std.os.EINVAL, "") }
     let token = LISTENER_TOKEN_BASE + s.next_listener
     std.sys.Poll.register(mut poller, close_fd, std.sys.Token { raw: CONTEXT_TOKEN_BASE + s.next_listener }, std.sys.Interest.of(.Readable))?
+    // Closing it ends no registration while the peer holds a copy, and the next context gets the same token.
+    errdefer { std.sys.Poll.deregister(mut poller, close_fd) ?? () }
     std.sys.Poll.register(mut poller, listen_fd, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
     s.next_listener += 1
-    s.listeners.push(Listener { world, fd: listen_fd, path: "", token, paused_at: .None, context: .Some(ContextSocket { info: info.clone(), close_fd }) })
+    s.listeners.push(Listener { world, fd: listen_fd, path: "", token, paused_at: .None, context: .Some(ContextSocket { info: info.clone(), close_fd, creator }) })
 }
 
 /// How many security contexts accept clients.
 pub fn Server.context_count(s: Server) -> u64 { s.listeners.count({ l => l.context.is_some() }) }
+
+/// How many of them `client` asked for.
+priv fn server_contexts_of(s: Server, client: ClientId) -> u64 { s.listeners.count({ l => l.context is .Some(k) && k.creator == .Some(client) }) }
 
 /// Stops listening on `path`; its clients stay. The caller then removes the file. Returns whether the
 /// server listened there.

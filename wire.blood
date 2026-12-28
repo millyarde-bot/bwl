@@ -201,7 +201,7 @@ pub fn WireReader.read_untyped_new_id(mut r: WireReader, data: [u8]) -> UntypedN
     UntypedNewId { interface: iface, version, id }
 }
 
-/// Reads a nullable Wayland string (`len == 0` -> `.None`).
+/// Reads a nullable Wayland string (`len == 0` -> `.None`). Fails `InteriorNul` for one with a NUL byte before its end.
 pub fn WireReader.read_str_opt(mut r: WireReader, data: [u8]) -> Option<str> fails { WireError } {
     let len_u32 = r.read_u32(data)?
     if len_u32 == 0u32 {
@@ -218,6 +218,10 @@ pub fn WireReader.read_str_opt(mut r: WireReader, data: [u8]) -> Option<str> fai
         fail .InvalidString
     }
     let text_len = len - 1u64
+    // To a C client the text would end there, and no event could carry it on.
+    if data[start..start + text_len].any({ b => b == 0u8 }) {
+        fail .InteriorNul
+    }
     let s = try {
         std.text.from_utf8_slice(data[start..start + text_len])?
     } catch {
