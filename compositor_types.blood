@@ -131,7 +131,7 @@ pub struct ScreencopyFrameId {
     pub raw: u64
 }
 
-/// The physical output pixels to return with [[Compositor.complete_screencopy_rgba]].
+/// The physical output pixels to copy into the client's buffer.
 @derive(Copy, std.Eq, std.Show)
 pub struct ScreencopyRequest {
     pub frame: ScreencopyFrameId
@@ -141,6 +141,9 @@ pub struct ScreencopyRequest {
     pub overlay_cursor: bool
     pub r#region: Rect
     pub with_damage: bool
+    /// Render to this backend import and call [[Compositor.complete_screencopy_dmabuf]],
+    /// or supply pixels to [[Compositor.complete_screencopy_rgba]] for SHM (.None).
+    pub dmabuf: Option<DmabufId> = .None
 }
 
 /// What the desktop protocols ask of or tell the owner, from [[Compositor.take_desktop_events]].

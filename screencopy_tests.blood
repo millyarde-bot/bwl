@@ -128,6 +128,7 @@ test "screencopy: wlr and ext preserve padding, convert every format, timestamp,
                 }
                 peer_turn(mut c, mut poller, mut seen)?
                 let request = sc_request(mut c)?
+                assert request.dmabuf.is_none()
                 assert request.world == HUMAN && request.output == 1 && request.overlay_cursor && request.with_damage == (mode != 0)
                 assert request.r#region == Rect { x: 0, y: 0, width: 4, height: 2 }
                 assert (try c.complete_screencopy_rgba(request.frame, [], 0, 0, [])).is_err()
@@ -152,6 +153,7 @@ test "screencopy: wlr and ext preserve padding, convert every format, timestamp,
                 assert bytes == expected
                 assert peer_arg(p, frame, 2, 0)? == 0x1234_5678 && peer_arg(p, frame, 2, 1)? == 0x89ab_cdef && peer_arg(p, frame, 2, 2)? == 987
                 if mode == 2 {
+                    assert peer_count(p, 41, 2) == 0 && peer_count(p, 41, 3) == 0
                     assert peer_count(p, 41, 1) == 3 && peer_count(p, 41, 4) == 1 && peer_arg(p, 41, 0, 0)? == 4
                     assert peer_arg(p, frame, 0, 0)? == 0 && peer_arg(p, frame, 1, 2)? == 4 && peer_count(p, frame, 3) == 1
                     peer_send(p) { mut w => try bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_destroy(mut w, frame) }?
@@ -168,6 +170,7 @@ test "screencopy: wlr and ext preserve padding, convert every format, timestamp,
                     assert peer_read(mut p)? && peer_count(p, 41, 5) == 1
                     c.apply_output_change(HUMAN, .Added(OutputDescriptor { width: 4, height: 2, ..screen(1, "human-1") }))?
                 } else {
+                    assert peer_count(p, frame, 5) == 0
                     assert peer_count(p, frame, 0) == 1 && peer_arg(p, frame, 0, 0)? == bwl.proto.wayland.WL_SHM_FORMAT_XRGB8888 && peer_count(p, frame, 6) == 1 && peer_arg(p, frame, 1, 0)? == 0
                     assert peer_count(p, frame, 4) == mode
                     if mode == 1 { assert peer_arg(p, frame, 4, 0)? == 1 && peer_arg(p, frame, 4, 2)? == 2 }
@@ -393,5 +396,270 @@ test "screencopy property: clipped requests survive padding and cancellation int
         let bytes = Vec.filled<u8>(256, 0)
         scm_pread_exact(fd.borrow().raw_fd(), mut bytes.slice_mut(0, 256), 0)?
         if mode == 4 { assert bytes[offset.to_u64()] == 7 } else { assert bytes == Vec.filled<u8>(256, 91) }
+    }
+}
+
+priv fn sc_opcodes(p: TestPeer, obj: u32) -> Vec<u16> {
+    [e.opcode for e in p.log if e.obj == obj]
+}
+
+priv fn sc_wlr_copy(p: TestPeer, frame: u32, damage: bool) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w =>
+        try {
+            bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output(mut w, SC_WLR, frame, 0, PEER_OUTPUT)?
+            if damage { bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_copy_with_damage(mut w, frame, 31)? }
+            else { bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_copy(mut w, frame, 31)? }
+        }
+    }?
+}
+
+@timeout(ms: 30000)
+test "screencopy DMA-BUF: linear import completes copy, copy_with_damage and ext capture in wire order" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Linear(.Some("/dev/null"))
+    } {
+        let dir = short_dir_open("sc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        c.apply_output_change(HUMAN, .Updated(OutputDescriptor { width: 4, height: 2, ..screen(1, "human-1") }))?
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        peer_dmabuf(p, 30, 31, c"sc", 4, 2, [0; 8])?
+        for mode in 0..3 {
+            let frame = 50 + mode.to_u32()
+            if mode == 2 {
+                sc_session(p, PEER_OUTPUT)?
+                sc_submit(p, frame)?
+            } else { sc_wlr_copy(p, frame, mode == 1)? }
+            peer_turn(mut c, mut poller, mut seen)?
+            let request = sc_request(mut c)?
+            assert request.dmabuf == .Some(DmabufId { raw: 1 }) && request.with_damage == (mode != 0)
+            assert c.has_screencopy(request.frame)
+            c.complete_screencopy_dmabuf(request.frame, 0x1234_5678_89ab_cdef, 987, [Rect { x: 1, y: 0, width: 2, height: 1 }])?
+            assert !c.has_screencopy(request.frame)
+            c.complete_screencopy_dmabuf(request.frame, 0, 0, [])?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)?
+            assert peer_arg(p, frame, 2, 0)? == 0x1234_5678 && peer_arg(p, frame, 2, 1)? == 0x89ab_cdef && peer_arg(p, frame, 2, 2)? == 987
+            if mode == 2 {
+                assert sc_opcodes(p, 41) == [0, 1, 1, 1, 2, 3, 3, 3, 3, 4]
+                assert peer_arg(p, 41, 2, 0)? == 8 && peer_arg(p, 41, 2, 1)? == 0x103 && peer_arg(p, 41, 2, 2)? == 0
+                assert sc_opcodes(p, frame) == [0, 1, 2, 3]
+                assert peer_arg(p, frame, 0, 0)? == 0 && peer_arg(p, frame, 1, 0)? == 1 && peer_arg(p, frame, 1, 2)? == 2
+            } else {
+                assert peer_arg(p, frame, 5, 1)? == 4 && peer_arg(p, frame, 5, 2)? == 2 && peer_arg(p, frame, 1, 0)? == 0
+                if mode == 0 { assert sc_opcodes(p, frame) == [0, 5, 5, 5, 5, 6, 1, 2] }
+                else {
+                    assert sc_opcodes(p, frame) == [0, 5, 5, 5, 5, 6, 1, 4, 2]
+                    assert peer_arg(p, frame, 4, 0)? == 1 && peer_arg(p, frame, 4, 2)? == 2
+                }
+            }
+        }
+    }
+}
+
+// Import accepts linear XRGB even though the advertised XRGB modifiers are non-linear.
+priv layer ScFormats: DmabufBackend {
+    fn main_device() -> Option<u64> { .Some(0x0123_4567_89ab_cdef) }
+    fn supported_formats() -> Vec<DmabufFormat> {
+        [DmabufFormat { format: DRM_FORMAT_XRGB8888, modifier: 0x1122_3344_5566_7788 },
+         DmabufFormat { format: DRM_FORMAT_ARGB8888, modifier: 0 },
+         DmabufFormat { format: DRM_FORMAT_XRGB8888, modifier: 0xffee_ddcc_bbaa_9988 }]
+    }
+    fn import_buffer(_spec: DmabufSpec) -> DmabufId fails { DmabufError } { DmabufId { raw: 73 } }
+    fn readback_rgba(_id: DmabufId, _width: u32, _height: u32) -> Vec<u8> fails { DmabufError } { fail .UnsupportedFormat }
+    fn release_buffer(_id: DmabufId) {}
+}
+
+@timeout(ms: 30000)
+test "screencopy DMA-BUF: wlr checks fourcc only, ext groups and enforces exact modifiers" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live, ScFormats
+    } {
+        let dir = short_dir_open("sc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        c.apply_output_change(HUMAN, .Updated(OutputDescriptor { width: 4, height: 2, ..screen(1, "human-1") }))?
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        peer_dmabuf(p, 30, 31, c"sc", 4, 2, [0; 8])?
+        sc_wlr_copy(p, 42, false)?
+        sc_session(p, PEER_OUTPUT)?
+        sc_submit(p, 43)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let request = sc_request(mut c)?
+        assert request.dmabuf == .Some(DmabufId { raw: 73 })
+        c.complete_screencopy_dmabuf(request.frame, 1, 2, [])?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && sc_opcodes(p, 42) == [0, 5, 5, 6, 1, 2]
+        assert sc_opcodes(p, 41) == [0, 1, 1, 1, 2, 3, 3, 4]
+        assert peer_arg(p, 41, 2, 0)? == 8 && peer_arg(p, 41, 2, 1)? == 0x89ab_cdef && peer_arg(p, 41, 2, 2)? == 0x0123_4567
+        let wlr: Vec<u32> = []
+        let ext: Vec<u32> = []
+        for e in p.log {
+            if e.obj == 42 && e.opcode == 5 {
+                let r = WireReader.begin(e.frame, 0, 0)?
+                wlr.push(r.read_u32(e.frame)?)
+            }
+            if e.obj == 41 && e.opcode == 3 {
+                let r = WireReader.begin(e.frame, 0, 0)?
+                let event = bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_session_v1_event(e.opcode, mut r, e.frame, [])?
+                if event is .Some(.DmabufFormat { format, modifiers }) {
+                    ext.push(format)
+                    if format == DRM_FORMAT_XRGB8888 {
+                        assert modifiers == [0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]
+                    } else { assert modifiers == Vec.filled<u8>(8, 0) }
+                }
+            }
+        }
+        assert wlr == [DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888] && ext == wlr
+        assert peer_arg(p, 43, 4, 0)? == bwl.proto.ext_image_copy_capture_v1.EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS
+        assert c.desktop.captures.is_empty()
+    }
+}
+
+@timeout(ms: 30000)
+test "screencopy DMA-BUF: v1 and v2 have no linux_dmabuf, ext without a device offers SHM only" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Linear(.None)
+    } {
+        let dir = short_dir_open("sc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        c.apply_output_change(HUMAN, .Updated(OutputDescriptor { width: 4, height: 2, ..screen(1, "human-1") }))?
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        for version in [1u32, 2] {
+            bind_as(p, DESKTOP_GLOBAL_BASE + SC_WLR - 100, "zwlr_screencopy_manager_v1", version, 70 + version)?
+            peer_send(p) { mut w => try bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output(mut w, 70 + version, 50 + version, 0, PEER_OUTPUT) }?
+        }
+        sc_session(p, PEER_OUTPUT)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && sc_opcodes(p, 51) == [0] && sc_opcodes(p, 52) == [0]
+        assert sc_opcodes(p, 41) == [0, 1, 1, 1, 4]
+        for f in c.desktop.captures.values_view() { assert !f.pending }
+        let frame = c.desktop.captures.values_view()[0].request.frame
+        c.complete_screencopy_dmabuf(frame, 0, 0, [])?
+        assert c.desktop.captures.contains(frame.raw)
+    }
+}
+
+@timeout(ms: 30000)
+test "screencopy DMA-BUF: wrong dimensions and destroyed attachments fail constraints" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Linear(.Some("/dev/null"))
+    } {
+        let dir = short_dir_open("sc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        c.apply_output_change(HUMAN, .Updated(OutputDescriptor { width: 4, height: 2, ..screen(1, "human-1") }))?
+        for ext in [false, true] {
+            for destroyed in [false, true] {
+                let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+                defer peer_close(mut p)
+                peer_dmabuf(p, 30, 31, c"sc", if destroyed { 4 } else { 3 }, 2, [0; 8])?
+                if ext {
+                    sc_session(p, PEER_OUTPUT)?
+                    peer_send(p) { mut w =>
+                        try {
+                            bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_session_v1_create_frame(mut w, 41, 42)?
+                            bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_attach_buffer(mut w, 42, 31)?
+                            if destroyed { bwl.proto.wayland.encode_wl_buffer_destroy(mut w, 31)? }
+                            bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_capture(mut w, 42)?
+                        }
+                    }?
+                } else {
+                    if destroyed { peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_buffer_destroy(mut w, 31) }? }
+                    sc_wlr_copy(p, 42, false)?
+                }
+                peer_turn(mut c, mut poller, mut seen)?
+                if ext {
+                    assert peer_read(mut p)? && peer_arg(p, 42, 4, 0)? == bwl.proto.ext_image_copy_capture_v1.EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS
+                } else { assert_ended(mut p, 42, bwl.proto.wlr_screencopy_v1.ZWLR_SCREENCOPY_FRAME_V1_ERROR_INVALID_BUFFER)? }
+                assert c.desktop.captures.is_empty()
+                assert !c.take_desktop_events().any({ e => e is .ScreencopyCopyRequested(_) })
+            }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "screencopy DMA-BUF: destruction, completion mismatches, refusal and disconnect are terminal" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Linear(.Some("/dev/null"))
+    } {
+        let dir = short_dir_open("sc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        c.apply_output_change(HUMAN, .Updated(OutputDescriptor { width: 4, height: 2, ..screen(1, "human-1") }))?
+        for ext in [false, true] {
+            for mode in 0..5 {
+                let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+                defer peer_close(mut p)
+                if mode == 2 {
+                    let fd = memfd_alloc_bytes(c"sc", 256)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    sc_buffer(p, fd, 4, 2, 16, 0, 1)?
+                } else { peer_dmabuf(p, 30, 31, c"sc", 4, 2, [0; 8])? }
+                if ext {
+                    sc_session(p, PEER_OUTPUT)?
+                    sc_submit(p, 42)?
+                } else { sc_wlr_copy(p, 42, true)? }
+                peer_turn(mut c, mut poller, mut seen)?
+                let r = sc_request(mut c)?
+                assert r.dmabuf.is_some() == (mode != 2) && c.has_screencopy(r.frame)
+                if mode == 0 {
+                    peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_buffer_destroy(mut w, 31) }?
+                    peer_turn(mut c, mut poller, mut seen)?
+                    assert peer_read(mut p)?
+                    // Reusing the wire ID must not redirect an in-flight capture.
+                    peer_dmabuf(p, 32, 31, c"replacement", 4, 2, [0; 8])?
+                    peer_turn(mut c, mut poller, mut seen)?
+                }
+                if mode == 0 || mode == 2 {
+                    assert (try c.complete_screencopy_dmabuf(r.frame, 0, 0, [])) is .Err(.InvalidInput(_))
+                } else if mode == 1 {
+                    assert (try c.complete_screencopy_rgba(r.frame, [], 0, 0, [])) is .Err(.InvalidInput(_))
+                } else if mode == 3 { c.fail_screencopy(r.frame) }
+                else {
+                    peer_close(mut p)
+                    peer_turn(mut c, mut poller, mut seen)?
+                    assert c.buffers.is_empty() && c.desktop.sessions.is_empty()
+                }
+                assert !c.has_screencopy(r.frame) && c.desktop.captures.is_empty()
+                c.complete_screencopy_dmabuf(r.frame, 0, 0, [])?
+                c.fail_screencopy(r.frame)
+                peer_turn(mut c, mut poller, mut seen)?
+                if mode == 4 { continue }
+                assert peer_read(mut p)?
+                if ext { assert sc_opcodes(p, 42) == [4] && peer_arg(p, 42, 4, 0)? == 0 }
+                else { assert sc_opcodes(p, 42) == [0, 5, 5, 5, 5, 6, 3] }
+            }
+        }
     }
 }

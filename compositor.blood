@@ -5592,11 +5592,20 @@ priv fn Compositor.offer_capture(mut c: Compositor, at: Target, frame: u32, outp
         if clip_capture(area ?? full, full) is .Some(r#region) && r#region.width <= std.i32.MAX / 4 {
             c.track_capture(at.client, frame, tag, name, desc.id, r#region, overlay, .None)
             let (width, height) = (r#region.width.to_u32(), r#region.height.to_u32())
+            let formats = Set.new<u32>()
+            if at.version >= 3 {
+                for pair in c.dmabuf_formats { let _ = formats.insert(pair.format) }
+            }
             compositor_emit(mut c, at.client) { mut w =>
                 try {
                     // wlr-screencopy v1-v3 sends a single preferred SHM buffer event; wf-recorder copies per event.
                     bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_buffer(mut w, frame, bwl.proto.wayland.WL_SHM_FORMAT_XRGB8888, width, height, width * 4)?
-                    if at.version >= 3 { bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_buffer_done(mut w, frame)? }
+                    if at.version >= 3 {
+                        for format in formats.items_view() {
+                            bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_linux_dmabuf(mut w, frame, format, width, height)?
+                        }
+                        bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_buffer_done(mut w, frame)?
+                    }
                 }
             }
             return
@@ -5697,11 +5706,27 @@ priv fn Compositor.open_capture_session(mut c: Compositor, at: Target, object: u
 
 priv fn Compositor.set_capture_size(mut c: Compositor, tag: u64, s: CaptureSession) needs { SocketIo } {
     c.desktop.sessions.insert(tag, s)
+    let device = std.bytes.Bytes.new()
+    let formats = Map.new<u32, std.bytes.Bytes>()
+    if c.dmabuf_device is .Some(dev) && !c.dmabuf_formats.is_empty() {
+        device.push_u64_le(dev)
+        for pair in c.dmabuf_formats {
+            if !formats.contains(pair.format) { formats.insert(pair.format, std.bytes.Bytes.new()) }
+            let _ = formats.modify(pair.format) { mut mods => mods.push_u64_le(pair.modifier) }
+        }
+    }
     compositor_emit(mut c, s.client) { mut w =>
         try {
             bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_session_v1_buffer_size(mut w, s.object, s.r#region.width.to_u32(), s.r#region.height.to_u32())?
             for format in capture_formats() {
                 bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_session_v1_shm_format(mut w, s.object, format)?
+            }
+            if !formats.is_empty() {
+                bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_session_v1_dmabuf_device(mut w, s.object, device)?
+                for format in formats.keys_view() {
+                    let .Some(mods) = formats.get_view(format) else { continue }
+                    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_session_v1_dmabuf_format(mut w, s.object, format, mods.view_of())?
+                }
             }
             bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_session_v1_done(mut w, s.object)?
         }
@@ -5782,7 +5807,8 @@ priv fn Compositor.on_image_frame(mut c: Compositor, at: Target, q: bwl.proto.ex
     match q {
         .Destroy => ()
         .AttachBuffer(buffer) => {
-            let raw = compositor_tag_of(c, at.client, buffer, bwl.proto.wayland.WL_BUFFER_INTERFACE)?
+            // An invalid attachment fails constraints at capture, unlike no attachment at all.
+            let raw = compositor_tag_of(c, at.client, buffer, bwl.proto.wayland.WL_BUFFER_INTERFACE) ?? 0
             let _ = c.desktop.captures.modify(at.tag) { mut frame => frame.buffer = .Some(raw) }
         }
         .DamageBuffer { x, y, width, height } => {
@@ -5800,10 +5826,17 @@ priv fn Compositor.on_image_frame(mut c: Compositor, at: Target, q: bwl.proto.ex
 
 // Re-resolve the server buffer ID both at submission and completion. Never cache a
 // borrowed fd across a dispatch: destruction can close it and the OS can reuse it.
-priv fn Compositor.capture_target(c: Compositor, f: CaptureFrame) -> Option<(ShmBuffer, bool, i32)> needs { ScmSys } {
+priv fn Compositor.capture_buffer(c: Compositor, f: CaptureFrame) -> Option<BufferRec> {
     let .Some(raw) = f.buffer else { return .None }
     let .Some(rec) = c.buffers.lookup(raw) else { return .None }
     if rec.client != f.request.client || rec.obj == 0 { return .None }
+    if rec.kind is .Dmabuf { width, height, .. } {
+        if width != f.request.r#region.width.to_u32() || height != f.request.r#region.height.to_u32() { return .None }
+    }
+    .Some(rec)
+}
+
+priv fn Compositor.capture_shm(c: Compositor, f: CaptureFrame, rec: BufferRec) -> Option<(ShmBuffer, bool, i32)> needs { ScmSys } {
     let .Shm(id) = rec.kind else { return .None }
     let .Some(b) = c.shm.get_buffer(id) else { return .None }
     if b.width != f.request.r#region.width.to_u32() || b.height != f.request.r#region.height.to_u32() { return .None }
@@ -5822,9 +5855,15 @@ priv fn Compositor.capture_target(c: Compositor, f: CaptureFrame) -> Option<(Shm
 }
 
 priv fn Compositor.queue_capture(mut c: Compositor, f: CaptureFrame) -> bool needs { ScmSys } {
-    if c.capture_target(f).is_none() { return false }
-    c.desktop.captures.insert(f.request.frame.raw, CaptureFrame { pending: true, ..f })
-    compositor_tell(mut c, .ScreencopyCopyRequested { request: f.request })
+    let .Some(rec) = c.capture_buffer(f) else { return false }
+    let request = f.request
+    if rec.kind is .Dmabuf { id, fourcc, modifier, .. } {
+        // wlr offers only fourccs, whereas ext negotiates exact format/modifier pairs.
+        if !c.dmabuf_formats.any({ pair => pair.format == fourcc && (!f.is_ext || pair.modifier == modifier) }) { return false }
+        request.dmabuf = .Some(id)
+    } else if c.capture_shm(f, rec).is_none() { return false }
+    c.desktop.captures.insert(request.frame.raw, CaptureFrame { request, pending: true, ..f })
+    compositor_tell(mut c, .ScreencopyCopyRequested { request })
     true
 }
 
@@ -5865,15 +5904,37 @@ pub fn Compositor.fail_screencopy(mut c: Compositor, frame: ScreencopyFrameId) n
     if c.has_screencopy(frame) { c.reject_capture(frame.raw, bwl.proto.ext_image_copy_capture_v1.EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN) }
 }
 
-/// Writes tightly packed RGBA8 to the pending frame. Damage is relative to the frame.
+/// Signals that the owner finished rendering directly into the requested DMA-BUF.
+/// Damage is relative to the frame. Cancelled or already completed frames are ignored.
+pub fn Compositor.complete_screencopy_dmabuf(mut c: Compositor, frame: ScreencopyFrameId, tv_sec: u64, tv_nsec: u32, damage: [Rect])
+    needs { SocketIo } fails { CompositorError } {
+    let .Some(f) = c.desktop.captures.get_cloned(frame.raw) else { return }
+    if !f.pending { return }
+    if c.capture_buffer(f) is .Some(rec) && rec.kind is .Dmabuf { id, .. } && f.request.dmabuf == .Some(id) {
+        c.finish_capture(f, tv_sec, tv_nsec, damage)
+        return
+    }
+    c.fail_screencopy(frame)
+    fail .InvalidInput { detail: "capture DMA-BUF unavailable" }
+}
+
+/// Writes tightly packed RGBA8 to the pending SHM frame. Damage is relative to the frame.
 pub fn Compositor.complete_screencopy_rgba(mut c: Compositor, frame: ScreencopyFrameId, rgba: [u8], tv_sec: u64, tv_nsec: u32, damage: [Rect])
     needs { SocketIo, ScmSys } fails { CompositorError } {
     let .Some(f) = c.desktop.captures.get_cloned(frame.raw) else { return }
     if !f.pending { return }
+    if f.request.dmabuf.is_some() {
+        c.fail_screencopy(frame)
+        fail .InvalidInput { detail: "capture requires DMA-BUF completion" }
+    }
     let r = f.request.r#region
     let bytes = r.width.to_u64() * 4
     if rgba.len() != bytes * r.height.to_u64() { fail .InvalidInput { detail: "wrong capture pixel count" } }
-    let .Some((b, red_first, fd)) = c.capture_target(f) else {
+    let .Some(rec) = c.capture_buffer(f) else {
+        c.fail_screencopy(frame)
+        fail .InvalidInput { detail: "capture buffer unavailable" }
+    }
+    let .Some((b, red_first, fd)) = c.capture_shm(f, rec) else {
         c.fail_screencopy(frame)
         fail .InvalidInput { detail: "capture buffer unavailable" }
     }
@@ -5892,7 +5953,11 @@ pub fn Compositor.complete_screencopy_rgba(mut c: Compositor, frame: ScreencopyF
             fail .Shm { detail: "capture write: $e" }
         }
     }
-    c.desktop.captures.remove(frame.raw)
+    c.finish_capture(f, tv_sec, tv_nsec, damage)
+}
+
+priv fn Compositor.finish_capture(mut c: Compositor, f: CaptureFrame, tv_sec: u64, tv_nsec: u32, damage: [Rect]) needs { SocketIo } {
+    c.desktop.captures.remove(f.request.frame.raw)
     compositor_emit(mut c, f.request.client) { mut w => try put_capture_ready(mut w, f, tv_sec, tv_nsec, damage) }
 }
 
