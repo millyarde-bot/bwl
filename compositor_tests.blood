@@ -1985,12 +1985,57 @@ test "compositor: a client that moves gets the keymap and key repeat of its new 
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut a)? && peer_sequence(a, [PEER_KEYBOARD, 81]) == [(PEER_KEYBOARD, info)] && peer_repeat(a, PEER_KEYBOARD)? == (25, 250)
 
-        // One that is gone before the step that would tell it is forgotten.
+        // A client may disconnect as soon as it moves.
         c.set_world_keymap(AGENT_A, TEST_KEYMAP)?
         c.rehome_client(client, AGENT_A)?
         peer_close(mut a)
         peer_turn(mut c, mut poller, mut seen)?
-        assert c.rekeyed.is_empty() && c.client_world(client).is_none()
+        assert c.client_world(client).is_none()
+    }
+}
+
+@timeout(ms: 60000)
+test "compositor: rehome sends the keymap before the first key and preserves a subsequent HumanPolish map" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("wrp")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_worlds(short_dir_join(dir, ""), DEFAULT_CLIENT_QUOTA, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let a = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut a)
+        map_window(mut c, mut poller, mut a, mut seen)?
+        let window = last_window(c)
+        let client = ClientId { raw: 1 }
+        let (keymap, key) = (bwl.proto.wayland.WL_KEYBOARD_EVT_KEYMAP, bwl.proto.wayland.WL_KEYBOARD_EVT_KEY)
+        c.set_world_keymap(HUMAN, TEST_KEYMAP)?
+        c.set_world_repeat_info(HUMAN, 45, 250)?
+        a.log.clear()
+
+        c.rehome_client(client, HUMAN)?
+        // Read the socket without giving the compositor a turn.
+        assert peer_read(mut a)? && peer_count(a, PEER_KEYBOARD, keymap) == 1
+        assert_keymap(a, PEER_KEYBOARD, TEST_KEYMAP)?
+        assert peer_repeat(a, PEER_KEYBOARD)? == (45, 250)
+        c.inject_key(window, 1, 30, true)?
+        c.inject_key(window, 2, 30, false)?
+        c.step(mut poller, .Some(0), PEER_NOW_MS, mut seen)?
+        assert peer_read(mut a)?
+        assert [e.opcode for e in a.log if e.obj == PEER_KEYBOARD && (e.opcode == keymap || e.opcode == key)] == [keymap, key, key]
+
+        c.rehome_client(client, AGENT_A)?
+        assert peer_read(mut a)?
+        a.log.clear()
+        c.rehome_client(client, HUMAN)?
+        c.set_unicode_keymap(window, [0x0105])?
+        c.step(mut poller, .Some(0), PEER_NOW_MS, mut seen)?
+        assert peer_read(mut a)? && peer_count(a, PEER_KEYBOARD, keymap) == 2
+        assert_keymap(a, PEER_KEYBOARD, xkb_keymap_with_unicode([0x0105])?)?
     }
 }
 

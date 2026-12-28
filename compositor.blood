@@ -421,8 +421,6 @@ pub linear struct Compositor {
     priv cursors: Map<u64, CursorImageState>
     /// Popups that hold a grab, the newest last.
     priv popup_grabs: Vec<SurfaceId>
-    /// Clients that moved to a World with another keymap, which the next step sends.
-    priv rekeyed: Vec<ClientId>
 }
 
 /// Listens on `path`, an absolute socket path that must not exist yet, for the clients of [[DEFAULT_WORLD]].
@@ -494,7 +492,6 @@ priv fn Compositor.over(move server: Server, config: CompositorConfig) -> Compos
         desktop: DesktopState.new(),
         cursors: Map.new(),
         popup_grabs: [],
-        rekeyed: [],
     }
 }
 
@@ -659,15 +656,6 @@ priv fn compositor_send_repeat_info(mut c: Compositor, client: ClientId) needs {
     for keyboard in c.worlds[at].seat.keyboards_of(client.raw) {
         if compositor_object_version(c, client, keyboard) < 4 { continue }
         compositor_emit(mut c, client) { mut w => try bwl.proto.wayland.encode_wl_keyboard_repeat_info(mut w, keyboard, rate, delay_ms) }
-    }
-}
-
-/// Sends the clients that moved the keymap of their World. Out of descriptors, the next step tries again.
-priv fn compositor_rekey_clients(mut c: Compositor) needs { SocketIo, ScmSys } {
-    for client in std.mem.replace(mut c.rekeyed, []) {
-        // What was lent comes back as the World's.
-        if c.has_lent_keymap(client) { continue }
-        if (try compositor_send_world_keymap(mut c, client)).is_err() { c.rekeyed.push(client) }
     }
 }
 
@@ -857,13 +845,13 @@ priv fn Compositor.take_output_name(mut c: Compositor) -> u32 {
 /// Moves a connected client, with its windows, to another World. Its keyboards, pointers, text inputs and
 /// data devices become the target seat's; the `wl_seat` it bound keeps its name, which cannot change. The
 /// focus, pressed keys and buttons and a selection of its own end with the old World. It learns of the
-/// target's outputs before the old ones go. If the target has another key repeat it is told so at once; another
-/// keymap follows at the start of the next step, so inject no key before that.
+/// target's outputs before the old ones go. Changed key repeat and keymap are sent at once, before any
+/// subsequent injected key. A virtual keyboard keeps its lent keymap until it releases its keys.
 ///
 /// Fails, and changes nothing, for an unknown client or World, and for a client that bound a global the
-/// target does not allow.
+/// target does not allow. If keymap descriptors run out, fails with `.Io` after the move.
 pub fn Compositor.rehome_client(mut c: Compositor, client: ClientId, target: WorldId)
-    needs { SocketIo } fails { CompositorError } {
+    needs { SocketIo, ScmSys } fails { CompositorError } {
     let to = c.known_world(target)?
     let .Some(from) = compositor_home(c, client) else { fail .InvalidInput { detail: "no client ${client.raw}" } }
     if from == to { return }
@@ -901,10 +889,6 @@ pub fn Compositor.rehome_client(mut c: Compositor, client: ClientId, target: Wor
     let entered: Vec<SeatAction> = []
     seat_put_client(mut c.worlds[to].seat, client.raw, moved, mut entered)
     compositor_send_actions(mut c, entered)
-    if c.worlds[from].repeat_rate != c.worlds[to].repeat_rate || c.worlds[from].repeat_delay_ms != c.worlds[to].repeat_delay_ms {
-        compositor_send_repeat_info(mut c, client)
-    }
-    if world_keymap_text(c, from) != world_keymap_text(c, to) && !c.rekeyed.contains(client) { c.rekeyed.push(client) }
     let visible = c.worlds[to].config.kind is .Human
     for rec in c.recs.values() {
         if rec.client != client { continue }
@@ -927,6 +911,17 @@ pub fn Compositor.rehome_client(mut c: Compositor, client: ClientId, target: Wor
     }
     // Before anything else is heard of it: its handles name what is in the World it left, which it may not act on any more.
     compositor_refresh_managers(mut c, .Some(client))
+
+    let repeat_changed = c.worlds[from].repeat_rate != c.worlds[to].repeat_rate || c.worlds[from].repeat_delay_ms != c.worlds[to].repeat_delay_ms
+    let keymap_changed = world_keymap_text(c, from) != world_keymap_text(c, to) && !c.has_lent_keymap(client)
+    if !repeat_changed && !keymap_changed { return }
+    if repeat_changed { compositor_send_repeat_info(mut c, client) }
+    if keymap_changed { compositor_send_world_keymap(mut c, client)? }
+
+    // Send now. If the socket is full, the same queue keeps later keys behind the keymap.
+    let .Some(conn) = c.server.clients.remove(client.raw) else { return }
+    if !conn.closing && (try conn.buf.flush(conn.fd)).is_err() { conn.closing = true }
+    c.server.clients.insert(client.raw, move conn)
 }
 
 priv fn compositor_world_at(c: Compositor, world: WorldId) -> Option<u64> {
@@ -1044,7 +1039,6 @@ pub fn Compositor.step(mut c: Compositor, mut poller: std.sys.Poller, timeout_ns
     out.clear()
     out.append_move(std.mem.replace(mut c.backlog, []))
     compositor_reap_timelines(mut c)
-    compositor_rekey_clients(mut c)
     c.turn(mut poller, if out.is_empty() { timeout_ns } else { .Some(0) }, now_ms, mut out)?
 }
 
