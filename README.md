@@ -5,7 +5,7 @@
 
 Pure-[Blood](https://blood-lang.org/) Wayland wire protocol, XML code generator, multi-World `wl_shm` / `zwp_linux_dmabuf_v1` compositor library, and native Wayland client library (`namespace bwl`). Zero `libwayland-server`, zero `libwayland-client`, zero `wlroots`, and zero `unsafe` in `.blood` outside a small Linux C23 FFI shim for `SCM_RIGHTS` / `memfd_create` / `pread` (`c/scm_rights.c`).
 
-Status: **0.1.0**. Built and tested with Blood `0.0.24` on `x86_64` Linux (**368** uncached native tests, all passing under `BLOOD_RT_SCRUB=1`, **0** lint findings, **43** generated protocol modules in `proto/`).
+Status: **0.1.0**. Built and tested with Blood `0.0.24` on `x86_64` Linux (**369** uncached native tests, all passing under `BLOOD_RT_SCRUB=1`, **0** lint findings, **43** generated protocol modules in `proto/`).
 
 ## Pure-Blood Wayland Stack
 
