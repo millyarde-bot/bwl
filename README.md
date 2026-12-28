@@ -3,48 +3,22 @@
 [![CI](https://github.com/ribelo/bwl/actions/workflows/ci.yml/badge.svg)](https://github.com/ribelo/bwl/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Pure-[Blood](https://blood-lang.org/) Wayland wire protocol, XML code generator, headless `wl_shm` / `zwp_linux_dmabuf_v1` compositor, and native Wayland client library (`namespace bwl`). Zero `libwayland-server`, zero `libwayland-client`, zero `wlroots`, and zero `unsafe` in `.blood` outside a small Linux C23 FFI shim for `SCM_RIGHTS` / `memfd_create` / `pread` (`c/scm_rights.c`).
+Pure-[Blood](https://blood-lang.org/) Wayland wire protocol, XML code generator, multi-World `wl_shm` / `zwp_linux_dmabuf_v1` compositor library, and native Wayland client library (`namespace bwl`). Zero `libwayland-server`, zero `libwayland-client`, zero `wlroots`, and zero `unsafe` in `.blood` outside a small Linux C23 FFI shim for `SCM_RIGHTS` / `memfd_create` / `pread` (`c/scm_rights.c`).
 
-Part of the pure-Blood Wayland desktop stack: **`bwl`** -> [**`argos`**](https://github.com/ribelo/argos) (headless virtual Wayland WM for AI agents) -> [**`skybleed`**](https://github.com/ribelo/skybleed) (fast visual reflex executor + embedded PsychoScript) -> **`bleed`** (planned scrollable tiling Wayland compositor).
+Status: **0.1.0**. Built and tested with Blood `0.0.24` on `x86_64` Linux (**363** uncached native tests, all passing under `BLOOD_RT_SCRUB=1`, **0** lint findings, **43** generated protocol modules in `proto/`).
 
-Status: **0.0.1 experimental**. Built and tested with Blood `0.0.23` on `x86_64` Linux (169 tests, 0 lint findings).
+## Pure-Blood Wayland Stack
 
-## Architecture & modules
+| Layer | Project | Role | Status |
+|---|---|---|---|
+| Protocol & compositor core | **`bwl`** | Pure-Blood Wayland wire codec, 43 protocol bindings, multi-World compositor & client library | Public (`0.1.0`) |
+| Headless agent WM | [**`argos`**](https://github.com/ribelo/argos) | Headless window-centric virtual Wayland WM ("tmux for Wayland desktops") + Agent-WM v1 MCP | Public (`0.0.2`) |
+| Visual reflex executor | [**`skybleed`**](https://github.com/ribelo/skybleed) | God-mode MCP & CLI desktop reflex runner + embedded PsychoScript VM over `argos`, `niri`, and `bleed` | Public (experimental) |
+| Full desktop compositor | `bleed` | Local scrollable tiling Wayland compositor built on `bwl` | Local unreleased (`0.0.1-dev`) |
 
-| Module | Responsibility |
-|---|---|
-| `wire.blood` | Wayland binary wire framing (host endianness), `Fixed` 24.8 fixed-point, strings, arrays, `new_id`, and `SCM_RIGHTS` fd marshaling |
-| `proto_xml.blood`, `codegen.blood`, `gen_main.blood` | Protocol XML parser and typed server/client encoder-decoder code generator |
-| `proto/*.blood` | 12 generated protocol bindings (core Wayland, XDG shell, text input, viewporter, decorations, dmabuf, wlr screencopy/virtual input, ext capture) |
-| `server.blood`, `transport.blood`, `object_map.blood` | Non-blocking `std.sys.Poll` `AF_UNIX` server with `SecureMap` object registries, `SO_PEERCRED` client PIDs, per-client fault isolation, and fd cleanup on disconnect |
-| `surface.blood`, `seat.blood` | Pure-Blood double-buffered surface trees, subsurfaces, `xdg_toplevel`/`xdg_popup` configure handshakes, `wl_region` input regions, focus policies, XKB keymaps, `zwp_text_input_v3`, high-res wheel, and clipboard state machines (surface state machines exhaustively model-checked via `pkg/verify`; seat enter/leave pairing property-tested via `verify.property`) |
-| `shm.blood`, `dmabuf.blood`, `compositor.blood` | Headless `wl_shm` + optional `zwp_linux_dmabuf_v1` v4 compositor, `pread`-based safe buffer reads, 8-wide SIMD `Argb8888`/`Xrgb8888` compositing, viewport crop/scale blitting, 60 Hz frame pacing, window-local `WindowDamaged.rects`, and app-owned clipboard reads |
-| `client.blood`, `client_types.blood` | Pure-Blood `WaylandWindow` client talking directly to host compositors (`niri`, `weston`, or `bwl`) over `wl_shm` with SIMD `RGBA8 -> Xrgb8888` presentation |
-| `scm.blood`, `c/scm_rights.c` | Minimal C23 FFI shim confined to `sendmsg`/`recvmsg` `SCM_RIGHTS`, `memfd_create`, and `pread` |
+## Quickstart
 
-## Generated protocol bindings (`proto/`)
-
-- Core & shell: `wayland`, `xdg_shell`, `xdg_decoration_v1`, `viewporter`
-- Input & buffers: `text_input_v3`, `linux_dmabuf_v1` (bindings generated through v6; compositor advertises v4 feedback + `create`/`create_immed`)
-- Screen capture & virtual input (client bindings used directly by `skybleed`'s native `niri` backend): `wlr_screencopy_v1`, `zwlr_virtual_pointer_manager_v1` / `zwlr_virtual_pointer_v1` (`proto/wlr_virtual_pointer_v1.blood`), `zwp_virtual_keyboard_manager_v1` (`proto/virtual_keyboard_v1.blood`), `ext_foreign_toplevel_list_v1`, `ext_image_capture_source_v1`, `ext_image_copy_capture_v1`
-
-## What works
-
-- **Headless compositor (`compositor.blood`):** Advertises 10 core globals (`wl_compositor`, `wl_subcompositor`, `wl_shm`, `xdg_wm_base`, `wl_seat`, `wl_data_device_manager`, `wl_output`, `zwp_text_input_manager_v3`, `wp_viewporter`, `zxdg_decoration_manager_v1`), plus `zwp_linux_dmabuf_v1` v4 whenever a non-empty `DmabufBackend` layer is wired (`DmabufBackend.Disabled` by default, or zero-GPU-dep `DmabufBackend.Linear` using `mmap` + `DMA_BUF_IOCTL_SYNC`).
-- **Focus & input (`seat.blood`):** `PerClientSpoofed` (simultaneous active clients for headless agent sessions) and `SingleActive` (traditional compositor focus), US XKB keymap with Caps/Num/Scroll Lock modifiers, dynamic full-Unicode XKB keymaps up to `0x10ffff` (`xkb_keymap_with_unicode` / `Compositor.set_unicode_keymap`) for direct UTF-8 key taps without touching the clipboard, `zwp_text_input_v3`, implicit pointer grab during drags, popup/subsurface hit-testing, and `axis_source` + `axis_value120` wheel events.
-- **Safe, fast rendering (`shm.blood`):** `pread`-based buffer reads (no `SIGBUS` on truncated unsealed client memfds), 8-wide SIMD blitting, window-local damage rectangles on `WindowDamaged.rects`, and 60 Hz synthetic frame callbacks.
-- **Verified live clients:** `wayland-info`, `foot`, `Alacritty`, `google-chrome-stable`, LibreOffice Calc, GTK4 (`gtk4-demo`), Qt6 (`kcalc`), and `es2gears_wayland` (Mesa EGL dmabuf @ ~62 FPS on AMD `renderD128`).
-
-## Known limitations
-
-- Built-in `DmabufBackend.Linear` supports `DRM_FORMAT_MOD_LINEAR` (`ARGB8888`, `XRGB8888`, `ABGR8888`, `XBGR8888`) via `mmap` + `DMA_BUF_IOCTL_SYNC` (zero GPU C library dependencies; tested on Mesa/AMD `renderD128`). Tiled/compressed GPU modifiers (e.g. NVIDIA) require plugging an external EGL/GLES readback layer into `DmabufBackend` plus `wp_linux_drm_syncobj_v1`. No DRM/KMS output backend yet.
-- Minimal built-in US XKB keymap (`MINIMAL_XKB_KEYMAP`), no server-side repeat timer, no drag-and-drop (`wl_data_device.start_drag` cancels immediately), no touch or tablet input.
-- No `wp_fractional_scale_v1` yet.
-- Linux `x86_64` only (`c/scm_rights.c` targets Linux 64-bit syscalls/ABI).
-
-## Using `bwl` as a Blood dependency
-
-Add `bwl` to your `package.blood` (only requires `libc` via `c/scm_rights.c` — zero `libwayland`, `wlroots`, or GPU libraries):
+Add `bwl` to `package.blood` (links only `libc` via `c/scm_rights.c`, zero `libwayland` or GPU libraries):
 
 ```blood
 deps: [
@@ -57,18 +31,77 @@ deps: [
 ]
 ```
 
-## Development & verification
+Minimal headless compositor loop accepting clients on a dedicated `WAYLAND_DISPLAY` socket:
 
-With Blood `0.0.23` and `clang` on `PATH`:
+```blood
+let poller = std.sys.Poll.open()?
+let c = bwl.Compositor.new(bwl.CompositorConfig {
+    socket_dir: runtime_dir,
+    desktop_protocols: true,
+})?
+defer bwl.Compositor.close(move c, mut poller)
 
-```sh
-blood pkg fetch
-blood check
-blood test
-blood lint
+c.add_world(mut poller, bwl.WorldConfig {
+    id: bwl.DEFAULT_WORLD,
+    kind: .Human,
+    socket_name: "bwl-demo",
+    seat_name: "seat0",
+    focus_policy: .SingleActive,
+    hidden_pacing: .HiddenHuman {},
+    globals: bwl.GlobalScopePolicy.human(),
+    initial_outputs: [bwl.OutputDescriptor { id: 1, name: "HEADLESS-1", width: 1280, height: 800 }],
+})?
+
+let events: Vec<bwl.CompositorEvent> = []
+c.step(mut poller, .Some(16_000_000), now_ms, mut events)?
 ```
 
-Or inside the Nix devShell (provides Blood `0.0.23`, `clang`, `wayland-protocols`, `wlr-protocols`, `wayland-utils`, and `foot`):
+Minimal pure-Blood Wayland client opening a window on any host compositor (`niri`, `weston`, or `bwl`):
+
+```blood
+let poller = std.sys.Poll.open()?
+let win = bwl.WaylandWindow.connect_env(
+    bwl.ClientWindowConfig { title: "hello bwl", app_id: "bwl-demo", width: 640, height: 480 },
+    mut poller,
+    std.sys.Token { raw: 1 },
+)?
+defer bwl.WaylandWindow.close(move win, mut poller)
+```
+
+## Architecture
+
+| Module | Responsibility |
+|---|---|
+| `wire.blood`, `transport.blood`, `object_map.blood` | Wayland binary wire framing (fixed-point, strings, arrays, `SCM_RIGHTS` fds), non-blocking Unix sockets, object ID tables |
+| `codegen.blood`, `gen_main.blood`, `proto_xml.blood` | XML scanner and Blood protocol code generator (enforcing `since` version guards) producing 43 `proto/*.blood` modules |
+| `compositor.blood`, `compositor_*.blood` | Multi-World Wayland compositor (`WorldConfig`, `GlobalScopePolicy`, `desktop_protocols`), client rehoming, per-World XKB keymaps & key repeat (`set_world_keymap`, `set_world_repeat_info`), security contexts, workspaces, foreign toplevels, output management |
+| `seat.blood`, `surface.blood`, `shm.blood`, `dmabuf.blood` | `SingleActive` and `PerClientSpoofed` seats, dynamic Unicode XKB keymaps, `zwp_text_input_v3`, safe `pread` `wl_shm` + 8-wide SIMD blitting, `zwp_linux_dmabuf_v1` + `wp_linux_drm_syncobj_v1` explicit sync |
+| `client.blood`, `client_types.blood` | Pure-Blood `WaylandWindow` client talking directly to host compositors over `wl_shm` |
+| `scm.blood`, `c/scm_rights.c` | Minimal C23 FFI shim confined to `sendmsg`/`recvmsg` `SCM_RIGHTS`, `memfd_create`, and `pread` |
+
+## Generated protocol bindings (43 modules in `proto/`)
+
+- **Core, shell & windowing:** `wayland`, `xdg_shell`, `xdg_decoration_v1`, `xdg_activation_v1`, `xdg_dialog_v1`, `xdg_foreign_v2`, `xdg_output_v1`, `xdg_toplevel_drag_v1`, `xdg_toplevel_tag_v1`, `wlr_layer_shell_v1`, `ext_session_lock_v1`, `ext_workspace_v1`, `ext_foreign_toplevel_list_v1`, `wlr_foreign_toplevel_management_v1`
+- **Surfaces, color & presentation:** `viewporter`, `fractional_scale_v1`, `single_pixel_buffer_v1`, `alpha_modifier_v1`, `ext_background_effect_v1`, `color_management_v1`, `presentation_time`, `tearing_control_v1`, `linux_dmabuf_v1`, `linux_drm_syncobj_v1`
+- **Input, clipboard & seats:** `text_input_v3`, `cursor_shape_v1`, `relative_pointer_v1`, `pointer_constraints_v1`, `pointer_gestures_v1`, `keyboard_shortcuts_inhibit_v1`, `idle_inhibit_v1`, `ext_idle_notify_v1`, `primary_selection_v1`, `ext_data_control_v1`, `wlr_data_control_v1`, `virtual_keyboard_v1`, `wlr_virtual_pointer_v1`
+- **Capture, outputs & isolation:** `wlr_screencopy_v1`, `ext_image_capture_source_v1`, `ext_image_copy_capture_v1`, `wlr_output_management_v1`, `wlr_output_power_management_v1`, `security_context_v1`
+
+## What works
+
+- **Multi-World compositor with scoped globals:** Run isolated Human and Agent Worlds inside one compositor (`WorldConfig` + `GlobalScopePolicy` + `desktop_protocols`), advertise desktop shell protocols selectively per World, isolate sandboxed clients via `wp_security_context_v1`, and rehome clients cleanly between Worlds.
+- **Full keyboard, pointer & gesture input:** `PerClientSpoofed` (simultaneous active clients for headless agent sessions) and `SingleActive` focus policies; per-World custom XKB keymaps (`Compositor.set_world_keymap`) and repeat settings (`Compositor.set_world_repeat_info`); dynamic full-Unicode XKB keymaps up to `0x10ffff` (`xkb_keymap_with_unicode` / `Compositor.set_unicode_keymap`) without touching the clipboard; `zwp_text_input_v3`; pointer constraints, relative pointer, touchpad swipe/pinch/hold gestures, and `axis_source` + `axis_value120` wheel events.
+- **Safe, fast buffers & explicit sync:** `pread`-based `wl_shm` reads (no `SIGBUS` on truncated unsealed client memfds), 8-wide SIMD blitting, window-local damage rectangles (`WindowDamaged.rects`), 60 Hz frame callbacks, `zwp_linux_dmabuf_v1` v4 (`DmabufBackend.Linear` built-in or external GPU backend), and `wp_linux_drm_syncobj_v1` timelines.
+- **Verified live clients:** `wayland-info`, `foot`, `Alacritty`, `google-chrome-stable`, LibreOffice Calc, GTK4 (`gtk4-demo`), Qt6 (`kcalc`), `wlr-randr`, `lswt`, `wlrctl`, `wl-paste`, `wlopm`, and `es2gears_wayland` (Mesa EGL dmabuf @ ~62 FPS on AMD `renderD128`).
+
+## Known limitations
+
+- Built-in `DmabufBackend.Linear` supports `DRM_FORMAT_MOD_LINEAR` (`ARGB8888`, `XRGB8888`, `ABGR8888`, `XBGR8888`) via `mmap` + `DMA_BUF_IOCTL_SYNC` (zero GPU C library dependencies). Tiled/compressed GPU modifiers require plugging an external Vulkan/EGL readback layer into `DmabufBackend`.
+- No server-side key repeat timer (compositor owners drive key repeat), no touch or tablet input yet.
+- Linux `x86_64` only (`c/scm_rights.c` targets Linux 64-bit syscalls/ABI).
+
+## Development & verification
+
+With Blood `0.0.24` and `clang` on `PATH`, or via the Nix devShell (which provides Blood `0.0.24`, `clang`, `wayland-protocols`, `wlr-protocols`, `wayland-utils`, and `foot`):
 
 ```sh
 nix develop --accept-flake-config -c blood pkg fetch
@@ -88,7 +121,7 @@ BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c bash -e
 
 ## Contributing
 
-Pull requests are welcome — especially for `DmabufBackend` GPU/EGL readback (NVIDIA/tiled modifiers + `wp_linux_drm_syncobj_v1`), DRM/KMS output support, `wp_fractional_scale_v1`, additional Wayland protocols, and non-`x86_64` Linux/BSD ports. Run `blood check`, `blood test`, scrubbed native tests, and `blood lint` before opening a PR.
+Pull requests are welcome — especially for touch/tablet protocols, GPU readback layers, and non-`x86_64` Linux/BSD ports. Run `blood check`, `blood test`, scrubbed native tests, and `blood lint` before opening a PR.
 
 ## License
 
