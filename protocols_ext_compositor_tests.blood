@@ -25,6 +25,7 @@ priv const D_LAYERS: u32 = 118
 priv const D_LOCKS: u32 = 119
 priv const D_COLOR: u32 = 124
 priv const D_BACKGROUND: u32 = 123
+priv const D_TAGS: u32 = 125
 
 priv const BUTTON: u32 = 272
 
@@ -2848,6 +2849,8 @@ xdg_activation_token_v1 1 s
 xdg_activation_token_v1 2 o:wl_surface
 xdg_activation_token_v1 3? -
 xdg_activation_token_v1 4 -
+xdg_toplevel_tag_manager_v1 1 o:xdg_toplevel s
+xdg_toplevel_tag_manager_v1 2 o:xdg_toplevel s
 xdg_toplevel_drag_manager_v1 1 n:xdg_toplevel_drag_v1 q:wl_data_source
 xdg_toplevel_drag_v1 0? -
 xdg_toplevel_drag_v1 1? o:xdg_toplevel i i
@@ -3208,7 +3211,7 @@ test "desktop fuzz: no request to any desktop object, however wrong, ends more t
             let d = c.desktop
             assert c.server.client_count() == 1 && c.recs.is_empty() && c.slots.is_empty() && c.buffers.is_empty() && c.sources.is_empty() && c.held.is_empty()
             assert c.commits.pending.is_empty() && c.regions.is_empty() && c.cursors.is_empty() && c.popup_grabs.is_empty() && c.grabs.is_empty()
-            assert d.token_objects.is_empty() && d.timelines.is_empty() && d.dead_timelines.is_empty() && d.syncs.is_empty() && d.objects.is_empty() && c.sync_watches.is_empty()
+            assert d.token_objects.is_empty() && d.timelines.is_empty() && d.dead_timelines.is_empty() && d.syncs.is_empty() && d.objects.is_empty() && d.toplevel_tags.is_empty() && c.sync_watches.is_empty()
             // What is left is the witness's.
             assert !c.outputs.any({ o => o.client.raw != 1 }) && !c.pools.values_view().any({ owner => owner.raw != 1 })
             assert c.params.is_empty() && c.positioners.is_empty() && c.zombies.is_empty()
@@ -3953,5 +3956,227 @@ test "color management: hundreds of output and preferred images share a single 4
         assert c.desktop.colors.snapshots.len() == 2 && !c.desktop.colors.snapshots.any({ s => s.desc.identity == identity })
         c.apply_output_change(HUMAN, .Removed { id: 1 })?
         assert c.desktop.colors.snapshots.len() == 1
+    }
+}
+
+test "toplevel tag bindings match the pinned staging protocol" {
+    provide { std.sys.Host } {
+        assert_fresh("BWL_WAYLAND_PROTOCOLS_DIR", "/staging/xdg-toplevel-tag/xdg-toplevel-tag-v1.xml", "xdg_toplevel_tag_v1")?
+    }
+}
+
+priv fn peer_tag(p: TestPeer, toplevel: u32, tag: str) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w => try bwl.proto.xdg_toplevel_tag_v1.encode_xdg_toplevel_tag_manager_v1_set_toplevel_tag(mut w, D_TAGS, toplevel, tag) }?
+}
+
+priv fn peer_describe(p: TestPeer, toplevel: u32, text: str) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w => try bwl.proto.xdg_toplevel_tag_v1.encode_xdg_toplevel_tag_manager_v1_set_toplevel_description(mut w, D_TAGS, toplevel, text) }?
+}
+
+/// Takes the tag events out of what was seen.
+priv fn tag_events(mut seen: Vec<CompositorEvent>) -> Vec<CompositorEvent> {
+    let found = seen.filter({ e => e is .WindowTagChanged { .. } })
+    seen.clear()
+    found
+}
+
+/// Whether the snapshot of a window has exactly this tag and description.
+priv fn is_tagged(c: Compositor, surface: SurfaceId, tag: Option<str>, description: Option<str>) -> bool {
+    c.window_snapshot(surface) is .Some(w) && w.toplevel_tag == tag && w.toplevel_description == description
+}
+
+@timeout(ms: 60000)
+test "desktop: a toplevel's tag and description are set, updated and cleared apart, and told of only when they change" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("tag")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        for name in ["human", "a", "b", "desk"] {
+            let p = join_desktop(mut c, mut poller, short_dir_join(dir, name), mut seen)?
+            defer peer_close(mut p)
+            assert live_globals(p)?.contains((DESKTOP_GLOBAL_BASE + 25, "xdg_toplevel_tag_manager_v1", 1))
+            // The protocol wants the tag before the first commit with content.
+            let early = peer_toplevel(p, 50, "early")?
+            peer_tag(p, early.toplevel, "settings")?
+            peer_turn(mut c, mut poller, mut seen)?
+            let other = last_window(c)
+            assert tag_events(mut seen) == [.WindowTagChanged { surface: other, tag: .Some("settings"), description: .None }]
+            assert is_tagged(c, other, .Some("settings"), .None) && c.window_snapshot(other) is .Some(w) && !w.mapped
+
+            let win = map_window(mut c, mut poller, mut p, mut seen)?
+            let surface = last_window(c)
+            assert surface != other && is_tagged(c, surface, .None, .None) && tag_events(mut seen).is_empty()
+            // Clearing what is not there is no change.
+            peer_tag(p, win.toplevel, "")?
+            peer_describe(p, win.toplevel, "")?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert tag_events(mut seen).is_empty()
+            peer_tag(p, win.toplevel, "main window")?
+            peer_describe(p, win.toplevel, "Okno główne")?
+            peer_describe(p, win.toplevel, "Okno główne")?
+            peer_tag(p, win.toplevel, "composer")?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert tag_events(mut seen) == [
+                .WindowTagChanged { surface, tag: .Some("main window"), description: .None },
+                .WindowTagChanged { surface, tag: .Some("main window"), description: .Some("Okno główne") },
+                .WindowTagChanged { surface, tag: .Some("composer"), description: .Some("Okno główne") },
+            ]
+            assert is_tagged(c, surface, .Some("composer"), .Some("Okno główne")) && is_tagged(c, other, .Some("settings"), .None)
+            peer_tag(p, win.toplevel, "")?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert tag_events(mut seen) == [.WindowTagChanged { surface, tag: .None, description: .Some("Okno główne") }]
+            assert is_tagged(c, surface, .None, .Some("Okno główne"))
+            // The manager has no other effects when it goes.
+            peer_send(p) { mut w => try bwl.proto.xdg_toplevel_tag_v1.encode_xdg_toplevel_tag_manager_v1_destroy(mut w, D_TAGS) }?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert tag_events(mut seen).is_empty() && is_tagged(c, surface, .None, .Some("Okno główne")) && still_open(mut p)?
+            bind_as(p, DESKTOP_GLOBAL_BASE + 25, "xdg_toplevel_tag_manager_v1", 1, D_TAGS)?
+            peer_describe(p, win.toplevel, "")?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert tag_events(mut seen) == [.WindowTagChanged { surface, tag: .None, description: .None }]
+            assert is_tagged(c, surface, .None, .None) && c.desktop.toplevel_tags.len() == 1 && still_open(mut p)?
+            peer_close(mut p)
+            peer_turn(mut c, mut poller, mut seen)?
+            assert c.desktop.toplevel_tags.is_empty() && tag_events(mut seen).is_empty()
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "desktop: a tag or description keeps at most 256 bytes and never half a character" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("tag")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        let win = map_window(mut c, mut poller, mut p, mut seen)?
+        let surface = last_window(c)
+        let full = std.text.join(Vec.filled<str>(256, "x"), "")
+        // The 256th byte is the first of a two-byte character.
+        let odd = std.text.join(Vec.filled<str>(255, "x"), "")
+        peer_tag(p, win.toplevel, full)?
+        peer_describe(p, win.toplevel, "${odd}żółć")?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert is_tagged(c, surface, .Some(full.clone()), .Some(odd.clone()))
+        seen.clear()
+        // What differs only in the part cut off is no change.
+        peer_tag(p, win.toplevel, "${full}y")?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert tag_events(mut seen).is_empty() && is_tagged(c, surface, .Some(full.clone()), .Some(odd.clone())) && still_open(mut p)?
+    }
+}
+
+@timeout(ms: 60000)
+test "desktop: a tag and description go with an unmapped window, a destroyed role and a lost client" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("tag")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        let win = map_window(mut c, mut poller, mut p, mut seen)?
+        let surface = last_window(c)
+        peer_tag(p, win.toplevel, "main")?
+        peer_describe(p, win.toplevel, "Main")?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert is_tagged(c, surface, .Some("main"), .Some("Main"))
+        seen.clear()
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_surface_attach(mut w, win.surface, .None, 0, 0)?
+                bwl.proto.wayland.encode_wl_surface_commit(mut w, win.surface)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert seen == [
+            .WindowUnmapped { surface, client: ClientId { raw: 1 } }, .WindowTagChanged { surface, tag: .None, description: .None },
+        ]
+        assert is_tagged(c, surface, .None, .None) && c.desktop.toplevel_tags.is_empty()
+
+        // A toplevel of the same wl_surface starts without them, and takes its own.
+        peer_tag(p, win.toplevel, "again")?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert is_tagged(c, surface, .Some("again"), .None)
+        seen.clear()
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.xdg_shell.encode_xdg_toplevel_destroy(mut w, win.toplevel)?
+                bwl.proto.xdg_shell.encode_xdg_surface_get_toplevel(mut w, win.xdg, 42)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        let fresh = id_of(c, 1, win.surface)
+        assert fresh != surface && c.window_snapshot(surface).is_none() && is_tagged(c, fresh, .None, .None)
+        assert c.desktop.toplevel_tags.is_empty() && tag_events(mut seen).is_empty()
+        peer_tag(p, 42, "second")?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert tag_events(mut seen) == [.WindowTagChanged { surface: fresh, tag: .Some("second"), description: .None }] && still_open(mut p)?
+        peer_close(mut p)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.desktop.toplevel_tags.is_empty() && c.slots.is_empty() && tag_events(mut seen).is_empty()
+    }
+}
+
+@timeout(ms: 60000)
+test "desktop: a tag or description for a destroyed toplevel, or for what is none, ends only its client" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("tag")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let witness = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut witness)
+        let kept = map_window(mut c, mut poller, mut witness, mut seen)?
+        let surface = last_window(c)
+        peer_tag(witness, kept.toplevel, "kept")?
+        peer_turn(mut c, mut poller, mut seen)?
+        // The toplevel once it is destroyed, its wl_surface and xdg_surface, and an object nobody made.
+        for named in [22u32, 20, 21, 999] {
+            for describes in [false, true] {
+                let p = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+                defer peer_close(mut p)
+                let win = map_window(mut c, mut poller, mut p, mut seen)?
+                peer_tag(p, win.toplevel, "before")?
+                if named == win.toplevel {
+                    peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_toplevel_destroy(mut w, win.toplevel) }?
+                }
+                peer_turn(mut c, mut poller, mut seen)?
+                assert still_open(mut p)?
+                seen.clear()
+                if describes { peer_describe(p, named, "late")? } else { peer_tag(p, named, "late")? }
+                peer_turn(mut c, mut poller, mut seen)?
+                assert_ended(mut p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_OBJECT)?
+                assert tag_events(mut seen).is_empty() && c.desktop.toplevel_tags.len() == 1
+            }
+        }
+        assert is_tagged(c, surface, .Some("kept"), .None) && still_open(mut witness)?
     }
 }

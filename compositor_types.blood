@@ -51,6 +51,10 @@ pub struct WindowSnapshot {
     pub pid: i32
     pub app_id: str
     pub title: str
+    /// What the client calls the toplevel's purpose with `xdg-toplevel-tag-v1`: untranslated, for rules to match.
+    pub toplevel_tag: Option<str> = .None
+    /// The same for people to read, translated.
+    pub toplevel_description: Option<str> = .None
     pub parent: Option<SurfaceId>
     pub width: u32
     pub height: u32
@@ -71,6 +75,9 @@ pub enum CompositorEvent {
     WindowUnmapped { surface: SurfaceId, client: ClientId }
     WindowTitleChanged { surface: SurfaceId, title: str }
     WindowAppIdChanged { surface: SurfaceId, app_id: str }
+    /// Both values as they are now. An unmapped window loses them, which is told after its `WindowUnmapped`; one that
+    /// is gone for good is not told of.
+    WindowTagChanged { surface: SurfaceId, tag: Option<str>, description: Option<str> }
     WindowDamaged { surface: SurfaceId, damage_seq: u64, rects: Vec<Rect> }
     /// Pass-through poll event for external fds/wakers registered on the shared `std.sys.Poller`.
     External { event: std.sys.PollEvent }

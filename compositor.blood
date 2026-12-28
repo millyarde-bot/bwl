@@ -86,6 +86,9 @@ priv const KEY_REPEAT_DELAY_MS: i32 = 600
 /// Pixel limit of one capture, as [[ShmStore.composite_layers]] has it.
 priv const MAX_CANVAS_PIXELS: u64 = MAX_CANVAS_BYTES / 4
 
+/// Most bytes kept of a toplevel's tag, and of its description. The rest is cut off at a character.
+priv const MAX_TOPLEVEL_TAG_BYTES: u64 = 256
+
 /// A protocol violation: the arguments of `wl_display.error`.
 @derive(std.Eq, std.Show)
 priv struct Fault {
@@ -147,6 +150,13 @@ priv struct SurfaceObjects {
     /// The scales the surface was last told, the one of `fractional` in 120ths, or `0` each before that.
     told_fraction: u32 = 0
     told_scale: i32 = 0
+}
+
+/// What xdg-toplevel-tag-v1 says of a toplevel.
+@derive(std.Eq)
+priv struct ToplevelTags {
+    tag: Option<str> = .None
+    description: Option<str> = .None
 }
 
 /// An output of a World and the registry name of its global.
@@ -408,6 +418,7 @@ priv enum Request {
     Activation(bwl.proto.xdg_activation_v1.XdgActivationV1Request)
     ActivationToken(bwl.proto.xdg_activation_v1.XdgActivationTokenV1Request)
     ToplevelDragManager(bwl.proto.xdg_toplevel_drag_v1.XdgToplevelDragManagerV1Request)
+    ToplevelTagManager(bwl.proto.xdg_toplevel_tag_v1.XdgToplevelTagManagerV1Request)
     ToplevelDrag(bwl.proto.xdg_toplevel_drag_v1.XdgToplevelDragV1Request)
     IdleInhibitManager(bwl.proto.idle_inhibit_v1.ZwpIdleInhibitManagerV1Request)
     IdleInhibitor(bwl.proto.idle_inhibit_v1.ZwpIdleInhibitorV1Request)
@@ -1600,6 +1611,7 @@ pub fn Compositor.window_snapshot(c: Compositor, surface: SurfaceId) -> Option<W
         .Some(conn) => conn.pid
         .None => 0
     }
+    let tags = c.toplevel_tags_of(surface)
     .Some(WindowSnapshot {
         surface_id: surface,
         client_id: rec.client,
@@ -1607,6 +1619,8 @@ pub fn Compositor.window_snapshot(c: Compositor, surface: SurfaceId) -> Option<W
         pid,
         app_id: toplevel.app_id.clone(),
         title: toplevel.title.clone(),
+        toplevel_tag: tags.tag.clone(),
+        toplevel_description: tags.description.clone(),
         parent: toplevel.parent,
         width,
         height,
@@ -2353,6 +2367,8 @@ priv fn decode_request(interface: str, opcode: u16, mut r: WireReader, data: [u8
             (bwl.proto.xdg_activation_v1.decode_xdg_activation_token_v1_request(opcode, mut r, data, fds)?).map { move q => Request.ActivationToken(q) }
         "xdg_toplevel_drag_manager_v1" =>
             (bwl.proto.xdg_toplevel_drag_v1.decode_xdg_toplevel_drag_manager_v1_request(opcode, mut r, data, fds)?).map { move q => Request.ToplevelDragManager(q) }
+        "xdg_toplevel_tag_manager_v1" =>
+            (bwl.proto.xdg_toplevel_tag_v1.decode_xdg_toplevel_tag_manager_v1_request(opcode, mut r, data, fds)?).map { move q => Request.ToplevelTagManager(q) }
         "xdg_toplevel_drag_v1" =>
             (bwl.proto.xdg_toplevel_drag_v1.decode_xdg_toplevel_drag_v1_request(opcode, mut r, data, fds)?).map { move q => Request.ToplevelDrag(q) }
         "zwp_idle_inhibit_manager_v1" =>
@@ -2525,6 +2541,7 @@ priv fn Compositor.handle_message(mut c: Compositor, mut poller: std.sys.Poller,
         .ActivationToken(q) => c.on_activation_token(at, q)?
         .ToplevelDragManager(q) => c.on_toplevel_drag_manager(at, q)?
         .ToplevelDrag(q) => c.on_toplevel_drag(at, q)?
+        .ToplevelTagManager(q) => c.on_toplevel_tag_manager(at, q, mut out)?
         .IdleInhibitManager(q) => c.on_idle_inhibit_manager(at, q)?
         .IdleInhibitor(.Destroy) => {
             c.desktop.idle_inhibitors.retain({ i => !i.of.is(at) })
@@ -2617,6 +2634,15 @@ priv fn Compositor.surface_arg(c: Compositor, client: ClientId, id: u32) -> Surf
     let slot = c.tag_of(client, id, bwl.proto.wayland.WL_SURFACE_INTERFACE)?
     match c.rec_of_slot(slot) {
         .Some(rec) => rec
+        .None => fail bad_object(id)
+    }
+}
+
+/// The window behind the `xdg_toplevel` an argument names.
+priv fn Compositor.toplevel_arg(c: Compositor, client: ClientId, id: u32) -> SurfaceId fails { Fault } {
+    let slot = c.tag_of(client, id, bwl.proto.xdg_shell.XDG_TOPLEVEL_INTERFACE)?
+    match c.rec_of_slot(slot) {
+        .Some(rec) => rec.surface
         .None => fail bad_object(id)
     }
 }
@@ -3266,6 +3292,10 @@ priv fn Compositor.after_commit(mut c: Compositor, surface: SurfaceId, move outc
             out.push(.WindowUnmapped { surface, client: rec.client })
             c.refocus(rec)
         }
+        // They go with the title and the app ID, but the surface may be mapped again.
+        if c.desktop.toplevel_tags.remove(surface.raw).is_some() {
+            out.push(.WindowTagChanged { surface, tag: .None, description: .None })
+        }
     }
     if outcome.damaged {
         c.damage_window(surface, mut out)
@@ -3888,6 +3918,7 @@ priv fn Compositor.retire_surface(mut c: Compositor, surface: SurfaceId, mut out
     c.recs.remove(surface.raw)
     c.frame_times.remove(surface.raw)
     c.drawn.remove(surface.raw)
+    c.desktop.toplevel_tags.remove(surface.raw)
     c.drop_dead_grabs()
     c.release_buffers(released)
     c.release_points(surface, points)
@@ -4261,13 +4292,7 @@ priv fn Compositor.on_toplevel(mut c: Compositor, at: Target, q: bwl.proto.xdg_s
         }
         .SetParent(parent) => {
             let above: Option<SurfaceId> = match parent {
-                .Some(id) => {
-                    let slot = c.tag_of(at.client, id, bwl.proto.xdg_shell.XDG_TOPLEVEL_INTERFACE)?
-                    match c.rec_of_slot(slot) {
-                        .Some(other) => .Some(other.surface)
-                        .None => fail bad_object(id)
-                    }
-                }
+                .Some(id) => .Some(c.toplevel_arg(at.client, id)?)
                 .None => .None
             }
             if (try c.surfaces.toplevel_set_parent(surface, above)).is_err() {
@@ -4911,7 +4936,7 @@ priv fn Compositor.forget_client(mut c: Compositor, mut poller: std.sys.Poller, 
 
 // The desktop protocols of `CompositorConfig.desktop_protocols`.
 
-priv const DESKTOP_GLOBAL_COUNT: u32 = 25
+priv const DESKTOP_GLOBAL_COUNT: u32 = 26
 
 /// `CLOCK_MONOTONIC`, the clock of the timestamps clients get.
 priv const CLOCK_MONOTONIC: u32 = 1
@@ -5097,6 +5122,8 @@ priv struct DesktopState {
     syncs: Map<u64, SurfaceSyncState>
     /// By slot too. Only surfaces with something to say are here.
     objects: Map<u64, SurfaceObjects>
+    /// By `SurfaceId`. Only toplevels with a tag or a description are here.
+    toplevel_tags: Map<u64, ToplevelTags>
     layers: Vec<LayerRec>
     /// What layer surfaces left of each output, by registry name, as last reported.
     usable: Map<u32, Rect>
@@ -5126,7 +5153,7 @@ priv fn DesktopState.new() -> DesktopState {
     DesktopState {
         captures: Map.new(), sessions: Map.new(), cursor_sessions: Map.new(),
         events: [], clock_ms: 0, started: false, tokens: ActivationTokenStore {}, token_count: 0, token_objects: [],
-        timelines: [], next_timeline: 1, dead_timelines: [], syncs: Map.new(), objects: Map.new(), layers: [], usable: Map.new(),
+        timelines: [], next_timeline: 1, dead_timelines: [], syncs: Map.new(), objects: Map.new(), toplevel_tags: Map.new(), layers: [], usable: Map.new(),
         orphan_popups: Map.new(), locks: [], lock_surfaces: [], constraints: [], relative_pointers: [], shortcuts: [],
         idle_inhibitors: [], idles: [], xdg_outputs: [], feedback: PresentationFeedbackQueue {}, asked: Map.new(),
         awaited: Map.new(), primary_devices: [], control_devices: [], drags: [], toplevel_drags: [], keyboards: [],
@@ -5162,6 +5189,7 @@ priv fn desktop_global_at(name: u32) -> Option<(str, u32, GlobalClass)> {
         22 => .Some((bwl.proto.ext_image_copy_capture_v1.EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_INTERFACE, 1, .ImageCopyCapture))
         24 => .Some((bwl.proto.color_management_v1.WP_COLOR_MANAGER_V1_INTERFACE, 1, .Core))
         23 => .Some((bwl.proto.ext_background_effect_v1.EXT_BACKGROUND_EFFECT_MANAGER_V1_INTERFACE, 1, .Core))
+        25 => .Some((bwl.proto.xdg_toplevel_tag_v1.XDG_TOPLEVEL_TAG_MANAGER_V1_INTERFACE, 1, .XdgShell))
         _ => .None
     }
 }
@@ -5627,6 +5655,41 @@ priv fn Compositor.present_on_timer(mut c: Compositor, rec: SurfaceRec) needs { 
     }
     c.present_commit(rec.surface, seq, result)
     c.frame_times.insert(rec.surface.raw, c.now_ms)
+}
+
+priv fn Compositor.toplevel_tags_of(c: Compositor, surface: SurfaceId) -> ToplevelTags {
+    c.desktop.toplevel_tags.lookup(surface.raw) ?? ToplevelTags {}
+}
+
+priv fn Compositor.on_toplevel_tag_manager(mut c: Compositor, at: Target, q: bwl.proto.xdg_toplevel_tag_v1.XdgToplevelTagManagerV1Request, mut out: Vec<CompositorEvent>)
+    fails { Fault } {
+    match q {
+        .Destroy => c.drop_object(at)
+        .SetToplevelTag { toplevel, tag } => {
+            let surface = c.toplevel_arg(at.client, toplevel)?
+            c.set_toplevel_tags(surface, ToplevelTags { tag: toplevel_text(tag), ..c.toplevel_tags_of(surface) }, mut out)
+        }
+        .SetToplevelDescription { toplevel, description } => {
+            let surface = c.toplevel_arg(at.client, toplevel)?
+            c.set_toplevel_tags(surface, ToplevelTags { description: toplevel_text(description), ..c.toplevel_tags_of(surface) }, mut out)
+        }
+    }
+}
+
+priv fn Compositor.set_toplevel_tags(mut c: Compositor, surface: SurfaceId, move tags: ToplevelTags, mut out: Vec<CompositorEvent>) {
+    if tags == c.toplevel_tags_of(surface) { return }
+    out.push(.WindowTagChanged { surface, tag: tags.tag.clone(), description: tags.description.clone() })
+    if tags.tag.is_none() && tags.description.is_none() {
+        let _ = c.desktop.toplevel_tags.remove(surface.raw)
+    } else {
+        c.desktop.toplevel_tags.insert(surface.raw, move tags)
+    }
+}
+
+/// What is kept of a tag or description: nothing of an empty one, and at most [[MAX_TOPLEVEL_TAG_BYTES]].
+priv fn toplevel_text(text: str) -> Option<str> {
+    if text.is_empty() { return .None }
+    .Some(text[..text.floor_char_boundary(MAX_TOPLEVEL_TAG_BYTES)].clone())
 }
 
 // What extends one wl_surface.
