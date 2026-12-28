@@ -24,6 +24,16 @@ pub enum ExtIdleNotifierV1Request {
     GetInputIdleNotification { id: u32, timeout: u32, seat: u32 }
 }
 
+/// Version of `ext_idle_notifier_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_idle_notifier_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_IDLE_NOTIFIER_V1_REQ_DESTROY => .Some(1u32)
+        EXT_IDLE_NOTIFIER_V1_REQ_GET_IDLE_NOTIFICATION => .Some(1u32)
+        EXT_IDLE_NOTIFIER_V1_REQ_GET_INPUT_IDLE_NOTIFICATION => .Some(2u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `ext_idle_notifier_v1` request; `.None` means an unknown opcode.
 pub fn decode_ext_idle_notifier_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ExtIdleNotifierV1Request> fails { bwl.WireError } {
     match opcode {
@@ -91,6 +101,14 @@ pub const EXT_IDLE_NOTIFICATION_V1_EVT_RESUMED: u16 = 1u16
 pub enum ExtIdleNotificationV1Request {
     /// `destroy`, destructor.
     Destroy
+}
+
+/// Version of `ext_idle_notification_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_idle_notification_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_IDLE_NOTIFICATION_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `ext_idle_notification_v1` request; `.None` means an unknown opcode.

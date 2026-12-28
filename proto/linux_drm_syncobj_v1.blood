@@ -29,6 +29,16 @@ pub enum WpLinuxDrmSyncobjManagerV1Request {
     ImportTimeline { id: u32, fd: i32 }
 }
 
+/// Version of `wp_linux_drm_syncobj_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wp_linux_drm_syncobj_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_REQ_GET_SURFACE => .Some(1u32)
+        WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_REQ_IMPORT_TIMELINE => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `wp_linux_drm_syncobj_manager_v1` request; `.None` means an unknown opcode.
 pub fn decode_wp_linux_drm_syncobj_manager_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<WpLinuxDrmSyncobjManagerV1Request> fails { bwl.WireError } {
     match opcode {
@@ -89,6 +99,14 @@ pub enum WpLinuxDrmSyncobjTimelineV1Request {
     Destroy
 }
 
+/// Version of `wp_linux_drm_syncobj_timeline_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wp_linux_drm_syncobj_timeline_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `wp_linux_drm_syncobj_timeline_v1` request; `.None` means an unknown opcode.
 pub fn decode_wp_linux_drm_syncobj_timeline_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<WpLinuxDrmSyncobjTimelineV1Request> fails { bwl.WireError } {
     match opcode {
@@ -140,6 +158,16 @@ pub enum WpLinuxDrmSyncobjSurfaceV1Request {
     SetAcquirePoint { timeline: u32, point_hi: u32, point_lo: u32 }
     /// `set_release_point`.
     SetReleasePoint { timeline: u32, point_hi: u32, point_lo: u32 }
+}
+
+/// Version of `wp_linux_drm_syncobj_surface_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wp_linux_drm_syncobj_surface_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_REQ_DESTROY => .Some(1u32)
+        WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_REQ_SET_ACQUIRE_POINT => .Some(1u32)
+        WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_REQ_SET_RELEASE_POINT => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `wp_linux_drm_syncobj_surface_v1` request; `.None` means an unknown opcode.

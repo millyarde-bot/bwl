@@ -161,6 +161,24 @@ pub enum ZwpTextInputV3Request {
     HideInputPanel
 }
 
+/// Version of `zwp_text_input_v3` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_text_input_v3_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_TEXT_INPUT_V3_REQ_DESTROY => .Some(1u32)
+        ZWP_TEXT_INPUT_V3_REQ_ENABLE => .Some(1u32)
+        ZWP_TEXT_INPUT_V3_REQ_DISABLE => .Some(1u32)
+        ZWP_TEXT_INPUT_V3_REQ_SET_SURROUNDING_TEXT => .Some(1u32)
+        ZWP_TEXT_INPUT_V3_REQ_SET_TEXT_CHANGE_CAUSE => .Some(1u32)
+        ZWP_TEXT_INPUT_V3_REQ_SET_CONTENT_TYPE => .Some(1u32)
+        ZWP_TEXT_INPUT_V3_REQ_SET_CURSOR_RECTANGLE => .Some(1u32)
+        ZWP_TEXT_INPUT_V3_REQ_COMMIT => .Some(1u32)
+        ZWP_TEXT_INPUT_V3_REQ_SET_AVAILABLE_ACTIONS => .Some(2u32)
+        ZWP_TEXT_INPUT_V3_REQ_SHOW_INPUT_PANEL => .Some(2u32)
+        ZWP_TEXT_INPUT_V3_REQ_HIDE_INPUT_PANEL => .Some(2u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `zwp_text_input_v3` request; `.None` means an unknown opcode.
 pub fn decode_zwp_text_input_v3_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ZwpTextInputV3Request> fails { bwl.WireError } {
     match opcode {
@@ -467,6 +485,15 @@ pub enum ZwpTextInputManagerV3Request {
     Destroy
     /// `get_text_input`.
     GetTextInput { id: u32, seat: u32 }
+}
+
+/// Version of `zwp_text_input_manager_v3` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_text_input_manager_v3_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_TEXT_INPUT_MANAGER_V3_REQ_DESTROY => .Some(1u32)
+        ZWP_TEXT_INPUT_MANAGER_V3_REQ_GET_TEXT_INPUT => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `zwp_text_input_manager_v3` request; `.None` means an unknown opcode.

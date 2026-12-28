@@ -16,6 +16,14 @@ pub enum ExtImageCaptureSourceV1Request {
     Destroy
 }
 
+/// Version of `ext_image_capture_source_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_image_capture_source_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_IMAGE_CAPTURE_SOURCE_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `ext_image_capture_source_v1` request; `.None` means an unknown opcode.
 pub fn decode_ext_image_capture_source_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ExtImageCaptureSourceV1Request> fails { bwl.WireError } {
     match opcode {
@@ -50,6 +58,15 @@ pub enum ExtOutputImageCaptureSourceManagerV1Request {
     CreateSource { source: u32, output: u32 }
     /// `destroy`, destructor.
     Destroy
+}
+
+/// Version of `ext_output_image_capture_source_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_output_image_capture_source_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_REQ_CREATE_SOURCE => .Some(1u32)
+        EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `ext_output_image_capture_source_manager_v1` request; `.None` means an unknown opcode.
@@ -100,6 +117,15 @@ pub enum ExtForeignToplevelImageCaptureSourceManagerV1Request {
     CreateSource { source: u32, toplevel_handle: u32 }
     /// `destroy`, destructor.
     Destroy
+}
+
+/// Version of `ext_foreign_toplevel_image_capture_source_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_foreign_toplevel_image_capture_source_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1_REQ_CREATE_SOURCE => .Some(1u32)
+        EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `ext_foreign_toplevel_image_capture_source_manager_v1` request; `.None` means an unknown opcode.

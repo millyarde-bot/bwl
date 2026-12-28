@@ -20,6 +20,15 @@ pub enum ZwpIdleInhibitManagerV1Request {
     CreateInhibitor { id: u32, surface: u32 }
 }
 
+/// Version of `zwp_idle_inhibit_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_idle_inhibit_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_IDLE_INHIBIT_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        ZWP_IDLE_INHIBIT_MANAGER_V1_REQ_CREATE_INHIBITOR => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `zwp_idle_inhibit_manager_v1` request; `.None` means an unknown opcode.
 pub fn decode_zwp_idle_inhibit_manager_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ZwpIdleInhibitManagerV1Request> fails { bwl.WireError } {
     match opcode {
@@ -64,6 +73,14 @@ pub const ZWP_IDLE_INHIBITOR_V1_REQ_DESTROY: u16 = 0u16
 pub enum ZwpIdleInhibitorV1Request {
     /// `destroy`, destructor.
     Destroy
+}
+
+/// Version of `zwp_idle_inhibitor_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_idle_inhibitor_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_IDLE_INHIBITOR_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `zwp_idle_inhibitor_v1` request; `.None` means an unknown opcode.

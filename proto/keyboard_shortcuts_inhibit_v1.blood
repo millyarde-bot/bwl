@@ -23,6 +23,15 @@ pub enum ZwpKeyboardShortcutsInhibitManagerV1Request {
     InhibitShortcuts { id: u32, surface: u32, seat: u32 }
 }
 
+/// Version of `zwp_keyboard_shortcuts_inhibit_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_keyboard_shortcuts_inhibit_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_REQ_INHIBIT_SHORTCUTS => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `zwp_keyboard_shortcuts_inhibit_manager_v1` request; `.None` means an unknown opcode.
 pub fn decode_zwp_keyboard_shortcuts_inhibit_manager_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ZwpKeyboardShortcutsInhibitManagerV1Request> fails { bwl.WireError } {
     match opcode {
@@ -74,6 +83,14 @@ pub const ZWP_KEYBOARD_SHORTCUTS_INHIBITOR_V1_EVT_INACTIVE: u16 = 1u16
 pub enum ZwpKeyboardShortcutsInhibitorV1Request {
     /// `destroy`, destructor.
     Destroy
+}
+
+/// Version of `zwp_keyboard_shortcuts_inhibitor_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_keyboard_shortcuts_inhibitor_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_KEYBOARD_SHORTCUTS_INHIBITOR_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `zwp_keyboard_shortcuts_inhibitor_v1` request; `.None` means an unknown opcode.

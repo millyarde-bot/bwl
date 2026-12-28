@@ -33,6 +33,17 @@ pub enum ZwpVirtualKeyboardV1Request {
     Destroy
 }
 
+/// Version of `zwp_virtual_keyboard_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_virtual_keyboard_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_VIRTUAL_KEYBOARD_V1_REQ_KEYMAP => .Some(1u32)
+        ZWP_VIRTUAL_KEYBOARD_V1_REQ_KEY => .Some(1u32)
+        ZWP_VIRTUAL_KEYBOARD_V1_REQ_MODIFIERS => .Some(1u32)
+        ZWP_VIRTUAL_KEYBOARD_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `zwp_virtual_keyboard_v1` request; `.None` means an unknown opcode.
 pub fn decode_zwp_virtual_keyboard_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ZwpVirtualKeyboardV1Request> fails { bwl.WireError } {
     match opcode {
@@ -116,6 +127,14 @@ pub const ZWP_VIRTUAL_KEYBOARD_MANAGER_V1_ERROR_UNAUTHORIZED: u32 = 0u32
 pub enum ZwpVirtualKeyboardManagerV1Request {
     /// `create_virtual_keyboard`.
     CreateVirtualKeyboard { seat: u32, id: u32 }
+}
+
+/// Version of `zwp_virtual_keyboard_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_virtual_keyboard_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_VIRTUAL_KEYBOARD_MANAGER_V1_REQ_CREATE_VIRTUAL_KEYBOARD => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `zwp_virtual_keyboard_manager_v1` request; `.None` means an unknown opcode.

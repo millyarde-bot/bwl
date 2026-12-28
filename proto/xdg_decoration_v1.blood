@@ -20,6 +20,15 @@ pub enum ZxdgDecorationManagerV1Request {
     GetToplevelDecoration { id: u32, toplevel: u32 }
 }
 
+/// Version of `zxdg_decoration_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zxdg_decoration_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZXDG_DECORATION_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        ZXDG_DECORATION_MANAGER_V1_REQ_GET_TOPLEVEL_DECORATION => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `zxdg_decoration_manager_v1` request; `.None` means an unknown opcode.
 pub fn decode_zxdg_decoration_manager_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ZxdgDecorationManagerV1Request> fails { bwl.WireError } {
     match opcode {
@@ -89,6 +98,16 @@ pub enum ZxdgToplevelDecorationV1Request {
     SetMode { mode: u32 }
     /// `unset_mode`.
     UnsetMode
+}
+
+/// Version of `zxdg_toplevel_decoration_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zxdg_toplevel_decoration_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZXDG_TOPLEVEL_DECORATION_V1_REQ_DESTROY => .Some(1u32)
+        ZXDG_TOPLEVEL_DECORATION_V1_REQ_SET_MODE => .Some(1u32)
+        ZXDG_TOPLEVEL_DECORATION_V1_REQ_UNSET_MODE => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `zxdg_toplevel_decoration_v1` request; `.None` means an unknown opcode.

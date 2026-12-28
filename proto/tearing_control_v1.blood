@@ -23,6 +23,15 @@ pub enum WpTearingControlManagerV1Request {
     GetTearingControl { id: u32, surface: u32 }
 }
 
+/// Version of `wp_tearing_control_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wp_tearing_control_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WP_TEARING_CONTROL_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        WP_TEARING_CONTROL_MANAGER_V1_REQ_GET_TEARING_CONTROL => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `wp_tearing_control_manager_v1` request; `.None` means an unknown opcode.
 pub fn decode_wp_tearing_control_manager_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<WpTearingControlManagerV1Request> fails { bwl.WireError } {
     match opcode {
@@ -76,6 +85,15 @@ pub enum WpTearingControlV1Request {
     SetPresentationHint { hint: u32 }
     /// `destroy`, destructor.
     Destroy
+}
+
+/// Version of `wp_tearing_control_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wp_tearing_control_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WP_TEARING_CONTROL_V1_REQ_SET_PRESENTATION_HINT => .Some(1u32)
+        WP_TEARING_CONTROL_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `wp_tearing_control_v1` request; `.None` means an unknown opcode.

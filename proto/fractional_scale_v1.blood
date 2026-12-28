@@ -23,6 +23,15 @@ pub enum WpFractionalScaleManagerV1Request {
     GetFractionalScale { id: u32, surface: u32 }
 }
 
+/// Version of `wp_fractional_scale_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wp_fractional_scale_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WP_FRACTIONAL_SCALE_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        WP_FRACTIONAL_SCALE_MANAGER_V1_REQ_GET_FRACTIONAL_SCALE => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `wp_fractional_scale_manager_v1` request; `.None` means an unknown opcode.
 pub fn decode_wp_fractional_scale_manager_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<WpFractionalScaleManagerV1Request> fails { bwl.WireError } {
     match opcode {
@@ -70,6 +79,14 @@ pub const WP_FRACTIONAL_SCALE_V1_EVT_PREFERRED_SCALE: u16 = 0u16
 pub enum WpFractionalScaleV1Request {
     /// `destroy`, destructor.
     Destroy
+}
+
+/// Version of `wp_fractional_scale_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wp_fractional_scale_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WP_FRACTIONAL_SCALE_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `wp_fractional_scale_v1` request; `.None` means an unknown opcode.

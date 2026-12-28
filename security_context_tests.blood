@@ -1,0 +1,471 @@
+/// Tests for the first seam of [[Compositor]]: clients of security contexts, what they may bind and when their socket ends,
+/// and requests newer than their object.
+namespace bwl
+
+/// The manager [[join_desktop]] binds, and the context the tests make with it.
+priv const D_CONTEXTS: u32 = 126
+priv const CONTEXT: u32 = 200
+
+/// What a sandbox engine keeps of a context: the end of the pipe that holds it open, by its raw descriptor.
+@derive(Copy)
+priv struct Engine {
+    hold: i32
+}
+
+/// Asks for a context on a new socket at `path`, as object [[CONTEXT]], and keeps nothing but the pipe.
+priv fn offer_context(p: TestPeer, path: str) -> Engine needs { ScmSys, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, std.os.Errno } {
+    let listener = std.sys.Unix.listen_with_mode(path, 8, 0o600u32)?
+    defer std.sys.Net.close_quiet(move listener)
+    let (ended, hold) = scm_pipe_nonblock()?
+    defer std.sys.Net.close_quiet(move ended)
+    let held = std.os.into_raw(move hold)
+    let (listen_fd, close_fd) = (listener.borrow().raw_fd(), ended.borrow().raw_fd())
+    peer_send(p) { mut w => try bwl.proto.security_context_v1.encode_wp_security_context_manager_v1_create_listener(mut w, D_CONTEXTS, CONTEXT, listen_fd, close_fd) }?
+    Engine { hold: held }
+}
+
+/// Names the context as flatpak does, commits it and destroys the object.
+priv fn commit_context(p: TestPeer) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w =>
+        try {
+            bwl.proto.security_context_v1.encode_wp_security_context_v1_set_sandbox_engine(mut w, CONTEXT, "org.flatpak")?
+            bwl.proto.security_context_v1.encode_wp_security_context_v1_set_app_id(mut w, CONTEXT, "org.example.Editor")?
+            bwl.proto.security_context_v1.encode_wp_security_context_v1_set_instance_id(mut w, CONTEXT, "4711")?
+            bwl.proto.security_context_v1.encode_wp_security_context_v1_commit(mut w, CONTEXT)?
+            bwl.proto.security_context_v1.encode_wp_security_context_v1_destroy(mut w, CONTEXT)?
+        }
+    }?
+}
+
+priv fn end_context(e: Engine) needs { SocketIo } { SocketIo.close_fd(e.hold) }
+
+@timeout(ms: 60000)
+test "security context: a sandboxed client joins the World without its privileged globals, and a forged bind ends only the forger" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("sg")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let h = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut h)
+        let a = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut a)
+        let before = live_globals(a)?
+        let box_path = short_dir_join(dir, "box")
+        let engine = offer_context(h, box_path)?
+        defer end_context(engine)
+        commit_context(h)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert still_open(mut h)? && c.server.context_count() == 1 && c.desktop.contexts.is_empty()
+
+        let q = join_desktop(mut c, mut poller, box_path, mut seen)?
+        defer peer_close(mut q)
+        let client = ClientId { raw: c.server.next_client_id - 1 }
+        assert c.client_world(client) == .Some(HUMAN)
+        let context = SecurityContext { sandbox_engine: .Some("org.flatpak"), app_id: .Some("org.example.Editor"), instance_id: .Some("4711") }
+        assert c.client_security_context(client) == .Some(context.clone())
+        assert c.client_security_context(ClientId { raw: 1 }) is .None && c.client_security_context(ClientId { raw: 999 }) is .None
+        map_window(mut c, mut poller, mut q, mut seen)?
+        map_window(mut c, mut poller, mut h, mut seen)?
+        for w in c.windows() {
+            let boxed = w.client_id == client
+            assert w.sandbox_engine == (if boxed { .Some("org.flatpak") } else { .None })
+            assert w.sandbox_app_id == (if boxed { .Some("org.example.Editor") } else { .None })
+        }
+
+        // Everything its World has but for the privileged classes, which cannot be had by name either.
+        let (all, some) = (live_globals(h)?, live_globals(q)?)
+        let refused: Vec<str> = []
+        for g in all {
+            let class: GlobalClass = match desktop_global_at(g.0) {
+                .Some(found) => found.2
+                .None => .Core
+            }
+            let privileged = class is .Screencopy | .ImageCopyCapture | .DataControl | .VirtualKeyboard | .SessionLock | .LayerShell | .SecurityContext
+            assert some.contains(g) == !privileged
+            if !privileged { continue }
+            refused.push(g.1.clone())
+            let forger = join_desktop(mut c, mut poller, box_path, mut seen)?
+            defer peer_close(mut forger)
+            bind_as(forger, g.0, g.1, g.2, 250)?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert_ended(mut forger, PEER_REGISTRY, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_OBJECT)?
+        }
+        assert refused.len() == 8 && refused.contains("wp_security_context_manager_v1") && some.len() == all.len() - 8
+        // The sandbox changes nothing for anybody else, and agents have no part in it.
+        assert still_open(mut h)? && still_open(mut q)? && still_open(mut a)?
+        assert live_globals(a)? == before && !before.any({ g => g.1 == "wp_security_context_manager_v1" })
+        // A move to another World does not free it.
+        c.rehome_client(client, WorldId { raw: 4 })?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut q)?
+        assert !live_globals(q)?.any({ g => refused.contains(g.1) }) && c.client_security_context(client) == .Some(context)
+    }
+}
+
+@timeout(ms: 60000)
+test "security context: it outlives its creator, ends with close_fd, and leaves its clients running" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("sc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let descriptors = std.sys.Fs.list("/proc/self/fd")?.len()
+        for by_world in [false, true] {
+            let path = short_dir_join(dir, if by_world { "box2" } else { "box1" })
+            let h = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+            let engine = offer_context(h, path)?
+            commit_context(h)?
+            peer_turn(mut c, mut poller, mut seen)?
+            peer_close(mut h)
+            peer_turn(mut c, mut poller, mut seen)?
+            assert c.server.client_count() == 0 && c.server.context_count() == 1
+            // Several at once, though each needs a turn of its own to be let in.
+            let first = join_desktop(mut c, mut poller, path, mut seen)?
+            let second = join_desktop(mut c, mut poller, path, mut seen)?
+            assert c.server.client_count() == 2
+            if by_world {
+                end_context(engine)
+                // The same turn that sees the end refuses who is waiting.
+                let late = peer_connect(path)?
+                peer_turn(mut c, mut poller, mut seen)?
+                assert !still_open(mut late)? && c.server.client_count() == 2
+                peer_close(mut late)
+            } else {
+                end_context(engine)
+                peer_turn(mut c, mut poller, mut seen)?
+            }
+            assert c.server.context_count() == 0
+            assert (try peer_connect(path)).is_err()
+            map_window(mut c, mut poller, mut first, mut seen)?
+            assert c.windows().len() == 1 && still_open(mut first)? && still_open(mut second)?
+            peer_close(mut first)
+            peer_close(mut second)
+            peer_turn(mut c, mut poller, mut seen)?
+            assert std.sys.Fs.list("/proc/self/fd")?.len() == descriptors
+        }
+        // A World takes its contexts and their clients along, and a client what it did not commit.
+        let h = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        let engine = offer_context(h, short_dir_join(dir, "box3"))?
+        commit_context(h)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let q = join_desktop(mut c, mut poller, short_dir_join(dir, "box3"), mut seen)?
+        let draft = offer_context(h, short_dir_join(dir, "box4"))?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.desktop.contexts.len() == 1 && still_open(mut h)?
+        c.remove_world(mut poller, HUMAN)
+        assert c.server.context_count() == 0 && c.desktop.contexts.is_empty()
+        assert !still_open(mut q)? && !still_open(mut h)?
+        peer_close(mut q)
+        peer_close(mut h)
+        end_context(engine)
+        end_context(draft)
+        // The socket the World listened on is closed too.
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == descriptors - 1
+    }
+}
+
+@timeout(ms: 60000)
+test "security context: every misuse is the violation the protocol names, ends only its client, and keeps no descriptor" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("se")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let witness = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut witness)
+        let descriptors = std.sys.Fs.list("/proc/self/fd")?.len()
+        // Descriptors that are no listening socket: no socket, one of a connected pair, the end of a
+        // pipe, and one that listens for the network.
+        for kind in 0..4u32 {
+            let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+            defer peer_close(mut p)
+            let memfd = memfd_from_bytes(c"bwl-context", [1], false)?
+            defer std.sys.Net.close_quiet(move memfd)
+            let (near, far) = std.sys.Unix.pair_nonblocking()?
+            defer {
+                std.sys.Net.close_quiet(move near)
+                std.sys.Net.close_quiet(move far)
+            }
+            let (out, into) = scm_pipe_nonblock()?
+            defer {
+                std.sys.Net.close_quiet(move out)
+                std.sys.Net.close_quiet(move into)
+            }
+            let end = out.borrow().raw_fd()
+            let tcp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move tcp)
+            let wrong = [memfd.borrow().raw_fd(), near.borrow().raw_fd(), end, tcp.borrow().raw_fd()][kind.to_u64()]
+            peer_send(p) { mut w => try bwl.proto.security_context_v1.encode_wp_security_context_manager_v1_create_listener(mut w, D_CONTEXTS, CONTEXT, wrong, end) }?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert_ended(mut p, D_CONTEXTS, bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_MANAGER_V1_ERROR_INVALID_LISTEN_FD)?
+        }
+        // A listening socket whose close_fd is a file, which nothing can wait for.
+        {
+            let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+            defer peer_close(mut p)
+            let listener = std.sys.Unix.listen_with_mode(short_dir_join(dir, "file"), 8, 0o600u32)?
+            defer std.sys.Net.close_quiet(move listener)
+            let memfd = memfd_from_bytes(c"bwl-context", [1], false)?
+            defer std.sys.Net.close_quiet(move memfd)
+            let (listen_fd, close_fd) = (listener.borrow().raw_fd(), memfd.borrow().raw_fd())
+            peer_send(p) { mut w => try bwl.proto.security_context_v1.encode_wp_security_context_manager_v1_create_listener(mut w, D_CONTEXTS, CONTEXT, listen_fd, close_fd) }?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert_ended(mut p, D_CONTEXTS, bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_MANAGER_V1_ERROR_INVALID_LISTEN_FD)?
+        }
+        for case in 0..8u32 {
+            let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+            defer peer_close(mut p)
+            let engine = offer_context(p, short_dir_join(dir, "case$case"))?
+            defer end_context(engine)
+            peer_send(p) { mut w =>
+                try {
+                    if case < 6 && case != 3 { bwl.proto.security_context_v1.encode_wp_security_context_v1_set_sandbox_engine(mut w, CONTEXT, "engine")? }
+                    match case {
+                        0 => bwl.proto.security_context_v1.encode_wp_security_context_v1_set_sandbox_engine(mut w, CONTEXT, "engine")?
+                        1 => {
+                            bwl.proto.security_context_v1.encode_wp_security_context_v1_set_app_id(mut w, CONTEXT, "app")?
+                            bwl.proto.security_context_v1.encode_wp_security_context_v1_set_app_id(mut w, CONTEXT, "other")?
+                        }
+                        2 => {
+                            bwl.proto.security_context_v1.encode_wp_security_context_v1_set_instance_id(mut w, CONTEXT, "1")?
+                            bwl.proto.security_context_v1.encode_wp_security_context_v1_set_instance_id(mut w, CONTEXT, "2")?
+                        }
+                        3 => {
+                            bwl.proto.security_context_v1.encode_wp_security_context_v1_set_app_id(mut w, CONTEXT, "app")?
+                            bwl.proto.security_context_v1.encode_wp_security_context_v1_commit(mut w, CONTEXT)?
+                        }
+                        4 => {
+                            bwl.proto.security_context_v1.encode_wp_security_context_v1_commit(mut w, CONTEXT)?
+                            bwl.proto.security_context_v1.encode_wp_security_context_v1_commit(mut w, CONTEXT)?
+                        }
+                        5 => {
+                            bwl.proto.security_context_v1.encode_wp_security_context_v1_commit(mut w, CONTEXT)?
+                            bwl.proto.security_context_v1.encode_wp_security_context_v1_set_app_id(mut w, CONTEXT, "app")?
+                        }
+                        6 => bwl.proto.security_context_v1.encode_wp_security_context_v1_set_sandbox_engine(mut w, CONTEXT, "")?
+                        // Given up before it was committed, which is no misuse.
+                        _ => bwl.proto.security_context_v1.encode_wp_security_context_v1_destroy(mut w, CONTEXT)?
+                    }
+                }
+            }?
+            peer_turn(mut c, mut poller, mut seen)?
+            match case {
+                0 | 1 | 2 => assert_ended(mut p, CONTEXT, bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_V1_ERROR_ALREADY_SET)?
+                3 | 6 => assert_ended(mut p, CONTEXT, bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_V1_ERROR_INVALID_METADATA)?
+                4 | 5 => assert_ended(mut p, CONTEXT, bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_V1_ERROR_ALREADY_USED)?
+                _ => assert still_open(mut p)?
+            }
+            assert c.desktop.contexts.is_empty() && c.server.context_count() == (if case == 4 || case == 5 { 1 } else { 0 })
+            assert still_open(mut witness)?
+        }
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.server.context_count() == 0 && c.server.client_count() == 1
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == descriptors
+    }
+}
+
+test "security context: no bytes make its decoders trap, and what they accept encodes to the same bytes" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let accepted: u64 = 0
+    for round in 0..400u64 {
+        let w = WireWriter.new()
+        w.begin_msg(CONTEXT, rng.below(7).to_u16())
+        if round % 2 == 0 {
+            w.put_str(["", "org.flatpak", "zażółć"][rng.below(3)])?
+        } else {
+            for _ in 0..rng.below(6) { w.put_u32((rng.next() & 0xffff_ffff).to_u32() >> (rng.below(4).to_u32() * 8)) }
+        }
+        w.finish_msg()?
+        let data = w.bytes.view_of()
+        let fds: Vec<i32> = [i.to_i32() for i in 0..rng.below(4)]
+        let r = WireReader.begin(data, 0, 0)?
+        let manager = try bwl.proto.security_context_v1.decode_wp_security_context_manager_v1_request(r.header.opcode, mut r, data, fds)
+        assert manager.is_err() || !(manager is .Ok(.Some(.CreateListener { .. }))) || fds.len() >= 2
+        let s = WireReader.begin(data, 0, 0)?
+        let context = try bwl.proto.security_context_v1.decode_wp_security_context_v1_request(s.header.opcode, mut s, data, fds)
+        let .Ok(.Some(q)) = context else { continue }
+        accepted += 1
+        let again = WireWriter.new()
+        match q {
+            .Destroy => bwl.proto.security_context_v1.encode_wp_security_context_v1_destroy(mut again, CONTEXT)?
+            .SetSandboxEngine { name } => bwl.proto.security_context_v1.encode_wp_security_context_v1_set_sandbox_engine(mut again, CONTEXT, name)?
+            .SetAppId { app_id } => bwl.proto.security_context_v1.encode_wp_security_context_v1_set_app_id(mut again, CONTEXT, app_id)?
+            .SetInstanceId { instance_id } => bwl.proto.security_context_v1.encode_wp_security_context_v1_set_instance_id(mut again, CONTEXT, instance_id)?
+            .Commit => bwl.proto.security_context_v1.encode_wp_security_context_v1_commit(mut again, CONTEXT)?
+        }
+        assert again.bytes.len() == data.len()
+    }
+    assert accepted > 50
+}
+
+@timeout(ms: 120000)
+test "security context fuzz: random requests and descriptors end at most their client and leave nothing behind" (seed: u64) {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("sf")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let witness = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut witness)
+        let rng = std.rand.seeded(seed)
+        let descriptors = std.sys.Fs.list("/proc/self/fd")?.len()
+        let (ended, committed): (u64, u64) = (0, 0)
+        for round in 0..40u64 {
+            let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+            let listener = std.os.into_raw(move std.sys.Unix.listen_with_mode(short_dir_join(dir, "f$round"), 8, 0o600u32)?)
+            let (reading, writing) = scm_pipe_nonblock()?
+            let (out, into) = (std.os.into_raw(move reading), std.os.into_raw(move writing))
+            let fds = [listener, listener, listener, out, into]
+            let (next, open) = (CONTEXT, true)
+            for _ in 0..12 {
+                let object = if next == CONTEXT || rng.below(8) == 0 { D_CONTEXTS } else { CONTEXT + rng.below((next - CONTEXT).to_u64()).to_u32() }
+                let text = ["", "a", "org.flatpak", "b"][rng.below(4)]
+                let choice = rng.below(12)
+                let w = WireWriter.new()
+                if object == D_CONTEXTS {
+                    bwl.proto.security_context_v1.encode_wp_security_context_manager_v1_create_listener(mut w, D_CONTEXTS, next, fds[rng.below(5)], fds[rng.below(2) + 3])?
+                    next += 1
+                } else {
+                    match choice {
+                        0 | 1 | 2 => bwl.proto.security_context_v1.encode_wp_security_context_v1_set_sandbox_engine(mut w, object, text)?
+                        3 | 4 => bwl.proto.security_context_v1.encode_wp_security_context_v1_set_app_id(mut w, object, text)?
+                        5 | 6 => bwl.proto.security_context_v1.encode_wp_security_context_v1_set_instance_id(mut w, object, text)?
+                        7 | 8 | 9 => bwl.proto.security_context_v1.encode_wp_security_context_v1_commit(mut w, object)?
+                        10 => bwl.proto.security_context_v1.encode_wp_security_context_v1_destroy(mut w, object)?
+                        _ => {
+                            w.begin_msg(object, rng.below(9).to_u16())
+                            for _ in 0..rng.below(4) { w.put_u32((rng.next() & 0xffff_ffff).to_u32()) }
+                            w.finish_msg()?
+                        }
+                    }
+                }
+                let _ = (try scm_send_raw(p.sock, w.bytes, w.fds)).ok()
+                peer_turn(mut c, mut poller, mut seen)?
+                open = still_open(mut p)?
+                if !open { break }
+            }
+            if !open { ended += 1 }
+            committed += c.server.context_count()
+            peer_close(mut p)
+            for fd in [listener, into, out] { SocketIo.close_fd(fd) }
+            peer_turn(mut c, mut poller, mut seen)?
+            assert c.desktop.contexts.is_empty() && c.server.client_count() == 1 && still_open(mut witness)?
+            // The writing end of a pipe can stand for close_fd too. It ends when nobody reads, as here.
+            assert c.server.context_count() == 0 && std.sys.Fs.list("/proc/self/fd")?.len() == descriptors
+        }
+        assert ended > 5 && committed > 0
+        assert peer_count(witness, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_ERROR) == 0
+    }
+}
+
+test "security context: the kernel's table tells a listening stream socket from every other" {
+    let table = """
+        Num       RefCount Protocol Flags    Type St Inode Path
+        0000000000000000: 00000002 00000000 00010000 0001 01 41234 /run/user/1000/box
+        0000000000000000: 00000003 00000000 00000000 0001 03    77
+        0000000000000000: 00000002 00000000 00010000 0005 01 88 @seqpacket 99
+        """
+    assert lists_unix_listener(table, "socket:[41234]")
+    // One that is connected, one of whole packets, a word of a path, part of a number, and what is no socket.
+    for link in ["socket:[77]", "socket:[88]", "socket:[99]", "socket:[4123]", "socket:[]", "socket:[", "pipe:[41234]", "/run/user/1000/box", ""] {
+        assert !lists_unix_listener(table, link)
+    }
+}
+
+test "since guard: a version admits exactly the requests it had, and unknown opcodes are left to the decoder" {
+    for version in 1..=7u32 {
+        for opcode in 0..14u16 {
+            let since = bwl.proto.wayland.wl_surface_request_since(opcode)
+            let admitted = (try check_since(version, since)).is_ok()
+            assert admitted == ((since ?? 1) <= version)
+            assert since.is_some() == (opcode <= bwl.proto.wayland.WL_SURFACE_REQ_GET_RELEASE)
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "since guard: a request newer than the object ends only its client, and its children have its version" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("sv")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let witness = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut witness)
+        for case in 0..6u32 {
+            // Each request at the version before it came, which is refused, and at its own.
+            for recent in [false, true] {
+                let p = peer_connect(short_dir_join(dir, "a"))?
+                defer peer_close(mut p)
+                peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_display_get_registry(mut w, WL_DISPLAY_ID, PEER_REGISTRY) }?
+                let since = [2u32, 3, 4, 5, 3, 5][case.to_u64()]
+                let version = if recent { since } else { since - 1 }
+                if case == 4 || case == 5 { peer_bind(p, 5, version, PEER_SEAT)? } else { peer_bind(p, 1, version, PEER_COMPOSITOR)? }
+                peer_send(p) { mut w =>
+                    try {
+                        if case < 4 { bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 20)? }
+                        match case {
+                            0 => bwl.proto.wayland.encode_wl_surface_set_buffer_transform(mut w, 20, 1)?
+                            1 => bwl.proto.wayland.encode_wl_surface_set_buffer_scale(mut w, 20, 2)?
+                            2 => bwl.proto.wayland.encode_wl_surface_damage_buffer(mut w, 20, 0, 0, 1, 1)?
+                            3 => bwl.proto.wayland.encode_wl_surface_offset(mut w, 20, 1, 1)?
+                            4 => {
+                                bwl.proto.wayland.encode_wl_seat_get_pointer(mut w, PEER_SEAT, 20)?
+                                bwl.proto.wayland.encode_wl_pointer_release(mut w, 20)?
+                            }
+                            _ => bwl.proto.wayland.encode_wl_seat_release(mut w, PEER_SEAT)?
+                        }
+                    }
+                }?
+                peer_turn(mut c, mut poller, mut seen)?
+                if recent {
+                    assert still_open(mut p)?
+                } else {
+                    assert_ended(mut p, if case == 5 { PEER_SEAT } else { 20 }, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_METHOD)?
+                }
+                assert still_open(mut witness)?
+            }
+        }
+        // The same holds for what the desktop protocols make.
+        for version in [1u32, 2] {
+            let p = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+            defer peer_close(mut p)
+            bind_as(p, DESKTOP_GLOBAL_BASE + 15, "ext_idle_notifier_v1", version, 60)?
+            peer_send(p) { mut w => try bwl.proto.ext_idle_notify_v1.encode_ext_idle_notifier_v1_get_input_idle_notification(mut w, 60, 61, 1000, PEER_SEAT) }?
+            peer_turn(mut c, mut poller, mut seen)?
+            if version == 2 { assert still_open(mut p)? } else { assert_ended(mut p, 60, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_METHOD)? }
+        }
+        assert still_open(mut witness)? && c.server.client_count() >= 1
+    }
+}

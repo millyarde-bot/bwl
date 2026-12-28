@@ -67,23 +67,45 @@ pub enum GlobalClass {
     InputMethod
     OutputControl
     ForeignToplevel
+    /// Vouching for clients of a sandbox. The privilege is to hand out connections, not to have less.
+    SecurityContext
 }
 
 @derive(Copy, std.Eq, std.Show)
 pub struct GlobalScopePolicy {
     priv scope: WorldKind
+    priv is_sandboxed: bool = false
 }
 
 pub fn GlobalScopePolicy.human() -> GlobalScopePolicy { GlobalScopePolicy { scope: .Human } }
 pub fn GlobalScopePolicy.agent() -> GlobalScopePolicy { GlobalScopePolicy { scope: .Agent } }
 
+/// What is left of a policy for a client that came through a security context: windows, buffers, the seat and its own
+/// copy and paste. It cannot watch the screen, other windows or the clipboard, type for others, cover or lock the
+/// session, or vouch for more clients.
+pub fn GlobalScopePolicy.sandboxed(policy: GlobalScopePolicy) -> GlobalScopePolicy { GlobalScopePolicy { is_sandboxed: true, ..policy } }
+
 /// Permission to bind within this World only. Backend availability is a separate check.
 pub fn GlobalScopePolicy.allows(policy: GlobalScopePolicy, global: GlobalClass) -> bool {
+    if policy.is_sandboxed { return global is .Core | .XdgShell | .Dmabuf | .Syncobj | .Seat | .DataDevice }
     match global {
         .Core | .XdgShell | .Dmabuf | .Syncobj | .Seat | .DataDevice | .DataControl |
         .Screencopy | .ImageCopyCapture | .VirtualKeyboard | .VirtualPointer => true
-        .LayerShell | .SessionLock | .InputMethod | .OutputControl | .ForeignToplevel => policy.scope is .Human
+        .LayerShell | .SessionLock | .InputMethod | .OutputControl | .ForeignToplevel |
+        .SecurityContext => policy.scope is .Human
     }
+}
+
+/// What a sandbox engine says of the clients it brings, with wp-security-context-v1. The compositor passes it on and
+/// does not check it.
+@derive(std.Eq, std.Show)
+pub struct SecurityContext {
+    /// Such as "org.flatpak".
+    pub sandbox_engine: Option<str> = .None
+    /// The application, in the engine's own terms.
+    pub app_id: Option<str> = .None
+    /// The running instance of it.
+    pub instance_id: Option<str> = .None
 }
 
 pub struct WorldConfig {
@@ -144,10 +166,28 @@ pub struct SyncPoint {
     pub eventfd: i32 = -1
 }
 
+/// What a [[CommitGate]] is for. Gates of different kinds never open each other.
+@derive(Copy, std.Eq, std.Show)
+pub enum CommitGateKind {
+    /// Commits of several surfaces that are to show together.
+    Transaction
+    /// Any other purpose, which tag tells from the rest.
+    Custom { tag: u32 }
+}
+
+/// A latch that holds commits back until its owner opens it. id is the owner's number for it.
+@derive(Copy, std.Eq, std.Show)
+pub struct CommitGate {
+    pub kind: CommitGateKind
+    pub id: u64
+}
+
 @derive(Copy, std.Eq, std.Show)
 pub enum CommitBlocker {
     None
     SyncobjAcquire { point: SyncPoint }
+    /// Waits for [[CommitQueue.open_gate]].
+    Gate { gate: CommitGate }
 }
 
 /// The compositor retains the actual surface-state snapshot under (surface, commit_seq).
@@ -168,35 +208,43 @@ pub struct CommitQueue {
 
 pub fn CommitQueue.new() -> CommitQueue { CommitQueue { pending: Map.new() } }
 
-/// FIFO is arrival order, not a sort on commit_seq. Only an acquire notification can lift a blocker.
+/// FIFO is arrival order, not a sort on commit_seq. Only what a blocker names can lift it: its acquire point or its gate.
 pub fn CommitQueue.enqueue(mut q: CommitQueue, move commit: PendingCommit) {
     commit.ready = commit.blocker is .None
     q.pending.push_entry(commit.surface, move commit)
 }
 
+/// Lifts every blocker lifts accepts, wherever it stands, and returns how many commits that freed. They still wait for
+/// those before them.
+priv fn CommitQueue.lift(mut q: CommitQueue, lifts: (CommitBlocker) -> bool) -> u64 {
+    let count: u64 = 0
+    let queues = q.pending.values_view_mut()
+    for fifo in mut queues {
+        for entry in mut fifo {
+            if !entry.ready && lifts(entry.blocker) {
+                entry.ready = true
+                count += 1
+            }
+        }
+    }
+    count
+}
+
 /// Called after poll reports a registered acquire eventfd. Release fences never unblock an acquire.
 pub fn CommitQueue.mark_signaled(mut q: CommitQueue, eventfd: i32) {
     if eventfd < 0 { return }
-    let queues = q.pending.values_view_mut()
-    for fifo in mut queues {
-        for entry in mut fifo {
-            if entry.blocker is .SyncobjAcquire { point } {
-                if point.eventfd == eventfd { entry.ready = true }
-            }
-        }
-    }
+    let _ = q.lift { b => b is .SyncobjAcquire { point } && point.eventfd == eventfd }
 }
 
-/// Unblocks acquire commits on `timeline_id` whose target point is at or below `signaled_point`.
+/// Unblocks acquire commits on timeline_id whose target point is at or below signaled_point.
 pub fn CommitQueue.mark_signaled_point(mut q: CommitQueue, timeline_id: u32, signaled_point: u64) {
-    let queues = q.pending.values_view_mut()
-    for fifo in mut queues {
-        for entry in mut fifo {
-            if entry.blocker is .SyncobjAcquire { point } {
-                if point.timeline_id == timeline_id && point.point <= signaled_point { entry.ready = true }
-            }
-        }
-    }
+    let _ = q.lift { b => b is .SyncobjAcquire { point } && point.timeline_id == timeline_id && point.point <= signaled_point }
+}
+
+/// Unblocks the commits that wait for gate, on every surface, and returns how many. A commit queued behind the same gate
+/// later waits for the next time.
+pub fn CommitQueue.open_gate(mut q: CommitQueue, gate: CommitGate) -> u64 {
+    q.lift { b => b is .Gate { gate: waited } && waited == gate }
 }
 
 /// Return just the ready prefix, preserving both the blocked head and everything after it.

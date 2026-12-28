@@ -23,6 +23,15 @@ pub enum WpViewporterRequest {
     GetViewport { id: u32, surface: u32 }
 }
 
+/// Version of `wp_viewporter` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wp_viewporter_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WP_VIEWPORTER_REQ_DESTROY => .Some(1u32)
+        WP_VIEWPORTER_REQ_GET_VIEWPORT => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `wp_viewporter` request; `.None` means an unknown opcode.
 pub fn decode_wp_viewporter_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<WpViewporterRequest> fails { bwl.WireError } {
     match opcode {
@@ -84,6 +93,16 @@ pub enum WpViewportRequest {
     SetSource { x: bwl.Fixed, y: bwl.Fixed, width: bwl.Fixed, height: bwl.Fixed }
     /// `set_destination`.
     SetDestination { width: i32, height: i32 }
+}
+
+/// Version of `wp_viewport` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wp_viewport_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WP_VIEWPORT_REQ_DESTROY => .Some(1u32)
+        WP_VIEWPORT_REQ_SET_SOURCE => .Some(1u32)
+        WP_VIEWPORT_REQ_SET_DESTINATION => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `wp_viewport` request; `.None` means an unknown opcode.

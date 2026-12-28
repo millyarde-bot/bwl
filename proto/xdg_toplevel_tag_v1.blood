@@ -24,6 +24,16 @@ pub enum XdgToplevelTagManagerV1Request {
     SetToplevelDescription { toplevel: u32, description: str }
 }
 
+/// Version of `xdg_toplevel_tag_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn xdg_toplevel_tag_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        XDG_TOPLEVEL_TAG_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        XDG_TOPLEVEL_TAG_MANAGER_V1_REQ_SET_TOPLEVEL_TAG => .Some(1u32)
+        XDG_TOPLEVEL_TAG_MANAGER_V1_REQ_SET_TOPLEVEL_DESCRIPTION => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `xdg_toplevel_tag_manager_v1` request; `.None` means an unknown opcode.
 pub fn decode_xdg_toplevel_tag_manager_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<XdgToplevelTagManagerV1Request> fails { bwl.WireError } {
     match opcode {

@@ -34,6 +34,15 @@ pub enum WlDisplayRequest {
     GetRegistry { registry: u32 }
 }
 
+/// Version of `wl_display` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_display_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_DISPLAY_REQ_SYNC => .Some(1u32)
+        WL_DISPLAY_REQ_GET_REGISTRY => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `wl_display` request; `.None` means an unknown opcode.
 pub fn decode_wl_display_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<WlDisplayRequest> fails { bwl.WireError } {
     match opcode {
@@ -127,6 +136,14 @@ pub const WL_REGISTRY_EVT_GLOBAL_REMOVE: u16 = 1u16
 pub enum WlRegistryRequest {
     /// `bind`.
     Bind { name: u32, id: bwl.UntypedNewId }
+}
+
+/// Version of `wl_registry` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_registry_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_REGISTRY_REQ_BIND => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `wl_registry` request; `.None` means an unknown opcode.
@@ -251,6 +268,16 @@ pub enum WlCompositorRequest {
     Release
 }
 
+/// Version of `wl_compositor` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_compositor_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_COMPOSITOR_REQ_CREATE_SURFACE => .Some(1u32)
+        WL_COMPOSITOR_REQ_CREATE_REGION => .Some(1u32)
+        WL_COMPOSITOR_REQ_RELEASE => .Some(7u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `wl_compositor` request; `.None` means an unknown opcode.
 pub fn decode_wl_compositor_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<WlCompositorRequest> fails { bwl.WireError } {
     match opcode {
@@ -318,6 +345,16 @@ pub enum WlShmPoolRequest {
     Destroy
     /// `resize`.
     Resize { size: i32 }
+}
+
+/// Version of `wl_shm_pool` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_shm_pool_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_SHM_POOL_REQ_CREATE_BUFFER => .Some(1u32)
+        WL_SHM_POOL_REQ_DESTROY => .Some(1u32)
+        WL_SHM_POOL_REQ_RESIZE => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `wl_shm_pool` request; `.None` means an unknown opcode.
@@ -697,6 +734,15 @@ pub enum WlShmRequest {
     Release
 }
 
+/// Version of `wl_shm` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_shm_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_SHM_REQ_CREATE_POOL => .Some(1u32)
+        WL_SHM_REQ_RELEASE => .Some(2u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `wl_shm` request; `.None` means an unknown opcode.
 pub fn decode_wl_shm_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<WlShmRequest> fails { bwl.WireError } {
     match opcode {
@@ -772,6 +818,14 @@ pub const WL_BUFFER_EVT_RELEASE: u16 = 0u16
 pub enum WlBufferRequest {
     /// `destroy`, destructor.
     Destroy
+}
+
+/// Version of `wl_buffer` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_buffer_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_BUFFER_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `wl_buffer` request; `.None` means an unknown opcode.
@@ -860,6 +914,18 @@ pub enum WlDataOfferRequest {
     Finish
     /// `set_actions`, since version 3.
     SetActions { dnd_actions: u32, preferred_action: u32 }
+}
+
+/// Version of `wl_data_offer` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_data_offer_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_DATA_OFFER_REQ_ACCEPT => .Some(1u32)
+        WL_DATA_OFFER_REQ_RECEIVE => .Some(1u32)
+        WL_DATA_OFFER_REQ_DESTROY => .Some(1u32)
+        WL_DATA_OFFER_REQ_FINISH => .Some(3u32)
+        WL_DATA_OFFER_REQ_SET_ACTIONS => .Some(3u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `wl_data_offer` request; `.None` means an unknown opcode.
@@ -1024,6 +1090,16 @@ pub enum WlDataSourceRequest {
     Destroy
     /// `set_actions`, since version 3.
     SetActions { dnd_actions: u32 }
+}
+
+/// Version of `wl_data_source` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_data_source_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_DATA_SOURCE_REQ_OFFER => .Some(1u32)
+        WL_DATA_SOURCE_REQ_DESTROY => .Some(1u32)
+        WL_DATA_SOURCE_REQ_SET_ACTIONS => .Some(3u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `wl_data_source` request; `.None` means an unknown opcode.
@@ -1198,6 +1274,16 @@ pub enum WlDataDeviceRequest {
     SetSelection { source: Option<u32>, serial: u32 }
     /// `release`, since version 2, destructor.
     Release
+}
+
+/// Version of `wl_data_device` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_data_device_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_DATA_DEVICE_REQ_START_DRAG => .Some(1u32)
+        WL_DATA_DEVICE_REQ_SET_SELECTION => .Some(1u32)
+        WL_DATA_DEVICE_REQ_RELEASE => .Some(2u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `wl_data_device` request; `.None` means an unknown opcode.
@@ -1385,6 +1471,16 @@ pub enum WlDataDeviceManagerRequest {
     Release
 }
 
+/// Version of `wl_data_device_manager` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_data_device_manager_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_DATA_DEVICE_MANAGER_REQ_CREATE_DATA_SOURCE => .Some(1u32)
+        WL_DATA_DEVICE_MANAGER_REQ_GET_DATA_DEVICE => .Some(1u32)
+        WL_DATA_DEVICE_MANAGER_REQ_RELEASE => .Some(4u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `wl_data_device_manager` request; `.None` means an unknown opcode.
 pub fn decode_wl_data_device_manager_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<WlDataDeviceManagerRequest> fails { bwl.WireError } {
     match opcode {
@@ -1444,6 +1540,14 @@ pub const WL_SHELL_ERROR_ROLE: u32 = 0u32
 pub enum WlShellRequest {
     /// `get_shell_surface`.
     GetShellSurface { id: u32, surface: u32 }
+}
+
+/// Version of `wl_shell` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_shell_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_SHELL_REQ_GET_SHELL_SURFACE => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `wl_shell` request; `.None` means an unknown opcode.
@@ -1554,6 +1658,23 @@ pub enum WlShellSurfaceRequest {
     SetTitle { title: str }
     /// `set_class`.
     SetClass { class_: str }
+}
+
+/// Version of `wl_shell_surface` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_shell_surface_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_SHELL_SURFACE_REQ_PONG => .Some(1u32)
+        WL_SHELL_SURFACE_REQ_MOVE => .Some(1u32)
+        WL_SHELL_SURFACE_REQ_RESIZE => .Some(1u32)
+        WL_SHELL_SURFACE_REQ_SET_TOPLEVEL => .Some(1u32)
+        WL_SHELL_SURFACE_REQ_SET_TRANSIENT => .Some(1u32)
+        WL_SHELL_SURFACE_REQ_SET_FULLSCREEN => .Some(1u32)
+        WL_SHELL_SURFACE_REQ_SET_POPUP => .Some(1u32)
+        WL_SHELL_SURFACE_REQ_SET_MAXIMIZED => .Some(1u32)
+        WL_SHELL_SURFACE_REQ_SET_TITLE => .Some(1u32)
+        WL_SHELL_SURFACE_REQ_SET_CLASS => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `wl_shell_surface` request; `.None` means an unknown opcode.
@@ -1844,6 +1965,25 @@ pub enum WlSurfaceRequest {
     GetRelease { callback: u32 }
 }
 
+/// Version of `wl_surface` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_surface_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_SURFACE_REQ_DESTROY => .Some(1u32)
+        WL_SURFACE_REQ_ATTACH => .Some(1u32)
+        WL_SURFACE_REQ_DAMAGE => .Some(1u32)
+        WL_SURFACE_REQ_FRAME => .Some(1u32)
+        WL_SURFACE_REQ_SET_OPAQUE_REGION => .Some(1u32)
+        WL_SURFACE_REQ_SET_INPUT_REGION => .Some(1u32)
+        WL_SURFACE_REQ_COMMIT => .Some(1u32)
+        WL_SURFACE_REQ_SET_BUFFER_TRANSFORM => .Some(2u32)
+        WL_SURFACE_REQ_SET_BUFFER_SCALE => .Some(3u32)
+        WL_SURFACE_REQ_DAMAGE_BUFFER => .Some(4u32)
+        WL_SURFACE_REQ_OFFSET => .Some(5u32)
+        WL_SURFACE_REQ_GET_RELEASE => .Some(7u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `wl_surface` request; `.None` means an unknown opcode.
 pub fn decode_wl_surface_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<WlSurfaceRequest> fails { bwl.WireError } {
     match opcode {
@@ -2119,6 +2259,17 @@ pub enum WlSeatRequest {
     Release
 }
 
+/// Version of `wl_seat` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_seat_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_SEAT_REQ_GET_POINTER => .Some(1u32)
+        WL_SEAT_REQ_GET_KEYBOARD => .Some(1u32)
+        WL_SEAT_REQ_GET_TOUCH => .Some(1u32)
+        WL_SEAT_REQ_RELEASE => .Some(5u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `wl_seat` request; `.None` means an unknown opcode.
 pub fn decode_wl_seat_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<WlSeatRequest> fails { bwl.WireError } {
     match opcode {
@@ -2281,6 +2432,15 @@ pub enum WlPointerRequest {
     SetCursor { serial: u32, surface: Option<u32>, hotspot_x: i32, hotspot_y: i32 }
     /// `release`, since version 3, destructor.
     Release
+}
+
+/// Version of `wl_pointer` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_pointer_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_POINTER_REQ_SET_CURSOR => .Some(1u32)
+        WL_POINTER_REQ_RELEASE => .Some(3u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `wl_pointer` request; `.None` means an unknown opcode.
@@ -2568,6 +2728,14 @@ pub enum WlKeyboardRequest {
     Release
 }
 
+/// Version of `wl_keyboard` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_keyboard_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_KEYBOARD_REQ_RELEASE => .Some(3u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `wl_keyboard` request; `.None` means an unknown opcode.
 pub fn decode_wl_keyboard_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<WlKeyboardRequest> fails { bwl.WireError } {
     match opcode {
@@ -2735,6 +2903,14 @@ pub const WL_TOUCH_EVT_ORIENTATION: u16 = 6u16
 pub enum WlTouchRequest {
     /// `release`, since version 3, destructor.
     Release
+}
+
+/// Version of `wl_touch` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_touch_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_TOUCH_REQ_RELEASE => .Some(3u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `wl_touch` request; `.None` means an unknown opcode.
@@ -2949,6 +3125,14 @@ pub enum WlOutputRequest {
     Release
 }
 
+/// Version of `wl_output` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_output_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_OUTPUT_REQ_RELEASE => .Some(3u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `wl_output` request; `.None` means an unknown opcode.
 pub fn decode_wl_output_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<WlOutputRequest> fails { bwl.WireError } {
     match opcode {
@@ -3103,6 +3287,16 @@ pub enum WlRegionRequest {
     Subtract { x: i32, y: i32, width: i32, height: i32 }
 }
 
+/// Version of `wl_region` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_region_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_REGION_REQ_DESTROY => .Some(1u32)
+        WL_REGION_REQ_ADD => .Some(1u32)
+        WL_REGION_REQ_SUBTRACT => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `wl_region` request; `.None` means an unknown opcode.
 pub fn decode_wl_region_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<WlRegionRequest> fails { bwl.WireError } {
     match opcode {
@@ -3180,6 +3374,15 @@ pub enum WlSubcompositorRequest {
     GetSubsurface { id: u32, surface: u32, parent: u32 }
 }
 
+/// Version of `wl_subcompositor` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_subcompositor_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_SUBCOMPOSITOR_REQ_DESTROY => .Some(1u32)
+        WL_SUBCOMPOSITOR_REQ_GET_SUBSURFACE => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `wl_subcompositor` request; `.None` means an unknown opcode.
 pub fn decode_wl_subcompositor_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<WlSubcompositorRequest> fails { bwl.WireError } {
     match opcode {
@@ -3249,6 +3452,19 @@ pub enum WlSubsurfaceRequest {
     SetSync
     /// `set_desync`.
     SetDesync
+}
+
+/// Version of `wl_subsurface` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_subsurface_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_SUBSURFACE_REQ_DESTROY => .Some(1u32)
+        WL_SUBSURFACE_REQ_SET_POSITION => .Some(1u32)
+        WL_SUBSURFACE_REQ_PLACE_ABOVE => .Some(1u32)
+        WL_SUBSURFACE_REQ_PLACE_BELOW => .Some(1u32)
+        WL_SUBSURFACE_REQ_SET_SYNC => .Some(1u32)
+        WL_SUBSURFACE_REQ_SET_DESYNC => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `wl_subsurface` request; `.None` means an unknown opcode.
@@ -3350,6 +3566,16 @@ pub enum WlFixesRequest {
     DestroyRegistry { registry: u32 }
     /// `ack_global_remove`, since version 2.
     AckGlobalRemove { registry: u32, name: u32 }
+}
+
+/// Version of `wl_fixes` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wl_fixes_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WL_FIXES_REQ_DESTROY => .Some(1u32)
+        WL_FIXES_REQ_DESTROY_REGISTRY => .Some(1u32)
+        WL_FIXES_REQ_ACK_GLOBAL_REMOVE => .Some(2u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `wl_fixes` request; `.None` means an unknown opcode.

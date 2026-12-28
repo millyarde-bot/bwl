@@ -29,6 +29,15 @@ pub enum ExtBackgroundEffectManagerV1Request {
     GetBackgroundEffect { id: u32, surface: u32 }
 }
 
+/// Version of `ext_background_effect_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_background_effect_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_BACKGROUND_EFFECT_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        EXT_BACKGROUND_EFFECT_MANAGER_V1_REQ_GET_BACKGROUND_EFFECT => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `ext_background_effect_manager_v1` request; `.None` means an unknown opcode.
 pub fn decode_ext_background_effect_manager_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ExtBackgroundEffectManagerV1Request> fails { bwl.WireError } {
     match opcode {
@@ -106,6 +115,15 @@ pub enum ExtBackgroundEffectSurfaceV1Request {
     Destroy
     /// `set_blur_region`.
     SetBlurRegion { region_: Option<u32> }
+}
+
+/// Version of `ext_background_effect_surface_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_background_effect_surface_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_BACKGROUND_EFFECT_SURFACE_V1_REQ_DESTROY => .Some(1u32)
+        EXT_BACKGROUND_EFFECT_SURFACE_V1_REQ_SET_BLUR_REGION => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `ext_background_effect_surface_v1` request; `.None` means an unknown opcode.

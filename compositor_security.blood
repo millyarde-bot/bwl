@@ -1,0 +1,406 @@
+/// The first seam: what a client may reach. Every global, the class [[GlobalScopePolicy]] judges it by, its binding in a
+/// version that was offered, and the check that no request is newer than the object it is sent to.
+///
+/// wp-security-context-v1 lets a sandbox engine bring in clients that get less: they join the World of the client
+/// that vouched for them under [[GlobalScopePolicy.sandboxed]]. Nobody is asked anything.
+///
+/// A new global needs a line in [[desktop_global_at]]; what it does belongs to one of the other seams.
+namespace bwl
+
+/// The globals' registry names are their positions in [[global_at]], from 1. Outputs after the first of the
+/// compositor have names of their own.
+priv const GLOBAL_COUNT: u32 = 11
+
+/// The global of the compositor's first output.
+priv const FIRST_OUTPUT_GLOBAL: u32 = 7
+
+/// Names of [[Compositor]]'s `extensions` start here.
+priv const EXTENSION_GLOBAL_BASE: u32 = 64
+
+/// Names of later outputs start here. None is used twice, so a late bind cannot reach another output.
+priv const NEXT_OUTPUT_GLOBAL: u32 = 256
+
+/// Names of the globals of `CompositorConfig.desktop_protocols` are the positions in [[desktop_global_at]]
+/// from here on.
+priv const DESKTOP_GLOBAL_BASE: u32 = 32
+
+priv const OUTPUT_VERSION: u32 = 4
+
+/// The global only advertised with `CompositorConfig.advertise_ssd`.
+priv const DECORATION_GLOBAL: u32 = 10
+
+/// The global only advertised when [[DmabufBackend]] supports any format.
+priv const DMABUF_GLOBAL: u32 = 11
+
+/// A `wl_registry`.
+priv struct RegistryRec {
+    client: ClientId
+    obj: u32
+    /// Outputs it was told are gone. The client may have asked for one before it knew.
+    stale: Vec<u32>
+}
+
+/// A global as one World's registries show it.
+priv struct Global {
+    name: u32
+    interface: str
+    version: u32
+    class: GlobalClass
+}
+
+priv fn output_global(name: u32) -> Global {
+    Global { name, interface: bwl.proto.wayland.WL_OUTPUT_INTERFACE.clone(), version: OUTPUT_VERSION, class: .Core }
+}
+
+/// Tells the registry at `i` of `added` globals and then of `removed` ones.
+priv fn compositor_announce_globals(mut c: Compositor, i: u64, added: Vec<Global>, removed: Vec<Global>) needs { SocketIo } {
+    let (client, obj) = (c.registries[i].client, c.registries[i].obj)
+    for g in removed {
+        if g.interface == bwl.proto.wayland.WL_OUTPUT_INTERFACE { c.registries[i].stale.push(g.name) }
+    }
+    compositor_emit(mut c, client) { mut w =>
+        try {
+            for g in added { bwl.proto.wayland.encode_wl_registry_global(mut w, obj, g.name, g.interface, g.version)? }
+            for g in removed { bwl.proto.wayland.encode_wl_registry_global_remove(mut w, obj, g.name)? }
+        }
+    }
+}
+
+/// Interface, highest version and class of the global `name`.
+priv fn global_at(name: u32) -> Option<(str, u32, GlobalClass)> {
+    match name {
+        1 => .Some((bwl.proto.wayland.WL_COMPOSITOR_INTERFACE, 6, .Core))
+        2 => .Some((bwl.proto.wayland.WL_SUBCOMPOSITOR_INTERFACE, 1, .Core))
+        3 => .Some((bwl.proto.wayland.WL_SHM_INTERFACE, 1, .Core))
+        4 => .Some((bwl.proto.xdg_shell.XDG_WM_BASE_INTERFACE, 6, .XdgShell))
+        5 => .Some((bwl.proto.wayland.WL_SEAT_INTERFACE, 9, .Seat))
+        6 => .Some((bwl.proto.wayland.WL_DATA_DEVICE_MANAGER_INTERFACE, 3, .DataDevice))
+        FIRST_OUTPUT_GLOBAL => .Some((bwl.proto.wayland.WL_OUTPUT_INTERFACE, OUTPUT_VERSION, .Core))
+        8 => .Some((bwl.proto.text_input_v3.ZWP_TEXT_INPUT_MANAGER_V3_INTERFACE, 1, .Seat))
+        9 => .Some((bwl.proto.viewporter.WP_VIEWPORTER_INTERFACE, 1, .Core))
+        DECORATION_GLOBAL => .Some((bwl.proto.xdg_decoration_v1.ZXDG_DECORATION_MANAGER_V1_INTERFACE, 1, .XdgShell))
+        DMABUF_GLOBAL => .Some((bwl.proto.linux_dmabuf_v1.ZWP_LINUX_DMABUF_V1_INTERFACE, 4, .Dmabuf))
+        _ => .None
+    }
+}
+
+/// The globals the World at `at` has, by name: those that are available and that its policy allows the client. Both
+/// what a registry lists and what it binds come from here.
+priv fn compositor_globals_of(c: Compositor, at: u64, client: ClientId) -> Vec<Global> {
+    let found: Vec<Global> = []
+    for name in 1..=GLOBAL_COUNT {
+        if name == FIRST_OUTPUT_GLOBAL || (name == DECORATION_GLOBAL && !c.config.advertise_ssd) { continue }
+        if name == DMABUF_GLOBAL && c.dmabuf_formats.is_empty() { continue }
+        if global_at(name) is .Some(g) { found.push(Global { name, interface: g.0.clone(), version: g.1, class: g.2 }) }
+    }
+    if c.config.desktop_protocols {
+        for i in 0..DESKTOP_GLOBAL_COUNT {
+            let name = DESKTOP_GLOBAL_BASE + i
+            let .Some(g) = desktop_global_at(name) else { continue }
+            // Color is core desktop functionality. Agent Worlds always use deterministic SDR.
+            if g.0 == "wp_color_manager_v1" && c.worlds[at].config.kind is .Agent { continue }
+            if g.2 != .Syncobj || c.config.explicit_sync {
+                found.push(Global { name, interface: g.0.clone(), version: g.1, class: g.2 })
+            }
+        }
+    }
+    for i in 0..c.extensions.len() {
+        let e = c.extensions[i].clone()
+        found.push(Global { name: EXTENSION_GLOBAL_BASE + i.to_u32(), interface: e.0.clone(), version: e.1, class: e.2 })
+    }
+    for o in c.worlds[at].outputs {
+        if !o.desc.capture_only || c.capture_clients.contains(client) { found.push(output_global(o.name)) }
+    }
+    let policy = if c.client_security_context(client).is_some() { c.worlds[at].config.globals.sandboxed() } else { c.worlds[at].config.globals }
+    found.retain({ g => policy.allows(g.class) })
+    found.sort_by({ a, b => a.name.cmp(b.name) })
+    found
+}
+
+/// Handles `wl_registry.bind` and sends what the new object starts with.
+priv fn compositor_bind_global(mut c: Compositor, at: Target, name: u32, id: UntypedNewId) needs { SocketIo } fails { Fault } {
+    let (client, obj, version) = (at.client, id.id, id.version)
+    let .Some(home) = compositor_home(c, client) else { return }
+    let globals = compositor_globals_of(c, home, at.client)
+    let found = globals.find_index({ g => g.name == name && g.interface == id.interface && version >= 1 && version <= g.version })
+    let .Some(which) = found else {
+        let late = c.registries.any({ r => r.client == client && r.obj == at.object && r.stale.contains(name) })
+        if late && id.interface == bwl.proto.wayland.WL_OUTPUT_INTERFACE && version >= 1 && version <= OUTPUT_VERSION {
+            // The client asked before it learned that the output is gone. The object is inert.
+            compositor_add_object(mut c, client, obj, id.interface, version, 0)?
+            return
+        }
+        // The same words whether there is no such global or this World may not have it.
+        let invalid = bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_OBJECT
+        fail fault(at.object, invalid, "invalid global ${id.interface} version $version ($name)")
+    }
+    compositor_add_object(mut c, client, obj, id.interface, version, 0)?
+    if (id.interface == "wp_color_manager_v1" || !GlobalScopePolicy.agent().allows(globals[which].class)) && !c.privileged.contains(client) { c.privileged.push(client) }
+    match id.interface {
+        "zwlr_screencopy_manager_v1" | "ext_output_image_capture_source_manager_v1" | "ext_image_copy_capture_manager_v1" => {
+            if c.capture_clients.contains(client) { return }
+            c.capture_clients.push(client)
+            let added = [output_global(o.name) for o in c.worlds[home].outputs if o.desc.capture_only]
+            if !added.is_empty() {
+                for i in 0..c.registries.len() {
+                    if c.registries[i].client == client { compositor_announce_globals(mut c, i, added, []) }
+                }
+            }
+        }
+        "xdg_wm_base" => {
+            if !c.pings.contains(client.raw) { c.pings.insert(client.raw, ClientPing { bindings: [] }) }
+            let _ = c.pings.modify(client.raw) { mut ping => ping.bindings.push(obj) }
+        }
+        "wl_shm" => compositor_emit(mut c, client) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_shm_format(mut w, obj, ShmFormat.to_wl(.Argb8888))?
+                bwl.proto.wayland.encode_wl_shm_format(mut w, obj, ShmFormat.to_wl(.Xrgb8888))?
+            }
+        }
+        "wl_seat" => {
+            let seat_name = c.worlds[home].config.seat_name.clone()
+            compositor_emit(mut c, client) { mut w =>
+                try {
+                    let both = bwl.proto.wayland.WL_SEAT_CAPABILITY_POINTER | bwl.proto.wayland.WL_SEAT_CAPABILITY_KEYBOARD
+                    bwl.proto.wayland.encode_wl_seat_capabilities(mut w, obj, both)?
+                    if version >= 2 {
+                        bwl.proto.wayland.encode_wl_seat_name(mut w, obj, seat_name)?
+                    }
+                }
+            }
+        }
+        "wl_output" => {
+            c.outputs.push(OutputRec { client, obj, name })
+            let .Some(i) = c.worlds[home].outputs.find_index({ o => o.name == name }) else { return }
+            let desc = c.worlds[home].outputs[i].desc.clone()
+            let here = [rec.surface_obj for rec in c.recs.values_view() if rec.client == client && rec.output == name]
+            compositor_emit(mut c, client) { mut w =>
+                try {
+                    put_output(mut w, obj, version, desc)?
+                    for surface in here { bwl.proto.wayland.encode_wl_surface_enter(mut w, surface, obj)? }
+                }
+            }
+        }
+        "zwp_linux_dmabuf_v1" => if version < 4 {
+            let formats = c.dmabuf_formats.clone()
+            compositor_emit(mut c, client) { mut w => try put_dmabuf_formats(mut w, obj, version, formats) }
+        }
+        "ext_background_effect_manager_v1" => compositor_emit(mut c, client) { mut w =>
+            try bwl.proto.ext_background_effect_v1.encode_ext_background_effect_manager_v1_capabilities(
+                mut w, obj, bwl.proto.ext_background_effect_v1.EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR,
+            )
+        }
+        "wp_color_manager_v1" => compositor_emit(mut c, client) { mut w => try put_color_caps(mut w, obj) }
+        "wp_presentation" => compositor_emit(mut c, client) { mut w => try bwl.proto.presentation_time.encode_wp_presentation_clock_id(mut w, obj, CLOCK_MONOTONIC) }
+        _ => ()
+    }
+}
+
+// The desktop protocols of `CompositorConfig.desktop_protocols`.
+
+priv const DESKTOP_GLOBAL_COUNT: u32 = 27
+
+/// `CLOCK_MONOTONIC`, the clock of the timestamps clients get.
+priv const CLOCK_MONOTONIC: u32 = 1
+
+/// [[global_at]] for the desktop protocols.
+priv fn desktop_global_at(name: u32) -> Option<(str, u32, GlobalClass)> {
+    if name < DESKTOP_GLOBAL_BASE { return .None }
+    match name - DESKTOP_GLOBAL_BASE {
+        0 => .Some((bwl.proto.presentation_time.WP_PRESENTATION_INTERFACE, 2, .Core))
+        1 => .Some((bwl.proto.alpha_modifier_v1.WP_ALPHA_MODIFIER_V1_INTERFACE, 1, .Core))
+        2 => .Some((bwl.proto.single_pixel_buffer_v1.WP_SINGLE_PIXEL_BUFFER_MANAGER_V1_INTERFACE, 1, .Core))
+        3 => .Some((bwl.proto.tearing_control_v1.WP_TEARING_CONTROL_MANAGER_V1_INTERFACE, 1, .Core))
+        4 => .Some((bwl.proto.fractional_scale_v1.WP_FRACTIONAL_SCALE_MANAGER_V1_INTERFACE, 1, .Core))
+        5 => .Some((bwl.proto.xdg_output_v1.ZXDG_OUTPUT_MANAGER_V1_INTERFACE, 3, .Core))
+        6 => .Some((bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_INTERFACE, 1, .Syncobj))
+        7 => .Some((bwl.proto.xdg_activation_v1.XDG_ACTIVATION_V1_INTERFACE, 1, .XdgShell))
+        8 => .Some((bwl.proto.xdg_toplevel_drag_v1.XDG_TOPLEVEL_DRAG_MANAGER_V1_INTERFACE, 1, .DataDevice))
+        9 => .Some((bwl.proto.primary_selection_v1.ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_INTERFACE, 1, .DataDevice))
+        10 => .Some((bwl.proto.ext_data_control_v1.EXT_DATA_CONTROL_MANAGER_V1_INTERFACE, 1, .DataControl))
+        11 => .Some((bwl.proto.cursor_shape_v1.WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE, 2, .Seat))
+        12 => .Some((bwl.proto.pointer_constraints_v1.ZWP_POINTER_CONSTRAINTS_V1_INTERFACE, 1, .Seat))
+        13 => .Some((bwl.proto.relative_pointer_v1.ZWP_RELATIVE_POINTER_MANAGER_V1_INTERFACE, 1, .Seat))
+        14 => .Some((bwl.proto.keyboard_shortcuts_inhibit_v1.ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_INTERFACE, 1, .Seat))
+        15 => .Some((bwl.proto.ext_idle_notify_v1.EXT_IDLE_NOTIFIER_V1_INTERFACE, 2, .Seat))
+        16 => .Some((bwl.proto.idle_inhibit_v1.ZWP_IDLE_INHIBIT_MANAGER_V1_INTERFACE, 1, .Core))
+        17 => .Some((bwl.proto.virtual_keyboard_v1.ZWP_VIRTUAL_KEYBOARD_MANAGER_V1_INTERFACE, 1, .VirtualKeyboard))
+        18 => .Some((bwl.proto.wlr_layer_shell_v1.ZWLR_LAYER_SHELL_V1_INTERFACE, 4, .LayerShell))
+        19 => .Some((bwl.proto.ext_session_lock_v1.EXT_SESSION_LOCK_MANAGER_V1_INTERFACE, 1, .SessionLock))
+        20 => .Some((bwl.proto.wlr_screencopy_v1.ZWLR_SCREENCOPY_MANAGER_V1_INTERFACE, 3, .Screencopy))
+        21 => .Some((bwl.proto.ext_image_capture_source_v1.EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_INTERFACE, 1, .ImageCopyCapture))
+        22 => .Some((bwl.proto.ext_image_copy_capture_v1.EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_INTERFACE, 1, .ImageCopyCapture))
+        24 => .Some((bwl.proto.color_management_v1.WP_COLOR_MANAGER_V1_INTERFACE, 1, .Core))
+        23 => .Some((bwl.proto.ext_background_effect_v1.EXT_BACKGROUND_EFFECT_MANAGER_V1_INTERFACE, 1, .Core))
+        25 => .Some((bwl.proto.xdg_toplevel_tag_v1.XDG_TOPLEVEL_TAG_MANAGER_V1_INTERFACE, 1, .XdgShell))
+        26 => .Some((bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_MANAGER_V1_INTERFACE, 1, .SecurityContext))
+        _ => .None
+    }
+}
+
+/// A request its object does not have, being of an earlier version.
+@derive(Copy, std.Eq, std.Show)
+priv struct RequestTooNew {
+    since: u32
+}
+
+/// Refuses a request that came with a version later than the one its object has. What the generated lookup does not know is
+/// for the decoder to refuse.
+priv fn check_since(version: u32, since: Option<u32>) fails { RequestTooNew } {
+    if since is .Some(added) && added > version { fail RequestTooNew { since: added } }
+}
+
+// Security contexts.
+
+/// Most sockets of security contexts, in use or being prepared. Each holds two descriptors for as long as its sandbox runs.
+priv const MAX_CONTEXTS: u64 = 256
+
+/// A wp_security_context_v1 that was not committed. It owns both descriptors.
+priv struct ContextDraft {
+    client: ClientId
+    listen_fd: i32
+    close_fd: i32
+    info: SecurityContext
+}
+
+/// A decoded request of wp-security-context-v1.
+priv enum SecurityRequest {
+    Manager(bwl.proto.security_context_v1.WpSecurityContextManagerV1Request)
+    Context(bwl.proto.security_context_v1.WpSecurityContextV1Request)
+}
+
+priv fn decode_security(interface: str, version: u32, opcode: u16, mut r: WireReader, data: [u8], fds: [i32]) -> Option<SecurityRequest> fails { WireError, RequestTooNew } {
+    match interface {
+        "wp_security_context_manager_v1" => {
+            check_since(version, bwl.proto.security_context_v1.wp_security_context_manager_v1_request_since(opcode))?
+            let found = bwl.proto.security_context_v1.decode_wp_security_context_manager_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SecurityRequest.Manager(q) }
+        }
+        "wp_security_context_v1" => {
+            check_since(version, bwl.proto.security_context_v1.wp_security_context_v1_request_since(opcode))?
+            let found = bwl.proto.security_context_v1.decode_wp_security_context_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SecurityRequest.Context(q) }
+        }
+        _ => .None
+    }
+}
+
+/// What the sandbox engine said of client, if it came through a security context. Such a client has only the globals
+/// that [[GlobalScopePolicy.sandboxed]] allows, whatever its World.
+pub fn Compositor.client_security_context(c: Compositor, client: ClientId) -> Option<SecurityContext> {
+    match c.server.client_view(client) {
+        .Some(conn) => conn.security_context.clone()
+        .None => .None
+    }
+}
+
+priv fn compositor_on_security(mut c: Compositor, mut poller: std.sys.Poller, at: Target, request: SecurityRequest)
+    needs { std.sys.Poll, SocketIo, std.sys.Fs } fails { Fault } {
+    match request {
+        .Manager(.Destroy) => compositor_drop_object(mut c, at)
+        .Manager(.CreateListener { id, listen_fd, close_fd }) => {
+            errdefer {
+                SocketIo.close_fd(listen_fd)
+                SocketIo.close_fd(close_fd)
+            }
+            if !is_context_socket(listen_fd, close_fd) {
+                let code = bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_MANAGER_V1_ERROR_INVALID_LISTEN_FD
+                fail fault(at.object, code, "listen_fd is no listening Unix socket, or close_fd cannot be watched")
+            }
+            if c.server.context_count() + c.desktop.contexts.len() >= MAX_CONTEXTS { fail no_memory("too many security contexts") }
+            let tag = compositor_take_tag(mut c)
+            compositor_add_object(mut c, at.client, id, bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_V1_INTERFACE, at.version, tag)?
+            c.desktop.contexts.insert(tag, ContextDraft { client: at.client, listen_fd, close_fd, info: SecurityContext {} })
+        }
+        .Context(q) => c.on_security_context(mut poller, at, q)?
+    }
+}
+
+priv fn Compositor.on_security_context(mut c: Compositor, mut poller: std.sys.Poller, at: Target, q: bwl.proto.security_context_v1.WpSecurityContextV1Request)
+    needs { std.sys.Poll, SocketIo } fails { Fault } {
+    let found = c.desktop.contexts.remove(at.tag)
+    if q is .Destroy {
+        // A committed one lives on in the server.
+        if found is .Some(draft) { close_draft(draft) }
+        compositor_drop_object(mut c, at)
+        return
+    }
+    let .Some(draft) = found else {
+        fail fault(at.object, bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_V1_ERROR_ALREADY_USED, "the security context was committed")
+    }
+    let (info, listen_fd, close_fd) = (draft.info.clone(), draft.listen_fd, draft.close_fd)
+    if q is .Commit {
+        // Neither ID means anything without the engine that gave it.
+        if info.sandbox_engine.is_none() && (info.app_id.is_some() || info.instance_id.is_some()) {
+            close_draft(draft)
+            fail fault(at.object, bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_V1_ERROR_INVALID_METADATA, "an ID needs a sandbox engine")
+        }
+        let .Some(world) = c.homes.lookup(at.client.raw) else {
+            close_draft(draft)
+            return
+        }
+        c.server.add_context(mut poller, world, listen_fd, close_fd, info) catch { e => fail no_memory("the security context cannot be watched: $e") }
+        return
+    }
+    let set = try set_metadata(mut info, at, q)
+    c.desktop.contexts.insert(at.tag, ContextDraft { info: move info, ..draft })
+    if set is .Err(e) { fail e }
+}
+
+/// Takes one of the three texts, each of which is set at most once.
+priv fn set_metadata(mut info: SecurityContext, at: Target, q: bwl.proto.security_context_v1.WpSecurityContextV1Request) fails { Fault } {
+    let (text, known) = match q {
+        .SetSandboxEngine { name } => (name.clone(), info.sandbox_engine.is_some())
+        .SetAppId { app_id } => (app_id.clone(), info.app_id.is_some())
+        .SetInstanceId { instance_id } => (instance_id.clone(), info.instance_id.is_some())
+        .Destroy | .Commit => return
+    }
+    if known { fail fault(at.object, bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_V1_ERROR_ALREADY_SET, "that was set before") }
+    if text.is_empty() { fail fault(at.object, bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_V1_ERROR_INVALID_METADATA, "an empty text names nothing") }
+    match q {
+        .SetSandboxEngine { .. } => info.sandbox_engine = .Some(move text)
+        .SetAppId { .. } => info.app_id = .Some(move text)
+        _ => info.instance_id = .Some(move text)
+    }
+}
+
+/// Whether listen_fd is a Unix stream socket that listens, and close_fd something the poller can watch.
+priv fn is_context_socket(listen_fd: i32, close_fd: i32) -> bool needs { std.sys.Poll, std.sys.Fs } {
+    try {
+        let link = std.sys.Fs.read_link("/proc/self/fd/$listen_fd")?
+        // Paths in it need not be text.
+        let table = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/net/unix")?)
+        if !lists_unix_listener(table, link) { return false }
+        let probe = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut probe) ?? () }
+        std.sys.Poll.register(mut probe, close_fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Whether the kernel's table of Unix sockets has the one a descriptor links to, as "socket:[inode]", listening for streams.
+priv fn lists_unix_listener(table: str, link: str) -> bool {
+    if !link.starts_with("socket:[") || !link.ends_with("]") { return false }
+    let inode = link[8..link.len() - 1]
+    for line in table.lines() {
+        // Num RefCount Protocol Flags Type St Inode Path. A path may hold anything, but comes last.
+        let fields = [word.clone() for word in line.split(" ") if !word.is_empty()]
+        if fields.len() >= 7 && fields[6] == inode { return fields[3] == "00010000" && fields[4] == "0001" }
+    }
+    false
+}
+
+priv fn close_draft(draft: ContextDraft) needs { SocketIo } {
+    SocketIo.close_fd(draft.listen_fd)
+    SocketIo.close_fd(draft.close_fd)
+}
+
+/// Closes what a client that is gone prepared and did not commit.
+priv fn compositor_forget_contexts(mut c: Compositor, client: ClientId) needs { SocketIo } {
+    for draft in c.desktop.contexts.values_view() {
+        if draft.client == client { close_draft(draft) }
+    }
+    c.desktop.contexts.retain { _, draft => draft.client != client }
+}

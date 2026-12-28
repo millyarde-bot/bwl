@@ -20,6 +20,15 @@ pub enum ExtSessionLockManagerV1Request {
     Lock { id: u32 }
 }
 
+/// Version of `ext_session_lock_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_session_lock_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_SESSION_LOCK_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        EXT_SESSION_LOCK_MANAGER_V1_REQ_LOCK => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `ext_session_lock_manager_v1` request; `.None` means an unknown opcode.
 pub fn decode_ext_session_lock_manager_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ExtSessionLockManagerV1Request> fails { bwl.WireError } {
     match opcode {
@@ -86,6 +95,16 @@ pub enum ExtSessionLockV1Request {
     GetLockSurface { id: u32, surface: u32, output: u32 }
     /// `unlock_and_destroy`, destructor.
     UnlockAndDestroy
+}
+
+/// Version of `ext_session_lock_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_session_lock_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_SESSION_LOCK_V1_REQ_DESTROY => .Some(1u32)
+        EXT_SESSION_LOCK_V1_REQ_GET_LOCK_SURFACE => .Some(1u32)
+        EXT_SESSION_LOCK_V1_REQ_UNLOCK_AND_DESTROY => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `ext_session_lock_v1` request; `.None` means an unknown opcode.
@@ -196,6 +215,15 @@ pub enum ExtSessionLockSurfaceV1Request {
     Destroy
     /// `ack_configure`.
     AckConfigure { serial: u32 }
+}
+
+/// Version of `ext_session_lock_surface_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_session_lock_surface_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_SESSION_LOCK_SURFACE_V1_REQ_DESTROY => .Some(1u32)
+        EXT_SESSION_LOCK_SURFACE_V1_REQ_ACK_CONFIGURE => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `ext_session_lock_surface_v1` request; `.None` means an unknown opcode.

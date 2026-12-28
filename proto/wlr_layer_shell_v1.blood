@@ -36,6 +36,15 @@ pub enum ZwlrLayerShellV1Request {
     Destroy
 }
 
+/// Version of `zwlr_layer_shell_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwlr_layer_shell_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWLR_LAYER_SHELL_V1_REQ_GET_LAYER_SURFACE => .Some(1u32)
+        ZWLR_LAYER_SHELL_V1_REQ_DESTROY => .Some(3u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `zwlr_layer_shell_v1` request; `.None` means an unknown opcode.
 pub fn decode_zwlr_layer_shell_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ZwlrLayerShellV1Request> fails { bwl.WireError } {
     match opcode {
@@ -148,6 +157,22 @@ pub enum ZwlrLayerSurfaceV1Request {
     Destroy
     /// `set_layer`, since version 2.
     SetLayer { layer_: u32 }
+}
+
+/// Version of `zwlr_layer_surface_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwlr_layer_surface_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWLR_LAYER_SURFACE_V1_REQ_SET_SIZE => .Some(1u32)
+        ZWLR_LAYER_SURFACE_V1_REQ_SET_ANCHOR => .Some(1u32)
+        ZWLR_LAYER_SURFACE_V1_REQ_SET_EXCLUSIVE_ZONE => .Some(1u32)
+        ZWLR_LAYER_SURFACE_V1_REQ_SET_MARGIN => .Some(1u32)
+        ZWLR_LAYER_SURFACE_V1_REQ_SET_KEYBOARD_INTERACTIVITY => .Some(1u32)
+        ZWLR_LAYER_SURFACE_V1_REQ_GET_POPUP => .Some(1u32)
+        ZWLR_LAYER_SURFACE_V1_REQ_ACK_CONFIGURE => .Some(1u32)
+        ZWLR_LAYER_SURFACE_V1_REQ_DESTROY => .Some(1u32)
+        ZWLR_LAYER_SURFACE_V1_REQ_SET_LAYER => .Some(2u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `zwlr_layer_surface_v1` request; `.None` means an unknown opcode.

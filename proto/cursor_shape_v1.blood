@@ -24,6 +24,16 @@ pub enum WpCursorShapeManagerV1Request {
     GetTabletToolV2 { cursor_shape_device: u32, tablet_tool: u32 }
 }
 
+/// Version of `wp_cursor_shape_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wp_cursor_shape_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WP_CURSOR_SHAPE_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        WP_CURSOR_SHAPE_MANAGER_V1_REQ_GET_POINTER => .Some(1u32)
+        WP_CURSOR_SHAPE_MANAGER_V1_REQ_GET_TABLET_TOOL_V2 => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `wp_cursor_shape_manager_v1` request; `.None` means an unknown opcode.
 pub fn decode_wp_cursor_shape_manager_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<WpCursorShapeManagerV1Request> fails { bwl.WireError } {
     match opcode {
@@ -162,6 +172,15 @@ pub enum WpCursorShapeDeviceV1Request {
     Destroy
     /// `set_shape`.
     SetShape { serial: u32, shape: u32 }
+}
+
+/// Version of `wp_cursor_shape_device_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wp_cursor_shape_device_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WP_CURSOR_SHAPE_DEVICE_V1_REQ_DESTROY => .Some(1u32)
+        WP_CURSOR_SHAPE_DEVICE_V1_REQ_SET_SHAPE => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `wp_cursor_shape_device_v1` request; `.None` means an unknown opcode.

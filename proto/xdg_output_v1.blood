@@ -20,6 +20,15 @@ pub enum ZxdgOutputManagerV1Request {
     GetXdgOutput { id: u32, output: u32 }
 }
 
+/// Version of `zxdg_output_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zxdg_output_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZXDG_OUTPUT_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        ZXDG_OUTPUT_MANAGER_V1_REQ_GET_XDG_OUTPUT => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `zxdg_output_manager_v1` request; `.None` means an unknown opcode.
 pub fn decode_zxdg_output_manager_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ZxdgOutputManagerV1Request> fails { bwl.WireError } {
     match opcode {
@@ -75,6 +84,14 @@ pub const ZXDG_OUTPUT_V1_EVT_DESCRIPTION: u16 = 4u16
 pub enum ZxdgOutputV1Request {
     /// `destroy`, destructor.
     Destroy
+}
+
+/// Version of `zxdg_output_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zxdg_output_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZXDG_OUTPUT_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `zxdg_output_v1` request; `.None` means an unknown opcode.

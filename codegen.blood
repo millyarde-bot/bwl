@@ -70,6 +70,7 @@ priv fn push_direction(mut out: str, iface: InterfaceSpec, dir: Direction) {
         return
     }
     push_message_enum(mut out, iface, dir)
+    if dir is .Request { push_since(mut out, iface) }
     push_decoder(mut out, iface, dir)
     for msg in messages_of(iface, dir) {
         push_encoder(mut out, iface, msg, dir)
@@ -99,6 +100,16 @@ priv fn push_message_enum(mut out: str, iface: InterfaceSpec, dir: Direction) {
         out.push("\n")
     }
     out.push("}\n")
+}
+
+/// Writes the lookup of the version that brought each request. An object bound in an earlier one does not have it.
+priv fn push_since(mut out: str, iface: InterfaceSpec) {
+    out.push("\n/// Version of `${iface.name}` that added the request `opcode`; `.None` means an unknown opcode.\n")
+    out.push("pub fn ${iface.name}_request_since(opcode: u16) -> Option<u32> {\n    match opcode {\n")
+    for msg in iface.requests {
+        out.push("        ${opcode_const(iface, msg, .Request)} => .Some(${msg.since}u32)\n")
+    }
+    out.push("        _ => .None\n    }\n}\n")
 }
 
 priv fn push_decoder(mut out: str, iface: InterfaceSpec, dir: Direction) {

@@ -23,6 +23,15 @@ pub enum XdgToplevelDragManagerV1Request {
     GetXdgToplevelDrag { id: u32, data_source: u32 }
 }
 
+/// Version of `xdg_toplevel_drag_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn xdg_toplevel_drag_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        XDG_TOPLEVEL_DRAG_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        XDG_TOPLEVEL_DRAG_MANAGER_V1_REQ_GET_XDG_TOPLEVEL_DRAG => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `xdg_toplevel_drag_manager_v1` request; `.None` means an unknown opcode.
 pub fn decode_xdg_toplevel_drag_manager_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<XdgToplevelDragManagerV1Request> fails { bwl.WireError } {
     match opcode {
@@ -76,6 +85,15 @@ pub enum XdgToplevelDragV1Request {
     Destroy
     /// `attach`.
     Attach { toplevel: u32, x_offset: i32, y_offset: i32 }
+}
+
+/// Version of `xdg_toplevel_drag_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn xdg_toplevel_drag_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        XDG_TOPLEVEL_DRAG_V1_REQ_DESTROY => .Some(1u32)
+        XDG_TOPLEVEL_DRAG_V1_REQ_ATTACH => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `xdg_toplevel_drag_v1` request; `.None` means an unknown opcode.

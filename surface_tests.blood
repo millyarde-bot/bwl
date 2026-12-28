@@ -1211,3 +1211,82 @@ test "the checks catch planted bugs" {
         model_caught("lost_region", SurfaceModel { plant: .LoseCachedRegion, regions: true, ..tree }, "step", "region"),
     ])
 }
+
+/// A change of every extension there is, told from another by n.
+priv fn every_ext(n: u32) -> SurfaceExt {
+    let ops: Vec<RegionOp> = [RegionOp { add: true, rect: Rect { x: 0, y: 0, width: n.to_i32(), height: 1 } }]
+    SurfaceExt {
+        commit_seq: n.to_u64(), transform: .Some(n % 8), opaque: .Some(ops.clone()), alpha: .Some(n), tearing: .Some(n % 2 == 1),
+        release: .Some(ReleasePoint { timeline: 1, point: n.to_u64() }), offset: .Some((n.to_i32(), 0)),
+        color_desc: .Some(.Some(SurfaceColorDesc { identity: n })), blur_region: .Some(.Some(ops)),
+    }
+}
+
+/// Whether the surface has all that [[every_ext]] says for n.
+priv fn has_ext(s: SurfaceState, n: u32) -> bool {
+    let wanted = every_ext(n)
+    surface_ext_of(s) == SurfaceExt { commit_seq: 0, release: .None, offset: .None, ..wanted }
+}
+
+test "surface extensions: every field goes from pending through cached to committed, the later commit winning field by field" {
+    let t = SurfaceTable.new()
+    let parent = t.create_surface(1, 10)
+    let child = t.create_surface(1, 11)
+    t.assign_subsurface(child, parent)?
+    let .Some(at) = surface_find(t, child) else { fail std.NotFound {} }
+    let plain = surface_ext_of(t.surfaces[at])
+    t.surfaces[at].pending_ext = every_ext(3)
+    t.commit(child)?
+    // The second of the cached commits says little, and the rest is the first one's.
+    t.surfaces[at].pending_ext = SurfaceExt { commit_seq: 4, alpha: .Some(9), blur_region: .Some(.None) }
+    t.commit(child)?
+    assert surface_ext_of(t.surfaces[at]) == plain && t.surfaces[at].pending_ext == SurfaceExt {} && t.surfaces[at].commit_seq == 0
+    t.commit(parent)?
+    let s = t.surfaces[at].clone()
+    assert surface_ext_of(s) == SurfaceExt { commit_seq: 0, release: .None, offset: .None, alpha: .Some(9), blur_region: .Some(.None), ..every_ext(3) }
+    assert s.commit_seq == 4 && s.origin_x == 3 && s.cached is .None
+    // Without a buffer there is nothing to release.
+    assert s.release is .None
+}
+
+test "surface extensions: a renewed surface keeps what showed, what was cached and what was pending, but no release point" {
+    let t = SurfaceTable.new()
+    let parent = t.create_surface(1, 10)
+    let old = t.create_surface(1, 11)
+    let new = t.create_surface(1, 11)
+    t.assign_subsurface(old, parent)?
+    let .Some(from) = surface_find(t, old) else { fail std.NotFound {} }
+    let .Some(to) = surface_find(t, new) else { fail std.NotFound {} }
+    t.surfaces[from].pending_ext = every_ext(3)
+    t.commit(old)?
+    t.commit(parent)?
+    assert has_ext(t.surfaces[from], 3)
+    copy_surface_state(mut t, old, new)
+    assert has_ext(t.surfaces[to], 3) && t.surfaces[to].pending_ext == SurfaceExt {}
+    t.surfaces[from].pending_ext = every_ext(5)
+    t.commit(old)?
+    t.surfaces[from].pending_ext = every_ext(6)
+    copy_surface_state(mut t, old, new)
+    assert has_ext(t.surfaces[from], 3) && has_ext(t.surfaces[to], 5)
+    assert t.surfaces[to].pending_ext == SurfaceExt { release: .None, ..every_ext(6) }
+    assert t.surfaces[to].commit_seq == 0 && t.surfaces[to].origin_x == 0 && t.surfaces[to].release is .None
+}
+
+test "surface extensions: only a change of what is drawn asks for a redraw, and a release point goes with its buffer" {
+    let s = SurfaceState { id: SurfaceId { raw: 1 }, client_id: 1, wl_surface_obj: 2 }
+    let points: Vec<ReleasePoint> = []
+    assert !surface_ext_commit(mut s, SurfaceExt {}, false, mut points)
+    assert !surface_ext_apply(mut s, SurfaceExt { tearing: .Some(true), opaque: every_ext(1).opaque })
+    for change in [SurfaceExt { transform: .Some(1) }, SurfaceExt { alpha: .Some(7) }, SurfaceExt { color_desc: every_ext(2).color_desc }, SurfaceExt { blur_region: every_ext(2).blur_region }] {
+        assert surface_ext_apply(mut s, change) && !surface_ext_apply(mut s, change)
+    }
+    let first = SurfaceExt { release: every_ext(1).release }
+    surface_ext_commit(mut s, first, true, mut points)
+    surface_ext_commit(mut s, SurfaceExt { release: every_ext(2).release }, false, mut points)
+    assert points.is_empty() && s.release == first.release
+    surface_ext_commit(mut s, SurfaceExt {}, true, mut points)
+    assert points == [ReleasePoint { timeline: 1, point: 1 }] && s.release is .None
+    let merged = every_ext(1)
+    surface_ext_merge(mut merged, SurfaceExt { commit_seq: 2, release: every_ext(2).release }, false)
+    assert merged == SurfaceExt { commit_seq: 2, ..every_ext(1) }
+}

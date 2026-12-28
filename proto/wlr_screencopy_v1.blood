@@ -24,6 +24,16 @@ pub enum ZwlrScreencopyManagerV1Request {
     Destroy
 }
 
+/// Version of `zwlr_screencopy_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwlr_screencopy_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWLR_SCREENCOPY_MANAGER_V1_REQ_CAPTURE_OUTPUT => .Some(1u32)
+        ZWLR_SCREENCOPY_MANAGER_V1_REQ_CAPTURE_OUTPUT_REGION => .Some(1u32)
+        ZWLR_SCREENCOPY_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `zwlr_screencopy_manager_v1` request; `.None` means an unknown opcode.
 pub fn decode_zwlr_screencopy_manager_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ZwlrScreencopyManagerV1Request> fails { bwl.WireError } {
     match opcode {
@@ -125,6 +135,16 @@ pub enum ZwlrScreencopyFrameV1Request {
     Destroy
     /// `copy_with_damage`, since version 2.
     CopyWithDamage { buffer: u32 }
+}
+
+/// Version of `zwlr_screencopy_frame_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwlr_screencopy_frame_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWLR_SCREENCOPY_FRAME_V1_REQ_COPY => .Some(1u32)
+        ZWLR_SCREENCOPY_FRAME_V1_REQ_DESTROY => .Some(1u32)
+        ZWLR_SCREENCOPY_FRAME_V1_REQ_COPY_WITH_DAMAGE => .Some(2u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `zwlr_screencopy_frame_v1` request; `.None` means an unknown opcode.

@@ -32,6 +32,16 @@ pub enum ZwpPointerConstraintsV1Request {
     ConfinePointer { id: u32, surface: u32, pointer: u32, region_: Option<u32>, lifetime: u32 }
 }
 
+/// Version of `zwp_pointer_constraints_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_pointer_constraints_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_POINTER_CONSTRAINTS_V1_REQ_DESTROY => .Some(1u32)
+        ZWP_POINTER_CONSTRAINTS_V1_REQ_LOCK_POINTER => .Some(1u32)
+        ZWP_POINTER_CONSTRAINTS_V1_REQ_CONFINE_POINTER => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `zwp_pointer_constraints_v1` request; `.None` means an unknown opcode.
 pub fn decode_zwp_pointer_constraints_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ZwpPointerConstraintsV1Request> fails { bwl.WireError } {
     match opcode {
@@ -115,6 +125,16 @@ pub enum ZwpLockedPointerV1Request {
     SetCursorPositionHint { surface_x: bwl.Fixed, surface_y: bwl.Fixed }
     /// `set_region`.
     SetRegion { region_: Option<u32> }
+}
+
+/// Version of `zwp_locked_pointer_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_locked_pointer_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_LOCKED_POINTER_V1_REQ_DESTROY => .Some(1u32)
+        ZWP_LOCKED_POINTER_V1_REQ_SET_CURSOR_POSITION_HINT => .Some(1u32)
+        ZWP_LOCKED_POINTER_V1_REQ_SET_REGION => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `zwp_locked_pointer_v1` request; `.None` means an unknown opcode.
@@ -218,6 +238,15 @@ pub enum ZwpConfinedPointerV1Request {
     Destroy
     /// `set_region`.
     SetRegion { region_: Option<u32> }
+}
+
+/// Version of `zwp_confined_pointer_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_confined_pointer_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_CONFINED_POINTER_V1_REQ_DESTROY => .Some(1u32)
+        ZWP_CONFINED_POINTER_V1_REQ_SET_REGION => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `zwp_confined_pointer_v1` request; `.None` means an unknown opcode.

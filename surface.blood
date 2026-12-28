@@ -207,20 +207,6 @@ priv struct SubsurfacePlacement {
     y: i32
 }
 
-/// What a commit carries for the protocols that extend `wl_surface`.
-@derive(std.Eq, std.Hash, std.Show)
-priv struct ExtraChange {
-    /// The compositor's number for the commit, or `0`.
-    commit_seq: u64 = 0
-    transform: Option<u32> = .None
-    opaque: Option<Vec<RegionOp>> = .None
-    alpha: Option<u32> = .None
-    tearing: Option<bool> = .None
-    release: Option<ReleasePoint> = .None
-    /// What `wl_surface.offset` asked for.
-    offset: Option<(i32, i32)> = .None
-}
-
 /// Everything one commit carries, waiting to be applied.
 @derive(std.Eq, std.Hash, std.Show)
 priv struct SurfaceChange {
@@ -230,13 +216,11 @@ priv struct SurfaceChange {
     frame_callbacks: Vec<u32>
     window_geometry: Option<Rect>
     input_region: Option<InputRegion>
-    color_desc: Option<Option<SurfaceColorDesc>> = .None
-    blur_region: Option<Option<Vec<RegionOp>>> = .None
     buffer_scale: Option<i32>
     viewport: Option<ViewportState>
     below: Vec<SubsurfacePlacement>
     above: Vec<SubsurfacePlacement>
-    extra: ExtraChange = ExtraChange {}
+    ext: SurfaceExt = SurfaceExt {}
 }
 
 /// One surface. Stacking lists run bottom to top.
@@ -255,9 +239,6 @@ pub struct SurfaceState {
     pub pending_frame_callbacks: Vec<u32> = []
     pub pending_window_geometry: Option<Rect> = .None
     pub pending_input_region: Option<InputRegion> = .None
-    pending_color_desc: Option<Option<SurfaceColorDesc>> = .None
-    /// No change, a pending clear, or a snapshot of the requested region.
-    pending_blur_region: Option<Option<Vec<RegionOp>>> = .None
     pub pending_buffer_scale: Option<i32> = .None
     pub pending_viewport: Option<ViewportState> = .None
     pub committed_buffer: Option<BufferRef> = .None
@@ -290,7 +271,8 @@ pub struct SurfaceState {
     /// The sum of the offsets of the commits applied, which move the image of a cursor or a drag.
     priv origin_x: i32 = 0
     priv origin_y: i32 = 0
-    priv pending_extra: ExtraChange = ExtraChange {}
+    /// What the extensions of the surface ask of the next commit.
+    priv pending_ext: SurfaceExt = SurfaceExt {}
     /// The release point of the commit that brought `committed_buffer`.
     priv release: Option<ReleasePoint> = .None
     pub subsurfaces_below: Vec<SurfaceId> = []
@@ -428,7 +410,7 @@ pub fn SurfaceTable.destroy_surface(mut t: SurfaceTable, id: SurfaceId) -> Optio
     if gone.release is .Some(point) { t.orphaned_points.push(point) }
     let cached: Option<BufferRef> = match gone.cached {
         .Some(change) => {
-            if change.extra.release is .Some(point) { t.orphaned_points.push(point) }
+            if change.ext.release is .Some(point) { t.orphaned_points.push(point) }
             surface_attached(change.buffer)
         }
         .None => .None
@@ -457,36 +439,36 @@ pub fn SurfaceTable.take_orphaned_points(mut t: SurfaceTable) -> Vec<ReleasePoin
 pub fn SurfaceTable.set_buffer_transform(mut t: SurfaceTable, id: SurfaceId, transform: u32) fails { SurfaceError } {
     let at = t.index_of(id)?
     if transform > 7 { fail .InvalidGeometry }
-    t.surfaces[at].pending_extra.transform = .Some(transform)
+    t.surfaces[at].pending_ext.transform = .Some(transform)
 }
 
 /// Sets where the next commit promises opaque pixels.
 pub fn SurfaceTable.set_opaque_region(mut t: SurfaceTable, id: SurfaceId, move ops: Vec<RegionOp>) fails { SurfaceError } {
     let at = t.index_of(id)?
-    t.surfaces[at].pending_extra.opaque = .Some(move ops)
+    t.surfaces[at].pending_ext.opaque = .Some(move ops)
 }
 
 pub fn SurfaceTable.set_alpha_multiplier(mut t: SurfaceTable, id: SurfaceId, factor: u32) fails { SurfaceError } {
     let at = t.index_of(id)?
-    t.surfaces[at].pending_extra.alpha = .Some(factor)
+    t.surfaces[at].pending_ext.alpha = .Some(factor)
 }
 
 pub fn SurfaceTable.set_tearing(mut t: SurfaceTable, id: SurfaceId, tearing: bool) fails { SurfaceError } {
     let at = t.index_of(id)?
-    t.surfaces[at].pending_extra.tearing = .Some(tearing)
+    t.surfaces[at].pending_ext.tearing = .Some(tearing)
 }
 
 /// Sets how far the next commit moves the content.
 pub fn SurfaceTable.set_offset(mut t: SurfaceTable, id: SurfaceId, x: i32, y: i32) fails { SurfaceError } {
     let at = t.index_of(id)?
-    t.surfaces[at].pending_extra.offset = .Some((x, y))
+    t.surfaces[at].pending_ext.offset = .Some((x, y))
 }
 
 /// Numbers the next commit and gives it the release point of its buffer.
 pub fn SurfaceTable.stamp_commit(mut t: SurfaceTable, id: SurfaceId, seq: u64, release: Option<ReleasePoint>) fails { SurfaceError } {
     let at = t.index_of(id)?
-    t.surfaces[at].pending_extra.commit_seq = seq
-    t.surfaces[at].pending_extra.release = release
+    t.surfaces[at].pending_ext.commit_seq = seq
+    t.surfaces[at].pending_ext.release = release
 }
 
 /// The rectangles, none overlapping another, a region covers. Past `limit` of them it leaves some out, so that
@@ -614,7 +596,7 @@ pub fn SurfaceTable.set_input_region(mut t: SurfaceTable, id: SurfaceId, area: I
 /// Sets the background blur region for the next commit. A null region removes blur.
 pub fn SurfaceTable.set_blur_region(mut t: SurfaceTable, id: SurfaceId, area: Option<Vec<RegionOp>>) fails { SurfaceError } {
     let at = t.index_of(id)?
-    t.surfaces[at].pending_blur_region = .Some(area.clone())
+    t.surfaces[at].pending_ext.blur_region = .Some(area.clone())
 }
 
 /// Sets how many buffer pixels, along each side, one surface unit takes from the next commit on.
@@ -697,10 +679,10 @@ priv fn surface_next_content(s: SurfaceState) -> Option<(BufferRef, i32, Viewpor
 /// The transform the surface has once its pending commit, and a cached one before it, are applied.
 priv fn surface_next_transform(s: SurfaceState) -> u32 {
     let cached: Option<u32> = match s.cached {
-        .Some(change) => change.extra.transform
+        .Some(change) => change.ext.transform
         .None => .None
     }
-    s.pending_extra.transform ?? cached ?? s.buffer_transform
+    s.pending_ext.transform ?? cached ?? s.buffer_transform
 }
 
 /// Makes the surface an `xdg_surface`, which must not have a role or a buffer yet.
@@ -931,9 +913,9 @@ pub fn SurfaceTable.commit(mut t: SurfaceTable, id: SurfaceId) -> CommitOutcome 
     surface_check_commit(t.surfaces[at])?
     let released: Vec<BufferRef> = []
     let points: Vec<ReleasePoint> = []
-    let change = t.take_pending(at)
+    let change = take_pending_state(mut t, at)
     if surface_take_cached(mut t.surfaces[at]) is .Some(earlier) {
-        if earlier.extra.release is .Some(point) && change.buffer != .Unchanged { points.push(point) }
+        if earlier.ext.release is .Some(point) && change.buffer != .Unchanged { points.push(point) }
         change = surface_merge(move earlier, move change, t.surfaces[at].committed_buffer, mut released)
     }
     if surface_is_synchronized(t, id) {
@@ -1132,39 +1114,6 @@ priv fn SurfaceTable.place(mut t: SurfaceTable, id: SurfaceId, sibling: SurfaceI
     surface_restack(mut t.surfaces[parent], id, sibling, above)
 }
 
-/// Moves the pending state of the surface at `at` out, with the places of its children.
-priv fn SurfaceTable.take_pending(mut t: SurfaceTable, at: u64) -> SurfaceChange {
-    let below = t.placements(t.surfaces[at].pending_below)
-    let above = t.placements(t.surfaces[at].pending_above)
-    SurfaceChange {
-        buffer: std.mem.replace(mut t.surfaces[at].pending_buffer, .Unchanged),
-        damage: std.mem.replace(mut t.surfaces[at].pending_damage, []),
-        buffer_damage: std.mem.replace(mut t.surfaces[at].pending_buffer_damage, []),
-        frame_callbacks: std.mem.replace(mut t.surfaces[at].pending_frame_callbacks, []),
-        window_geometry: std.mem.replace(mut t.surfaces[at].pending_window_geometry, .None),
-        input_region: std.mem.replace(mut t.surfaces[at].pending_input_region, .None),
-        color_desc: std.mem.replace(mut t.surfaces[at].pending_color_desc, .None),
-        blur_region: std.mem.replace(mut t.surfaces[at].pending_blur_region, .None),
-        buffer_scale: std.mem.replace(mut t.surfaces[at].pending_buffer_scale, .None),
-        viewport: std.mem.replace(mut t.surfaces[at].pending_viewport, .None),
-        below: move below,
-        above: move above,
-        extra: std.mem.replace(mut t.surfaces[at].pending_extra, ExtraChange {}),
-    }
-}
-
-priv fn SurfaceTable.placements(t: SurfaceTable, children: Vec<SurfaceId>) -> Vec<SubsurfacePlacement> {
-    let out = Vec.with_capacity<SubsurfacePlacement>(children.len())
-    for surface in children {
-        if surface_find(t, surface) is .Some(at) {
-            if t.surfaces[at].subsurface is .Some(sub) {
-                out.push(SubsurfacePlacement { surface, x: sub.pending_x, y: sub.pending_y })
-            }
-        }
-    }
-    out
-}
-
 /// Applies `change` to the surface at `at`, then every commit cached below it.
 priv fn SurfaceTable.apply_tree(mut t: SurfaceTable, at: u64, move change: Option<SurfaceChange>) -> CommitOutcome {
     let out = CommitOutcome {}
@@ -1241,39 +1190,19 @@ priv fn surface_apply(mut s: SurfaceState, move change: SurfaceChange, moved: bo
         .Attach { dx, dy, .. } => (dx, dy)
         .Unchanged | .Detach => (0, 0)
     }
-    let by = change.extra.offset ?? (0, 0)
-    s.origin_x = surface_clamp_i32(s.origin_x.to_i64() + dx.to_i64() + by.0.to_i64())
-    s.origin_y = surface_clamp_i32(s.origin_y.to_i64() + dy.to_i64() + by.1.to_i64())
+    s.origin_x = surface_clamp_i32(s.origin_x.to_i64() + dx.to_i64())
+    s.origin_y = surface_clamp_i32(s.origin_y.to_i64() + dy.to_i64())
     let swapped = buffer != s.committed_buffer
     if swapped && s.committed_buffer is .Some(old) {
         out.released_buffers.push(old)
     }
     s.committed_buffer = buffer
-    if change.buffer != .Unchanged {
-        if s.release is .Some(point) { out.released_points.push(point) }
-        s.release = change.extra.release
-    }
+    let redrawn = surface_ext_commit(mut s, change.ext, change.buffer != .Unchanged, mut out.released_points)
     let scale = change.buffer_scale ?? s.buffer_scale
     let viewport = change.viewport ?? s.viewport
-    let transform = change.extra.transform ?? s.buffer_transform
-    let alpha = change.extra.alpha ?? s.alpha_multiplier
-    let resized = scale != s.buffer_scale || viewport != s.viewport || transform != s.buffer_transform || alpha != s.alpha_multiplier
-    // A changed effect needs a redraw even without a new buffer or client damage.
-    if change.color_desc is .Some(desc) && desc != s.color_desc {
-        s.color_desc = desc.clone()
-        resized = true
-    }
-    if change.blur_region is .Some(area) && area != s.blur_region {
-        s.blur_region = area.clone()
-        resized = true
-    }
+    let resized = redrawn || scale != s.buffer_scale || viewport != s.viewport
     s.buffer_scale = scale
     s.viewport = viewport
-    s.buffer_transform = transform
-    s.alpha_multiplier = alpha
-    s.tearing = change.extra.tearing ?? s.tearing
-    if change.extra.opaque is .Some(ops) { s.opaque_region = ops.clone() }
-    if change.extra.commit_seq != 0 { s.commit_seq = change.extra.commit_seq }
 
     let drawn = !change.damage.is_empty() || !change.buffer_damage.is_empty()
     if swapped || (buffer.is_some() && (restacked || resized || drawn)) {
@@ -1304,23 +1233,13 @@ priv fn surface_merge(move first: SurfaceChange, move second: SurfaceChange, com
             released.push(buffer)
         }
         merged.buffer = second.buffer
-        merged.extra.release = second.extra.release
     }
-    merged.extra.commit_seq = second.extra.commit_seq
-    if second.extra.transform.is_some() { merged.extra.transform = second.extra.transform }
-    if second.extra.alpha.is_some() { merged.extra.alpha = second.extra.alpha }
-    if second.extra.tearing.is_some() { merged.extra.tearing = second.extra.tearing }
-    if second.extra.opaque.is_some() { merged.extra.opaque = second.extra.opaque.clone() }
-    if second.extra.offset.is_some() { merged.extra.offset = second.extra.offset }
+    surface_ext_merge(mut merged.ext, second.ext, second.buffer != .Unchanged)
     if second.window_geometry.is_some() {
         merged.window_geometry = second.window_geometry
     }
     if second.input_region.is_some() {
         merged.input_region = second.input_region.clone()
-    }
-    if second.color_desc.is_some() { merged.color_desc = second.color_desc.clone() }
-    if second.blur_region.is_some() {
-        merged.blur_region = second.blur_region.clone()
     }
     if second.buffer_scale.is_some() {
         merged.buffer_scale = second.buffer_scale

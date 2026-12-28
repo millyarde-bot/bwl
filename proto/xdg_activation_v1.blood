@@ -24,6 +24,16 @@ pub enum XdgActivationV1Request {
     Activate { token: str, surface: u32 }
 }
 
+/// Version of `xdg_activation_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn xdg_activation_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        XDG_ACTIVATION_V1_REQ_DESTROY => .Some(1u32)
+        XDG_ACTIVATION_V1_REQ_GET_ACTIVATION_TOKEN => .Some(1u32)
+        XDG_ACTIVATION_V1_REQ_ACTIVATE => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `xdg_activation_v1` request; `.None` means an unknown opcode.
 pub fn decode_xdg_activation_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<XdgActivationV1Request> fails { bwl.WireError } {
     match opcode {
@@ -102,6 +112,18 @@ pub enum XdgActivationTokenV1Request {
     Commit
     /// `destroy`, destructor.
     Destroy
+}
+
+/// Version of `xdg_activation_token_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn xdg_activation_token_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        XDG_ACTIVATION_TOKEN_V1_REQ_SET_SERIAL => .Some(1u32)
+        XDG_ACTIVATION_TOKEN_V1_REQ_SET_APP_ID => .Some(1u32)
+        XDG_ACTIVATION_TOKEN_V1_REQ_SET_SURFACE => .Some(1u32)
+        XDG_ACTIVATION_TOKEN_V1_REQ_COMMIT => .Some(1u32)
+        XDG_ACTIVATION_TOKEN_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `xdg_activation_token_v1` request; `.None` means an unknown opcode.

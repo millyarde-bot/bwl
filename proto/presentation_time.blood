@@ -28,6 +28,15 @@ pub enum WpPresentationRequest {
     Feedback { surface: u32, callback: u32 }
 }
 
+/// Version of `wp_presentation` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wp_presentation_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WP_PRESENTATION_REQ_DESTROY => .Some(1u32)
+        WP_PRESENTATION_REQ_FEEDBACK => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `wp_presentation` request; `.None` means an unknown opcode.
 pub fn decode_wp_presentation_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<WpPresentationRequest> fails { bwl.WireError } {
     match opcode {

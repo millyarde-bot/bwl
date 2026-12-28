@@ -20,6 +20,15 @@ pub enum WpSinglePixelBufferManagerV1Request {
     CreateU32RgbaBuffer { id: u32, r: u32, g: u32, b: u32, a: u32 }
 }
 
+/// Version of `wp_single_pixel_buffer_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn wp_single_pixel_buffer_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        WP_SINGLE_PIXEL_BUFFER_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        WP_SINGLE_PIXEL_BUFFER_MANAGER_V1_REQ_CREATE_U32_RGBA_BUFFER => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `wp_single_pixel_buffer_manager_v1` request; `.None` means an unknown opcode.
 pub fn decode_wp_single_pixel_buffer_manager_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<WpSinglePixelBufferManagerV1Request> fails { bwl.WireError } {
     match opcode {

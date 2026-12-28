@@ -24,6 +24,16 @@ pub enum ZwpPrimarySelectionDeviceManagerV1Request {
     Destroy
 }
 
+/// Version of `zwp_primary_selection_device_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_primary_selection_device_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_REQ_CREATE_SOURCE => .Some(1u32)
+        ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_REQ_GET_DEVICE => .Some(1u32)
+        ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `zwp_primary_selection_device_manager_v1` request; `.None` means an unknown opcode.
 pub fn decode_zwp_primary_selection_device_manager_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ZwpPrimarySelectionDeviceManagerV1Request> fails { bwl.WireError } {
     match opcode {
@@ -89,6 +99,15 @@ pub enum ZwpPrimarySelectionDeviceV1Request {
     SetSelection { source: Option<u32>, serial: u32 }
     /// `destroy`, destructor.
     Destroy
+}
+
+/// Version of `zwp_primary_selection_device_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_primary_selection_device_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_PRIMARY_SELECTION_DEVICE_V1_REQ_SET_SELECTION => .Some(1u32)
+        ZWP_PRIMARY_SELECTION_DEVICE_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `zwp_primary_selection_device_v1` request; `.None` means an unknown opcode.
@@ -184,6 +203,15 @@ pub enum ZwpPrimarySelectionOfferV1Request {
     Destroy
 }
 
+/// Version of `zwp_primary_selection_offer_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_primary_selection_offer_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_PRIMARY_SELECTION_OFFER_V1_REQ_RECEIVE => .Some(1u32)
+        ZWP_PRIMARY_SELECTION_OFFER_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `zwp_primary_selection_offer_v1` request; `.None` means an unknown opcode.
 pub fn decode_zwp_primary_selection_offer_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ZwpPrimarySelectionOfferV1Request> fails { bwl.WireError } {
     match opcode {
@@ -263,6 +291,15 @@ pub enum ZwpPrimarySelectionSourceV1Request {
     Offer { mime_type: str }
     /// `destroy`, destructor.
     Destroy
+}
+
+/// Version of `zwp_primary_selection_source_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_primary_selection_source_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_PRIMARY_SELECTION_SOURCE_V1_REQ_OFFER => .Some(1u32)
+        ZWP_PRIMARY_SELECTION_SOURCE_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `zwp_primary_selection_source_v1` request; `.None` means an unknown opcode.

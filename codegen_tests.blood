@@ -276,3 +276,64 @@ test "generated decoders answer None for unknown opcodes and fail on malformed a
     let missing = try bwl.proto.wayland.decode_wl_shm_request(r3.header.opcode, mut r3, data, no_fds)
     assert missing is .Err(.MissingFd)
 }
+
+test "every module of a protocol the pinned packages have matches a fresh generation" {
+    let staging: Vec<(str, str)> = [
+        ("alpha-modifier/alpha-modifier-v1", "alpha_modifier_v1"), ("color-management/color-management-v1", "color_management_v1"),
+        ("cursor-shape/cursor-shape-v1", "cursor_shape_v1"), ("ext-background-effect/ext-background-effect-v1", "ext_background_effect_v1"),
+        ("ext-data-control/ext-data-control-v1", "ext_data_control_v1"), ("ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1", "ext_foreign_toplevel_list_v1"),
+        ("ext-idle-notify/ext-idle-notify-v1", "ext_idle_notify_v1"), ("ext-session-lock/ext-session-lock-v1", "ext_session_lock_v1"),
+        ("fractional-scale/fractional-scale-v1", "fractional_scale_v1"), ("linux-drm-syncobj/linux-drm-syncobj-v1", "linux_drm_syncobj_v1"),
+        ("security-context/security-context-v1", "security_context_v1"), ("single-pixel-buffer/single-pixel-buffer-v1", "single_pixel_buffer_v1"),
+        ("tearing-control/tearing-control-v1", "tearing_control_v1"), ("xdg-activation/xdg-activation-v1", "xdg_activation_v1"),
+        ("xdg-toplevel-drag/xdg-toplevel-drag-v1", "xdg_toplevel_drag_v1"), ("xdg-toplevel-tag/xdg-toplevel-tag-v1", "xdg_toplevel_tag_v1"),
+    ]
+    let settled: Vec<(str, str)> = [
+        ("/stable/linux-dmabuf/linux-dmabuf-v1", "linux_dmabuf_v1"), ("/stable/presentation-time/presentation-time", "presentation_time"),
+        ("/stable/viewporter/viewporter", "viewporter"), ("/unstable/idle-inhibit/idle-inhibit-unstable-v1", "idle_inhibit_v1"),
+        ("/unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1", "keyboard_shortcuts_inhibit_v1"),
+        ("/unstable/pointer-constraints/pointer-constraints-unstable-v1", "pointer_constraints_v1"),
+        ("/unstable/primary-selection/primary-selection-unstable-v1", "primary_selection_v1"),
+        ("/unstable/relative-pointer/relative-pointer-unstable-v1", "relative_pointer_v1"),
+        ("/unstable/xdg-decoration/xdg-decoration-unstable-v1", "xdg_decoration_v1"), ("/unstable/xdg-output/xdg-output-unstable-v1", "xdg_output_v1"),
+    ]
+    for s in staging { settled.push(("/staging/${s.0}", s.1.clone())) }
+    provide { std.sys.Host } {
+        for (path, module) in settled {
+            let spec = load_spec(pinned("BWL_WAYLAND_PROTOCOLS_DIR", "$path.xml")?)?
+            assert codegen_protocol(spec, "bwl.proto.$module") == std.sys.Fs.read_text("proto/$module.blood")?
+        }
+        let layers = load_spec(pinned("BWL_WLR_PROTOCOLS_DIR", "/unstable/wlr-layer-shell-unstable-v1.xml")?)?
+        assert codegen_protocol(layers, "bwl.proto.wlr_layer_shell_v1") == std.sys.Fs.read_text("proto/wlr_layer_shell_v1.blood")?
+    }
+}
+
+test "codegen tells since when an interface has each request, and nothing of one without requests" {
+    let xml_text = """
+        <protocol name="ages">
+          <interface name="x_aged" version="3">
+            <request name="first"/>
+            <request name="third" since="3"/>
+            <event name="told" since="2"/>
+          </interface>
+          <interface name="x_mute" version="1">
+            <event name="told"/>
+          </interface>
+        </protocol>
+        """
+    let code = codegen_protocol(parse_protocol_xml(xml_text)?, "x")
+    let wanted = """
+        pub fn x_aged_request_since(opcode: u16) -> Option<u32> {
+            match opcode {
+                X_AGED_REQ_FIRST => .Some(1u32)
+                X_AGED_REQ_THIRD => .Some(3u32)
+                _ => .None
+            }
+        }
+        """
+    assert code.contains(wanted.trim())
+    assert !code.contains("x_mute_request_since") && !code.contains("event_since")
+    assert bwl.proto.wayland.wl_surface_request_since(bwl.proto.wayland.WL_SURFACE_REQ_COMMIT) == .Some(1)
+    assert bwl.proto.wayland.wl_surface_request_since(bwl.proto.wayland.WL_SURFACE_REQ_OFFSET) == .Some(5)
+    assert bwl.proto.wlr_layer_shell_v1.zwlr_layer_surface_v1_request_since(99) is .None
+}

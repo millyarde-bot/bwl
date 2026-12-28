@@ -46,6 +46,17 @@ pub enum XdgWmBaseRequest {
     Pong { serial: u32 }
 }
 
+/// Version of `xdg_wm_base` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn xdg_wm_base_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        XDG_WM_BASE_REQ_DESTROY => .Some(1u32)
+        XDG_WM_BASE_REQ_CREATE_POSITIONER => .Some(1u32)
+        XDG_WM_BASE_REQ_GET_XDG_SURFACE => .Some(1u32)
+        XDG_WM_BASE_REQ_PONG => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `xdg_wm_base` request; `.None` means an unknown opcode.
 pub fn decode_xdg_wm_base_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<XdgWmBaseRequest> fails { bwl.WireError } {
     match opcode {
@@ -234,6 +245,23 @@ pub enum XdgPositionerRequest {
     SetParentConfigure { serial: u32 }
 }
 
+/// Version of `xdg_positioner` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn xdg_positioner_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        XDG_POSITIONER_REQ_DESTROY => .Some(1u32)
+        XDG_POSITIONER_REQ_SET_SIZE => .Some(1u32)
+        XDG_POSITIONER_REQ_SET_ANCHOR_RECT => .Some(1u32)
+        XDG_POSITIONER_REQ_SET_ANCHOR => .Some(1u32)
+        XDG_POSITIONER_REQ_SET_GRAVITY => .Some(1u32)
+        XDG_POSITIONER_REQ_SET_CONSTRAINT_ADJUSTMENT => .Some(1u32)
+        XDG_POSITIONER_REQ_SET_OFFSET => .Some(1u32)
+        XDG_POSITIONER_REQ_SET_REACTIVE => .Some(3u32)
+        XDG_POSITIONER_REQ_SET_PARENT_SIZE => .Some(3u32)
+        XDG_POSITIONER_REQ_SET_PARENT_CONFIGURE => .Some(3u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `xdg_positioner` request; `.None` means an unknown opcode.
 pub fn decode_xdg_positioner_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<XdgPositionerRequest> fails { bwl.WireError } {
     match opcode {
@@ -414,6 +442,18 @@ pub enum XdgSurfaceRequest {
     SetWindowGeometry { x: i32, y: i32, width: i32, height: i32 }
     /// `ack_configure`.
     AckConfigure { serial: u32 }
+}
+
+/// Version of `xdg_surface` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn xdg_surface_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        XDG_SURFACE_REQ_DESTROY => .Some(1u32)
+        XDG_SURFACE_REQ_GET_TOPLEVEL => .Some(1u32)
+        XDG_SURFACE_REQ_GET_POPUP => .Some(1u32)
+        XDG_SURFACE_REQ_SET_WINDOW_GEOMETRY => .Some(1u32)
+        XDG_SURFACE_REQ_ACK_CONFIGURE => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `xdg_surface` request; `.None` means an unknown opcode.
@@ -653,6 +693,27 @@ pub enum XdgToplevelRequest {
     UnsetFullscreen
     /// `set_minimized`.
     SetMinimized
+}
+
+/// Version of `xdg_toplevel` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn xdg_toplevel_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        XDG_TOPLEVEL_REQ_DESTROY => .Some(1u32)
+        XDG_TOPLEVEL_REQ_SET_PARENT => .Some(1u32)
+        XDG_TOPLEVEL_REQ_SET_TITLE => .Some(1u32)
+        XDG_TOPLEVEL_REQ_SET_APP_ID => .Some(1u32)
+        XDG_TOPLEVEL_REQ_SHOW_WINDOW_MENU => .Some(1u32)
+        XDG_TOPLEVEL_REQ_MOVE => .Some(1u32)
+        XDG_TOPLEVEL_REQ_RESIZE => .Some(1u32)
+        XDG_TOPLEVEL_REQ_SET_MAX_SIZE => .Some(1u32)
+        XDG_TOPLEVEL_REQ_SET_MIN_SIZE => .Some(1u32)
+        XDG_TOPLEVEL_REQ_SET_MAXIMIZED => .Some(1u32)
+        XDG_TOPLEVEL_REQ_UNSET_MAXIMIZED => .Some(1u32)
+        XDG_TOPLEVEL_REQ_SET_FULLSCREEN => .Some(1u32)
+        XDG_TOPLEVEL_REQ_UNSET_FULLSCREEN => .Some(1u32)
+        XDG_TOPLEVEL_REQ_SET_MINIMIZED => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `xdg_toplevel` request; `.None` means an unknown opcode.
@@ -939,6 +1000,16 @@ pub enum XdgPopupRequest {
     Grab { seat: u32, serial: u32 }
     /// `reposition`, since version 3.
     Reposition { positioner: u32, token: u32 }
+}
+
+/// Version of `xdg_popup` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn xdg_popup_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        XDG_POPUP_REQ_DESTROY => .Some(1u32)
+        XDG_POPUP_REQ_GRAB => .Some(1u32)
+        XDG_POPUP_REQ_REPOSITION => .Some(3u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `xdg_popup` request; `.None` means an unknown opcode.

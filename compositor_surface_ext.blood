@@ -1,0 +1,1824 @@
+/// The second seam: what extends a wl_surface. [[SurfaceExt]] is the state such protocols add to a commit, on its one way
+/// from pending through waiting and cached to committed.
+///
+/// A new protocol of the kind needs a field in [[SurfaceExt]] with a line each in [[surface_ext_merge]],
+/// [[surface_ext_apply]] and [[surface_ext_of]], and its requests in [[SurfaceExtRequest]]. Commits that wait, sub-surfaces
+/// and surfaces whose role is assigned anew then carry it along.
+namespace bwl
+
+/// A decoded request of a protocol that extends a wl_surface.
+priv enum SurfaceExtRequest {
+    Viewporter(bwl.proto.viewporter.WpViewporterRequest)
+    Viewport(bwl.proto.viewporter.WpViewportRequest)
+    Presentation(bwl.proto.presentation_time.WpPresentationRequest)
+    ColorManager(bwl.proto.color_management_v1.WpColorManagerV1Request)
+    ColorOutput(bwl.proto.color_management_v1.WpColorManagementOutputV1Request)
+    ColorSurface(bwl.proto.color_management_v1.WpColorManagementSurfaceV1Request)
+    ColorFeedback(bwl.proto.color_management_v1.WpColorManagementSurfaceFeedbackV1Request)
+    ColorParams(bwl.proto.color_management_v1.WpImageDescriptionCreatorParamsV1Request)
+    ColorIcc(bwl.proto.color_management_v1.WpImageDescriptionCreatorIccV1Request)
+    ColorImage(bwl.proto.color_management_v1.WpImageDescriptionV1Request)
+    AlphaModifier(bwl.proto.alpha_modifier_v1.WpAlphaModifierV1Request)
+    AlphaSurface(bwl.proto.alpha_modifier_v1.WpAlphaModifierSurfaceV1Request)
+    BackgroundManager(bwl.proto.ext_background_effect_v1.ExtBackgroundEffectManagerV1Request)
+    BackgroundSurface(bwl.proto.ext_background_effect_v1.ExtBackgroundEffectSurfaceV1Request)
+    FractionalManager(bwl.proto.fractional_scale_v1.WpFractionalScaleManagerV1Request)
+    FractionalScale(bwl.proto.fractional_scale_v1.WpFractionalScaleV1Request)
+    SyncManager(bwl.proto.linux_drm_syncobj_v1.WpLinuxDrmSyncobjManagerV1Request)
+    SyncTimeline(bwl.proto.linux_drm_syncobj_v1.WpLinuxDrmSyncobjTimelineV1Request)
+    SyncSurface(bwl.proto.linux_drm_syncobj_v1.WpLinuxDrmSyncobjSurfaceV1Request)
+    SinglePixel(bwl.proto.single_pixel_buffer_v1.WpSinglePixelBufferManagerV1Request)
+    TearingManager(bwl.proto.tearing_control_v1.WpTearingControlManagerV1Request)
+    TearingControl(bwl.proto.tearing_control_v1.WpTearingControlV1Request)
+    ToplevelTagManager(bwl.proto.xdg_toplevel_tag_v1.XdgToplevelTagManagerV1Request)
+}
+
+priv fn decode_surface_ext(interface: str, version: u32, opcode: u16, mut r: WireReader, data: [u8], fds: [i32]) -> Option<SurfaceExtRequest> fails { WireError, RequestTooNew } {
+    match interface {
+        "wp_viewporter" => {
+            check_since(version, bwl.proto.viewporter.wp_viewporter_request_since(opcode))?
+            let found = bwl.proto.viewporter.decode_wp_viewporter_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.Viewporter(q) }
+        }
+        "wp_viewport" => {
+            check_since(version, bwl.proto.viewporter.wp_viewport_request_since(opcode))?
+            let found = bwl.proto.viewporter.decode_wp_viewport_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.Viewport(q) }
+        }
+        "wp_presentation" => {
+            check_since(version, bwl.proto.presentation_time.wp_presentation_request_since(opcode))?
+            let found = bwl.proto.presentation_time.decode_wp_presentation_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.Presentation(q) }
+        }
+        "ext_background_effect_manager_v1" => {
+            check_since(version, bwl.proto.ext_background_effect_v1.ext_background_effect_manager_v1_request_since(opcode))?
+            let found = bwl.proto.ext_background_effect_v1.decode_ext_background_effect_manager_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.BackgroundManager(q) }
+        }
+        "ext_background_effect_surface_v1" => {
+            check_since(version, bwl.proto.ext_background_effect_v1.ext_background_effect_surface_v1_request_since(opcode))?
+            let found = bwl.proto.ext_background_effect_v1.decode_ext_background_effect_surface_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.BackgroundSurface(q) }
+        }
+        "wp_color_manager_v1" => {
+            check_since(version, bwl.proto.color_management_v1.wp_color_manager_v1_request_since(opcode))?
+            let found = bwl.proto.color_management_v1.decode_wp_color_manager_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.ColorManager(q) }
+        }
+        "wp_color_management_output_v1" => {
+            check_since(version, bwl.proto.color_management_v1.wp_color_management_output_v1_request_since(opcode))?
+            let found = bwl.proto.color_management_v1.decode_wp_color_management_output_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.ColorOutput(q) }
+        }
+        "wp_color_management_surface_v1" => {
+            check_since(version, bwl.proto.color_management_v1.wp_color_management_surface_v1_request_since(opcode))?
+            let found = bwl.proto.color_management_v1.decode_wp_color_management_surface_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.ColorSurface(q) }
+        }
+        "wp_color_management_surface_feedback_v1" => {
+            check_since(version, bwl.proto.color_management_v1.wp_color_management_surface_feedback_v1_request_since(opcode))?
+            let found = bwl.proto.color_management_v1.decode_wp_color_management_surface_feedback_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.ColorFeedback(q) }
+        }
+        "wp_image_description_creator_params_v1" => {
+            check_since(version, bwl.proto.color_management_v1.wp_image_description_creator_params_v1_request_since(opcode))?
+            let found = bwl.proto.color_management_v1.decode_wp_image_description_creator_params_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.ColorParams(q) }
+        }
+        "wp_image_description_creator_icc_v1" => {
+            check_since(version, bwl.proto.color_management_v1.wp_image_description_creator_icc_v1_request_since(opcode))?
+            let found = bwl.proto.color_management_v1.decode_wp_image_description_creator_icc_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.ColorIcc(q) }
+        }
+        "wp_image_description_v1" => {
+            check_since(version, bwl.proto.color_management_v1.wp_image_description_v1_request_since(opcode))?
+            let found = bwl.proto.color_management_v1.decode_wp_image_description_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.ColorImage(q) }
+        }
+        "wp_alpha_modifier_v1" => {
+            check_since(version, bwl.proto.alpha_modifier_v1.wp_alpha_modifier_v1_request_since(opcode))?
+            let found = bwl.proto.alpha_modifier_v1.decode_wp_alpha_modifier_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.AlphaModifier(q) }
+        }
+        "wp_alpha_modifier_surface_v1" => {
+            check_since(version, bwl.proto.alpha_modifier_v1.wp_alpha_modifier_surface_v1_request_since(opcode))?
+            let found = bwl.proto.alpha_modifier_v1.decode_wp_alpha_modifier_surface_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.AlphaSurface(q) }
+        }
+        "wp_fractional_scale_manager_v1" => {
+            check_since(version, bwl.proto.fractional_scale_v1.wp_fractional_scale_manager_v1_request_since(opcode))?
+            let found = bwl.proto.fractional_scale_v1.decode_wp_fractional_scale_manager_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.FractionalManager(q) }
+        }
+        "wp_fractional_scale_v1" => {
+            check_since(version, bwl.proto.fractional_scale_v1.wp_fractional_scale_v1_request_since(opcode))?
+            let found = bwl.proto.fractional_scale_v1.decode_wp_fractional_scale_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.FractionalScale(q) }
+        }
+        "wp_linux_drm_syncobj_manager_v1" => {
+            check_since(version, bwl.proto.linux_drm_syncobj_v1.wp_linux_drm_syncobj_manager_v1_request_since(opcode))?
+            let found = bwl.proto.linux_drm_syncobj_v1.decode_wp_linux_drm_syncobj_manager_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.SyncManager(q) }
+        }
+        "wp_linux_drm_syncobj_timeline_v1" => {
+            check_since(version, bwl.proto.linux_drm_syncobj_v1.wp_linux_drm_syncobj_timeline_v1_request_since(opcode))?
+            let found = bwl.proto.linux_drm_syncobj_v1.decode_wp_linux_drm_syncobj_timeline_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.SyncTimeline(q) }
+        }
+        "wp_linux_drm_syncobj_surface_v1" => {
+            check_since(version, bwl.proto.linux_drm_syncobj_v1.wp_linux_drm_syncobj_surface_v1_request_since(opcode))?
+            let found = bwl.proto.linux_drm_syncobj_v1.decode_wp_linux_drm_syncobj_surface_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.SyncSurface(q) }
+        }
+        "wp_single_pixel_buffer_manager_v1" => {
+            check_since(version, bwl.proto.single_pixel_buffer_v1.wp_single_pixel_buffer_manager_v1_request_since(opcode))?
+            let found = bwl.proto.single_pixel_buffer_v1.decode_wp_single_pixel_buffer_manager_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.SinglePixel(q) }
+        }
+        "wp_tearing_control_manager_v1" => {
+            check_since(version, bwl.proto.tearing_control_v1.wp_tearing_control_manager_v1_request_since(opcode))?
+            let found = bwl.proto.tearing_control_v1.decode_wp_tearing_control_manager_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.TearingManager(q) }
+        }
+        "wp_tearing_control_v1" => {
+            check_since(version, bwl.proto.tearing_control_v1.wp_tearing_control_v1_request_since(opcode))?
+            let found = bwl.proto.tearing_control_v1.decode_wp_tearing_control_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.TearingControl(q) }
+        }
+        "xdg_toplevel_tag_manager_v1" => {
+            check_since(version, bwl.proto.xdg_toplevel_tag_v1.xdg_toplevel_tag_manager_v1_request_since(opcode))?
+            let found = bwl.proto.xdg_toplevel_tag_v1.decode_xdg_toplevel_tag_manager_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.ToplevelTagManager(q) }
+        }
+        _ => .None
+    }
+}
+
+priv fn compositor_on_surface_ext(mut c: Compositor, at: Target, request: SurfaceExtRequest, mut out: Vec<CompositorEvent>)
+    needs { SocketIo, ScmSys } fails { Fault } {
+    match request {
+        .Viewporter(q) => compositor_on_viewporter(mut c, at, q)?
+        .Viewport(q) => compositor_on_viewport(mut c, at, q)?
+        .Presentation(q) => compositor_on_presentation(mut c, at, q)?
+        .ColorManager(q) => compositor_on_color_manager(mut c, at, q)?
+        .ColorOutput(q) => compositor_on_color_output(mut c, at, q)?
+        .ColorSurface(q) => compositor_on_color_surface(mut c, at, q)?
+        .ColorFeedback(q) => compositor_on_color_feedback(mut c, at, q)?
+        .ColorParams(q) => compositor_on_color_params(mut c, at, q)?
+        .ColorIcc(q) => compositor_on_color_icc(mut c, at, q)?
+        .ColorImage(q) => compositor_on_color_image(mut c, at, q)?
+        .AlphaModifier(q) => compositor_on_alpha_modifier(mut c, at, q)?
+        .BackgroundManager(q) => compositor_on_background_manager(mut c, at, q)?
+        .BackgroundSurface(q) => compositor_on_background_surface(mut c, at, q)?
+        .AlphaSurface(q) => compositor_on_alpha_surface(mut c, at, q)?
+        .FractionalManager(q) => compositor_on_fractional_manager(mut c, at, q)?
+        .FractionalScale(.Destroy) => {
+            if compositor_rec_of_slot(c, at.tag) is .Some(rec) { c.desktop.objects.insert(rec.slot, SurfaceObjects { fractional: 0, ..compositor_objects_of(c, rec.slot) }) }
+            compositor_drop_object(mut c, at)
+        }
+        .SyncManager(q) => compositor_on_sync_manager(mut c, at, q)?
+        .SyncTimeline(.Destroy) => {
+            c.desktop.dead_timelines.push(at.tag.to_u32())
+            compositor_drop_object(mut c, at)
+        }
+        .SyncSurface(q) => compositor_on_sync_surface(mut c, at, q)?
+        .SinglePixel(q) => compositor_on_single_pixel(mut c, at, q)?
+        .TearingManager(q) => compositor_on_tearing_manager(mut c, at, q)?
+        .TearingControl(q) => compositor_on_tearing_control(mut c, at, q)?
+        .ToplevelTagManager(q) => compositor_on_toplevel_tag_manager(mut c, at, q, mut out)?
+    }
+}
+
+/// What a commit carries for the protocols that extend wl_surface. Pending, held back, cached for a parent: it is this
+/// one value all the way, until [[surface_ext_commit]] makes it the state of the surface. An absent field changes nothing.
+@derive(std.Eq, std.Hash, std.Show)
+priv struct SurfaceExt {
+    /// The compositor's number for the commit, or 0.
+    commit_seq: u64 = 0
+    transform: Option<u32> = .None
+    opaque: Option<Vec<RegionOp>> = .None
+    alpha: Option<u32> = .None
+    tearing: Option<bool> = .None
+    release: Option<ReleasePoint> = .None
+    /// What wl_surface.offset asked for.
+    offset: Option<(i32, i32)> = .None
+    /// A description, or that there is none any more.
+    color_desc: Option<Option<SurfaceColorDesc>> = .None
+    /// A region, or that nothing is blurred any more.
+    blur_region: Option<Option<Vec<RegionOp>>> = .None
+}
+
+/// Adds a later commit to an earlier one that did not show. attached says that the later one brings or takes a buffer: the
+/// release point goes with that.
+priv fn surface_ext_merge(mut first: SurfaceExt, second: SurfaceExt, attached: bool) {
+    first.commit_seq = second.commit_seq
+    if attached { first.release = second.release }
+    if second.transform.is_some() { first.transform = second.transform }
+    if second.opaque.is_some() { first.opaque = second.opaque.clone() }
+    if second.alpha.is_some() { first.alpha = second.alpha }
+    if second.tearing.is_some() { first.tearing = second.tearing }
+    if second.offset.is_some() { first.offset = second.offset }
+    if second.color_desc.is_some() { first.color_desc = second.color_desc.clone() }
+    if second.blur_region.is_some() { first.blur_region = second.blur_region.clone() }
+}
+
+/// Makes what ext says of the surface itself its state. Returns whether that takes a redraw, even without a new buffer or
+/// damage from the client.
+priv fn surface_ext_apply(mut s: SurfaceState, ext: SurfaceExt) -> bool {
+    let transform = ext.transform ?? s.buffer_transform
+    let alpha = ext.alpha ?? s.alpha_multiplier
+    let redraw = transform != s.buffer_transform || alpha != s.alpha_multiplier
+    s.buffer_transform = transform
+    s.alpha_multiplier = alpha
+    s.tearing = ext.tearing ?? s.tearing
+    if ext.opaque is .Some(ops) { s.opaque_region = ops.clone() }
+    if ext.color_desc is .Some(desc) && desc != s.color_desc {
+        s.color_desc = desc.clone()
+        redraw = true
+    }
+    if ext.blur_region is .Some(area) && area != s.blur_region {
+        s.blur_region = area.clone()
+        redraw = true
+    }
+    redraw
+}
+
+/// [[surface_ext_apply]] for a commit that shows now, with what holds for that commit alone: its number, how far it moves
+/// the content, and the release point of its buffer. The point of the buffer that gives way goes to released.
+priv fn surface_ext_commit(mut s: SurfaceState, ext: SurfaceExt, attached: bool, mut released: Vec<ReleasePoint>) -> bool {
+    if ext.commit_seq != 0 { s.commit_seq = ext.commit_seq }
+    if ext.offset is .Some(by) {
+        s.origin_x = surface_clamp_i32(s.origin_x.to_i64() + by.0.to_i64())
+        s.origin_y = surface_clamp_i32(s.origin_y.to_i64() + by.1.to_i64())
+    }
+    if attached {
+        if s.release is .Some(point) { released.push(point) }
+        s.release = ext.release
+    }
+    surface_ext_apply(mut s, ext)
+}
+
+/// What the extensions of a surface say now, as a change that says it all again.
+priv fn surface_ext_of(s: SurfaceState) -> SurfaceExt {
+    SurfaceExt {
+        transform: .Some(s.buffer_transform), opaque: .Some(s.opaque_region.clone()), alpha: .Some(s.alpha_multiplier),
+        tearing: .Some(s.tearing), color_desc: .Some(s.color_desc.clone()), blur_region: .Some(s.blur_region.clone()),
+    }
+}
+
+/// Continues the extensions of the surface at from on the one at to: what shows, counting a commit cached for a
+/// parent, and what is pending. The numbers and buffers of commits stay behind.
+priv fn surface_ext_renew(mut t: SurfaceTable, from: u64, to: u64) {
+    let kept = surface_ext_of(t.surfaces[from])
+    if t.surfaces[from].cached is .Some(change) { surface_ext_merge(mut kept, change.ext, false) }
+    let _ = surface_ext_apply(mut t.surfaces[to], kept)
+    t.surfaces[to].pending_ext = SurfaceExt { release: .None, ..t.surfaces[from].pending_ext.clone() }
+}
+
+/// The bytes of the ICC profile a change holds.
+priv fn surface_ext_icc_bytes(ext: SurfaceExt) -> u64 {
+    if ext.color_desc is .Some(.Some(desc)) { desc.icc_bytes.len() } else { 0 }
+}
+
+/// Most bytes kept of a toplevel's tag, and of its description. The rest is cut off at a character.
+priv const MAX_TOPLEVEL_TAG_BYTES: u64 = 256
+
+/// What xdg-toplevel-tag-v1 says of a toplevel.
+@derive(std.Eq)
+priv struct ToplevelTags {
+    tag: Option<str> = .None
+    description: Option<str> = .None
+}
+
+/// The state of a commit that waits in the [[CommitQueue]].
+priv struct HeldCommit {
+    seq: u64
+    priv acked_serial: u32
+    change: SurfaceChange
+    /// A parent applied a commit since. What it would have shown of this one then shows as soon as it can.
+    parent_committed: bool
+    side: SideChange
+}
+
+priv fn compositor_held_count(c: Compositor, surface: SurfaceId) -> u64 {
+    match c.held.get_view(surface.raw) {
+        .Some(waiting) => waiting.len()
+        .None => 0
+    }
+}
+
+/// How many commits of all surfaces of `client` wait.
+priv fn compositor_client_held_count(c: Compositor, client: ClientId) -> u32 {
+    let sum: u64 = 0
+    for raw in c.held.keys_view() {
+        if c.recs.lookup(raw) is .Some(rec) && rec.client == client { sum += compositor_held_count(c, SurfaceId { raw }) }
+    }
+    std.num.min(sum, std.u32.MAX.to_u64() - 1).to_u32()
+}
+
+priv fn compositor_take_held(mut c: Compositor, surface: SurfaceId, seq: u64) -> Option<HeldCommit> {
+    let .Some(found) = c.held.remove(surface.raw) else { return .None }
+    let waiting = found
+    let taken: Option<HeldCommit> = match waiting.find_index({ h => h.seq == seq }) {
+        .Some(at) => waiting.try_remove(at)
+        .None => .None
+    }
+    if !waiting.is_empty() { c.held.insert(surface.raw, move waiting) }
+    taken
+}
+
+/// Moves the pending state of `surface` into the queue. What the commit violates by itself is refused now;
+/// what depends on the commits before it, by [[compositor_latch]].
+priv fn compositor_hold_commit(mut c: Compositor, surface: SurfaceId, seq: u64, blocker: CommitBlocker, acked_serial: u32) fails { SurfaceError } {
+    let .Some(at) = surface_find(c.surfaces, surface) else { fail .NotFound }
+    surface_check_commit(c.surfaces.surfaces[at])?
+    let change = take_pending_state(mut c.surfaces, at)
+    let release_point: Option<SyncPoint> = match change.ext.release {
+        .Some(p) => .Some(SyncPoint { timeline_id: p.timeline, point: p.point })
+        .None => .None
+    }
+    let side = c.take_side(surface)
+    c.gates.modify(surface.raw) { mut gate =>
+        if gate.first_seq.is_none() && serial_at_or_after(acked_serial, gate.serial) { gate.first_seq = .Some(seq) }
+    }
+    c.held.push_entry(surface.raw, HeldCommit { seq, acked_serial, change: move change, parent_committed: false, side: move side })
+    c.commits.enqueue(PendingCommit { surface, commit_seq: seq, blocker, release_point })
+}
+
+/// Handles `wl_surface.commit`, which waits its turn behind a blocked one.
+priv fn compositor_commit_surface(mut c: Compositor, rec: SurfaceRec, mut out: Vec<CompositorEvent>)
+    needs { SocketIo, std.sys.Fs, DmabufBackend } fails { Fault } {
+    let waiting = compositor_held_count(c, rec.surface)
+    if waiting >= MAX_HELD_COMMITS { fail no_memory("too many commits wait to latch") }
+    compositor_check_shell_commit(c, rec)?
+    let blocker = c.stamp_commit(rec)?
+    let acked = c.surfaces.xdg_acked_serial(rec.surface)
+    let gated = c.gates.lookup(rec.surface.raw) is .Some(gate) && (gate.first_seq.is_some() || serial_at_or_after(acked, gate.serial))
+    if waiting > 0 || blocker != .None || gated {
+        compositor_check_quota(c, ClientUsage { pending_commits: compositor_client_held_count(c, rec.client) + 1 })?
+        let seq = c.next_commit - 1
+        if (try compositor_hold_commit(mut c, rec.surface, seq, blocker, acked)) is .Err(e) { fail surface_fault(rec, e) }
+        if blocker is .SyncobjAcquire { point } { c.want_acquire(rec.surface, seq, point) }
+        return
+    }
+    c.check_viewport(rec)?
+    let done = try c.surfaces.commit(rec.surface)
+    match move done {
+        .Ok(outcome) => {
+            let side = c.take_side(rec.surface)
+            c.apply_side(rec.slot, side)
+            c.after_latch(rec.surface, move outcome, mut out)
+        }
+        .Err(e) => fail surface_fault(rec, e)
+    }
+}
+
+priv fn Compositor.after_latch(mut c: Compositor, surface: SurfaceId, move outcome: CommitOutcome, mut out: Vec<CompositorEvent>)
+    needs { SocketIo, std.sys.Fs, DmabufBackend } {
+    c.note_parent_commit(surface)
+    compositor_after_commit(mut c, surface, move outcome, mut out)
+}
+
+/// Commits the state of a commit that waited, with what the client requested since put aside. A commit before
+/// it can have made it a violation: by unmapping the surface, or with a smaller buffer.
+priv fn compositor_latch(mut c: Compositor, rec: SurfaceRec, move held: HeldCommit, mut out: Vec<CompositorEvent>)
+    needs { SocketIo, std.sys.Fs, DmabufBackend } fails { Fault } {
+    let .Some(at) = surface_find(c.surfaces, rec.surface) else { return }
+    let HeldCommit { change, parent_committed, side, .. } = move held
+    let newer = take_pending_state(mut c.surfaces, at)
+    put_pending_state(mut c.surfaces, at, move change)
+    c.check_viewport(rec)?
+    let waits = if parent_committed { release_sync(mut c.surfaces, rec.surface) } else { [] }
+    let done = try c.surfaces.commit(rec.surface)
+    for i in waits { set_sync_flag(mut c.surfaces, i, true) }
+    put_pending_state(mut c.surfaces, at, move newer)
+    match move done {
+        .Ok(outcome) => {
+            c.apply_side(rec.slot, side)
+            c.after_latch(rec.surface, move outcome, mut out)
+        }
+        .Err(e) => fail surface_fault(rec, e)
+    }
+}
+
+/// Moves the pending state of the surface at `at` out, with the places of its children.
+priv fn take_pending_state(mut t: SurfaceTable, at: u64) -> SurfaceChange {
+    let below = child_places(t, t.surfaces[at].pending_below)
+    let above = child_places(t, t.surfaces[at].pending_above)
+    SurfaceChange {
+        buffer: std.mem.replace(mut t.surfaces[at].pending_buffer, .Unchanged),
+        damage: std.mem.replace(mut t.surfaces[at].pending_damage, []),
+        buffer_damage: std.mem.replace(mut t.surfaces[at].pending_buffer_damage, []),
+        frame_callbacks: std.mem.replace(mut t.surfaces[at].pending_frame_callbacks, []),
+        window_geometry: std.mem.replace(mut t.surfaces[at].pending_window_geometry, .None),
+        input_region: std.mem.replace(mut t.surfaces[at].pending_input_region, .None),
+        buffer_scale: std.mem.replace(mut t.surfaces[at].pending_buffer_scale, .None),
+        viewport: std.mem.replace(mut t.surfaces[at].pending_viewport, .None),
+        below: move below,
+        above: move above,
+        ext: std.mem.replace(mut t.surfaces[at].pending_ext, SurfaceExt {}),
+    }
+}
+
+priv fn child_places(t: SurfaceTable, children: Vec<SurfaceId>) -> Vec<SubsurfacePlacement> {
+    let out: Vec<SubsurfacePlacement> = []
+    for surface in children {
+        if surface_find(t, surface) is .Some(i) {
+            if t.surfaces[i].subsurface is .Some(sub) { out.push(SubsurfacePlacement { surface, x: sub.pending_x, y: sub.pending_y }) }
+        }
+    }
+    out
+}
+
+/// Makes `state` the pending state of the surface at `at`. It may be from before a child came or went: a gone
+/// one stays gone, and a new one stays on top.
+priv fn put_pending_state(mut t: SurfaceTable, at: u64, move state: SurfaceChange) {
+    let children: Vec<SurfaceId> = []
+    surface_push_children(t.surfaces[at], mut children)
+    for child in child_places(t, children) {
+        let listed = state.below.any({ p => p.surface == child.surface }) || state.above.any({ p => p.surface == child.surface })
+        if !listed { state.above.push(child) }
+    }
+    state.below.retain({ p => children.contains(p.surface) })
+    state.above.retain({ p => children.contains(p.surface) })
+    for places in [state.below.clone(), state.above.clone()] {
+        for p in places {
+            if surface_find(t, p.surface) is .Some(i) && t.surfaces[i].subsurface is .Some(sub) {
+                t.surfaces[i].subsurface = .Some(SubsurfaceState { pending_x: p.x, pending_y: p.y, ..sub })
+            }
+        }
+    }
+    t.surfaces[at].pending_below = [p.surface for p in state.below]
+    t.surfaces[at].pending_above = [p.surface for p in state.above]
+    t.surfaces[at].pending_buffer = state.buffer
+    t.surfaces[at].pending_damage = state.damage.clone()
+    t.surfaces[at].pending_buffer_damage = state.buffer_damage.clone()
+    t.surfaces[at].pending_frame_callbacks = state.frame_callbacks.clone()
+    t.surfaces[at].pending_window_geometry = state.window_geometry
+    t.surfaces[at].pending_input_region = state.input_region.clone()
+    t.surfaces[at].pending_buffer_scale = state.buffer_scale
+    t.surfaces[at].pending_viewport = state.viewport
+    t.surfaces[at].pending_ext = state.ext.clone()
+}
+
+/// Makes `surface` and the sub-surfaces above it desynchronized, returning the indices of those that were not.
+priv fn release_sync(mut t: SurfaceTable, surface: SurfaceId) -> Vec<u64> {
+    let released: Vec<u64> = []
+    let next: Option<SurfaceId> = .Some(surface)
+    while next is .Some(current) {
+        let .Some(i) = surface_find(t, current) else { break }
+        let .Some(sub) = t.surfaces[i].subsurface else { break }
+        if sub.sync {
+            released.push(i)
+            set_sync_flag(mut t, i, false)
+        }
+        next = .Some(sub.parent)
+    }
+    released
+}
+
+priv fn set_sync_flag(mut t: SurfaceTable, i: u64, sync: bool) {
+    if t.surfaces[i].subsurface is .Some(sub) { t.surfaces[i].subsurface = .Some(SubsurfaceState { sync, ..sub }) }
+}
+
+/// Notes on the waiting commits of the sub-surfaces below `surface` that it applied one.
+priv fn Compositor.note_parent_commit(mut c: Compositor, surface: SurfaceId) {
+    if c.held.is_empty() || surface_is_synchronized(c.surfaces, surface) { return }
+    for raw in c.held.keys() {
+        let below = false
+        let next: Option<SurfaceId> = .Some(SurfaceId { raw })
+        while next is .Some(current) {
+            next = match c.surfaces.get_view(current) {
+                .Some(state) => match state.subsurface {
+                    .Some(sub) => .Some(sub.parent)
+                    .None => .None
+                }
+                .None => .None
+            }
+            if next == .Some(surface) { below = true }
+        }
+        if below && c.held.remove(raw) is .Some(found) {
+            let waiting = found
+            for h in mut waiting { h.parent_committed = true }
+            c.held.insert(raw, move waiting)
+        }
+    }
+}
+
+/// Forgets the commits of `surface` that wait, returning them.
+priv fn compositor_drop_held(mut c: Compositor, surface: SurfaceId) -> Vec<HeldCommit> {
+    c.commits.pending.remove(surface)
+    match c.held.remove(surface.raw) {
+        .Some(waiting) => waiting
+        .None => []
+    }
+}
+
+priv fn compositor_on_viewporter(mut c: Compositor, at: Target, q: bwl.proto.viewporter.WpViewporterRequest) fails { Fault } {
+    match q {
+        .Destroy => compositor_drop_object(mut c, at)
+        .GetViewport { id, surface } => {
+            let rec = compositor_surface_arg(c, at.client, surface)?
+            if rec.viewport_obj != 0 {
+                fail fault(at.object, bwl.proto.viewporter.WP_VIEWPORTER_ERROR_VIEWPORT_EXISTS, "the surface has a viewport")
+            }
+            compositor_add_object(mut c, at.client, id, bwl.proto.viewporter.WP_VIEWPORT_INTERFACE, at.version, rec.slot)?
+            compositor_put_rec(mut c, SurfaceRec { viewport_obj: id, ..rec })
+        }
+    }
+}
+
+priv fn compositor_on_viewport(mut c: Compositor, at: Target, q: bwl.proto.viewporter.WpViewportRequest) fails { Fault } {
+    // A viewport may outlive its wl_surface, but then can only be destroyed.
+    let live = compositor_rec_of_slot(c, at.tag)
+    if q is .Destroy {
+        if live is .Some(rec) {
+            compositor_put_rec(mut c, SurfaceRec { viewport_obj: 0, ..rec })
+            compositor_check(c, rec, try c.surfaces.set_viewport(rec.surface, ViewportState {}))?
+        }
+        compositor_drop_object(mut c, at)
+        return
+    }
+    let .Some(rec) = live else {
+        fail fault(at.object, bwl.proto.viewporter.WP_VIEWPORT_ERROR_NO_SURFACE, "the wl_surface is gone")
+    }
+    let latest = match c.surfaces.get_view(rec.surface) {
+        .Some(state) => state.pending_viewport ?? c.held_state(rec.surface).1 ?? surface_latest_viewport(state)
+        .None => ViewportState {}
+    }
+    let wanted = match q {
+        .Destroy => latest
+        .SetSource { x, y, width, height } => {
+            let unset = Fixed.from_int(-1)
+            let has_source = !(x == unset && y == unset && width == unset && height == unset)
+            let zero = Fixed { raw: 0 }
+            if has_source {
+                ViewportState { has_source, src_x: x, src_y: y, src_w: width, src_h: height, ..latest }
+            } else {
+                ViewportState { has_source, src_x: zero, src_y: zero, src_w: zero, src_h: zero, ..latest }
+            }
+        }
+        .SetDestination { width, height } => {
+            if width == -1 && height == -1 {
+                ViewportState { has_dest: false, dst_w: 0, dst_h: 0, ..latest }
+            } else {
+                ViewportState { has_dest: true, dst_w: width, dst_h: height, ..latest }
+            }
+        }
+    }
+    if (try c.surfaces.set_viewport(rec.surface, wanted)).is_err() {
+        fail fault(at.object, bwl.proto.viewporter.WP_VIEWPORT_ERROR_BAD_VALUE, "invalid rectangle or size")
+    }
+}
+
+/// The scale, viewport and input region `surface` gets from the commits that wait.
+priv fn Compositor.held_state(c: Compositor, surface: SurfaceId) -> (Option<i32>, Option<ViewportState>, Option<InputRegion>) {
+    let (scale, viewport, area) = (Option<i32>.None, Option<ViewportState>.None, Option<InputRegion>.None)
+    if c.held.get_view(surface.raw) is .Some(waiting) {
+        for h in waiting.view_of() {
+            if h.change.buffer_scale.is_some() { scale = h.change.buffer_scale }
+            if h.change.viewport.is_some() { viewport = h.change.viewport }
+            if h.change.input_region.is_some() { area = h.change.input_region.clone() }
+        }
+    }
+    (scale, viewport, move area)
+}
+
+/// Refuses a commit that leaves the source rectangle outside of the buffer, or the surface without a whole size.
+/// The commit need not touch the viewport for that: a smaller buffer or another scale will do.
+priv fn Compositor.check_viewport(c: Compositor, rec: SurfaceRec) fails { Fault } {
+    let .Some(state) = c.surfaces.get_view(rec.surface) else { return }
+    let .Some((shown, scale, v)) = surface_next_content(state) else { return }
+    if !v.has_source { return }
+    if !v.has_dest && (v.src_w.raw % 256 != 0 || v.src_h.raw % 256 != 0) {
+        fail fault(rec.viewport_obj, bwl.proto.viewporter.WP_VIEWPORT_ERROR_BAD_SIZE, "a fractional source needs a destination")
+    }
+    let .Some((drawn_w, drawn_h)) = compositor_buffer_size(c, shown) else { return }
+    let (buffer_w, buffer_h) = upright_size(surface_next_transform(state), drawn_w, drawn_h)
+    if !source_fits(v.src_x, v.src_w, scale, buffer_w) || !source_fits(v.src_y, v.src_h, scale, buffer_h) {
+        fail fault(rec.viewport_obj, bwl.proto.viewporter.WP_VIEWPORT_ERROR_OUT_OF_BUFFER, "the source is not inside the buffer")
+    }
+}
+
+/// Whether `length` from `start`, neither negative, ends within `pixels` buffer pixels. The largest values the
+/// client can choose still fit 64 bits.
+priv fn source_fits(start: Fixed, length: Fixed, scale: i32, pixels: u32) -> bool {
+    (start.raw.to_i64() + length.raw.to_i64()) * scale.to_i64() <= pixels.to_i64() * 256
+}
+
+/// Takes the role object from `rec`, so that the client may assign the role anew. [[SurfaceTable]] gives a
+/// surface a role only once, so the `wl_surface` continues as a new, empty surface. Its input and blur regions, scale and
+/// viewport are the `wl_surface`'s own state and stay.
+priv fn compositor_renew_surface(mut c: Compositor, rec: SurfaceRec, mut out: Vec<CompositorEvent>) -> SurfaceRec needs { SocketIo, std.sys.Fs, DmabufBackend } {
+    let surface = c.surfaces.create_surface(rec.client.raw, rec.surface_obj)
+    copy_surface_state(mut c.surfaces, rec.surface, surface)
+    let (scale, viewport, area) = c.held_state(rec.surface)
+    if surface_find(c.surfaces, surface) is .Some(i) {
+        c.surfaces.surfaces[i].buffer_scale = scale ?? c.surfaces.surfaces[i].buffer_scale
+        c.surfaces.surfaces[i].viewport = viewport ?? c.surfaces.surfaces[i].viewport
+        if area is .Some(ops) { c.surfaces.surfaces[i].input_region = ops.clone() }
+        if c.held.get_view(rec.surface.raw) is .Some(waiting) {
+            for h in waiting.view_of() {
+                let _ = surface_ext_apply(mut c.surfaces.surfaces[i], h.change.ext)
+            }
+        }
+    }
+    // The `wl_surface` lives on, so the client is told that the focus left it. A layer's own focus ends in retire_surface.
+    if rec.role == .Layer {
+        c.lease_leave(rec.surface)
+    } else if compositor_home(c, rec.client) is .Some(at) {
+        compositor_leave_surface(mut c, at, rec.surface)
+    }
+    compositor_retire_surface(mut c, rec.surface, mut out)
+    if c.desktop.objects.contains(rec.slot) {
+        c.desktop.objects.insert(rec.slot, SurfaceObjects { deferred_configure: false, states: WindowStates {}, ..compositor_objects_of(c, rec.slot) })
+    }
+    let fresh = SurfaceRec { surface, role_obj: 0, announced: false, damage_seq: 0, output: 0, ..rec }
+    c.slots.insert(rec.slot, surface.raw)
+    compositor_put_rec(mut c, fresh)
+    fresh
+}
+
+/// Gives `to` the input and blur regions, scale and viewport of `from`: the committed ones, counting a commit that waits
+/// for a parent, and the pending ones. Like [[move_popup]], this reaches into the table's state.
+priv fn copy_surface_state(mut t: SurfaceTable, from: SurfaceId, to: SurfaceId) {
+    let .Some(old) = surface_find(t, from) else { return }
+    let .Some(new) = surface_find(t, to) else { return }
+    let current = t.surfaces[old].input_region.clone()
+    let scale = t.surfaces[old].buffer_scale
+    let viewport = t.surfaces[old].viewport
+    if t.surfaces[old].cached is .Some(change) {
+        if change.input_region is .Some(waiting) { current = waiting.clone() }
+        scale = change.buffer_scale ?? scale
+        viewport = change.viewport ?? viewport
+    }
+    let pending = t.surfaces[old].pending_input_region.clone()
+    surface_ext_renew(mut t, old, new)
+    t.surfaces[new].input_region = move current
+    t.surfaces[new].pending_input_region = move pending
+    t.surfaces[new].buffer_scale = scale
+    t.surfaces[new].pending_buffer_scale = t.surfaces[old].pending_buffer_scale
+    t.surfaces[new].viewport = viewport
+    t.surfaces[new].pending_viewport = t.surfaces[old].pending_viewport
+}
+
+/// Most rectangles `SurfaceExtras.opaque_regions` names.
+priv const MAX_OPAQUE_RECTS: u64 = 1024
+
+/// What a commit carries for the objects of its surface.
+priv struct SideChange {
+    layer: Option<LayerSurfaceState>
+    /// New regions and cursor hints of pointer constraints, by tag.
+    constraints: Vec<(u64, Option<InputRegion>, Option<(Fixed, Fixed)>)>
+}
+
+/// The committed background blur operations in surface-local coordinates. Clip to the surface when drawing.
+pub fn Compositor.surface_blur_region(c: Compositor, surface: SurfaceId) -> Option<Vec<RegionOp>> {
+    let .Some(state) = c.surfaces.get_view(surface) else { return .None }
+    let .Some(ops) = state.blur_region else { return .None }
+    if ops.is_empty() { .None } else { .Some(ops.clone()) }
+}
+
+/// The state of the protocols that extend `wl_surface`, as last committed.
+pub fn Compositor.surface_extras(c: Compositor, surface: SurfaceId) -> Option<SurfaceExtras> {
+    let .Some(state) = c.surfaces.get_view(surface) else { return .None }
+    let .Some(rec) = c.recs.lookup(surface.raw) else { return .None }
+    let scale: Option<u32> = if compositor_objects_of(c, rec.slot).fractional == 0 { .None } else { .Some(c.fractional_scale(rec)) }
+    let pixel: Option<(u32, u32, u32, u32)> = match state.committed_buffer {
+        .Some(shown) => match c.buffers.lookup(shown.raw) {
+            .Some(buffer) => if buffer.kind is .Pixel { red, green, blue, alpha } { .Some((red, green, blue, alpha)) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+    let turned: BufferTransform = match state.buffer_transform {
+        1 => .Rotate90
+        2 => .Rotate180
+        3 => .Rotate270
+        4 => .Flipped
+        5 => .Flipped90
+        6 => .Flipped180
+        7 => .Flipped270
+        _ => .Normal
+    }
+    .Some(SurfaceExtras {
+        fractional_scale_x120: scale,
+        tearing_hint: if state.tearing { .Async } else { .Vsync },
+        alpha_multiplier_u32: state.alpha_multiplier,
+        single_pixel_rgba: pixel,
+        buffer_transform: turned,
+        opaque_regions: region_rects(state.opaque_region, MAX_OPAQUE_RECTS),
+    })
+}
+
+// Commits: numbers, explicit synchronization and presentation feedback.
+
+/// Numbers the next commit of `surface`, and gives the number to the feedback that was asked for.
+priv fn compositor_number_commit(mut c: Compositor, surface: SurfaceId, release: Option<ReleasePoint>) -> u64 {
+    let seq = c.next_commit
+    c.next_commit += 1
+    let _ = (try c.surfaces.stamp_commit(surface, seq, release)).ok()
+    if c.desktop.asked.remove(surface.raw) is .Some(objects) {
+        for obj in objects { c.desktop.feedback.request(surface, seq, obj) }
+        c.desktop.awaited.push_entry(surface.raw, seq)
+    }
+    seq
+}
+
+/// Numbers the commit `rec`'s client asks for and says what it waits for. The points the client set are used up.
+priv fn Compositor.stamp_commit(mut c: Compositor, rec: SurfaceRec) -> CommitBlocker fails { Fault } {
+    if compositor_objects_of(c, rec.slot).sync == 0 {
+        compositor_number_commit(mut c, rec.surface, .None)
+        return .None
+    }
+    let points = c.desktop.syncs.lookup(rec.slot) ?? SurfaceSyncState { client: rec.client }
+    let attached: Option<BufferRef> = match c.surfaces.get_view(rec.surface) {
+        .Some(state) => surface_attached(state.pending_buffer)
+        .None => .None
+    }
+    let attachment: SyncAttachment = match attached {
+        .Some(buffer) => match c.buffers.lookup(buffer.raw) {
+            .Some(found) => if found.kind is .Dmabuf { .. } { .Supported } else { .Unsupported }
+            .None => .Unsupported
+        }
+        .None => .None
+    }
+    let pending = points.commit(rec.surface, c.next_commit, attachment) catch { e => fail fault(compositor_objects_of(c, rec.slot).sync, sync_error_code(e), "explicit sync: $e") }
+    c.desktop.syncs.insert(rec.slot, points)
+    let release: Option<ReleasePoint> = match pending.release_point {
+        .Some(p) => .Some(ReleasePoint { timeline: p.timeline_id, point: p.point })
+        .None => .None
+    }
+    compositor_number_commit(mut c, rec.surface, release)
+    pending.blocker
+}
+
+priv fn sync_error_code(e: SyncobjProtocolError) -> u32 {
+    match e {
+        .UnsupportedBuffer => bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_UNSUPPORTED_BUFFER
+        .NoBuffer => bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_BUFFER
+        .NoAcquirePoint => bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_ACQUIRE_POINT
+        .NoReleasePoint => bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_RELEASE_POINT
+        // The protocol has no code for point 0, which nothing can precede.
+        .ConflictingPoints | .InvalidPoint => bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_CONFLICTING_POINTS
+        .InvalidTimeline | .DuplicateTimeline | .NoSurface | .SurfaceExists =>
+            bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_SURFACE
+    }
+}
+
+priv fn Compositor.timeline_fd(c: Compositor, timeline: u32) -> Option<i32> {
+    match c.desktop.timelines.find_index({ t => t.timeline_id == timeline }) {
+        .Some(i) => .Some(c.desktop.timelines[i].drm_syncobj_fd)
+        .None => .None
+    }
+}
+
+priv fn Compositor.want_acquire(mut c: Compositor, surface: SurfaceId, commit_seq: u64, point: SyncPoint) {
+    let .Some(fd) = c.timeline_fd(point.timeline_id) else { return }
+    compositor_tell(mut c, .SyncAcquireWanted { surface, commit_seq, timeline: point.timeline_id, fd, point: point.point })
+}
+
+/// Reports the release points of buffers `surface` let go of.
+priv fn compositor_release_points(mut c: Compositor, surface: SurfaceId, points: Vec<ReleasePoint>) {
+    for p in points {
+        if c.timeline_fd(p.timeline) is .Some(fd) {
+            compositor_tell(mut c, .SyncReleaseDue { surface, timeline: p.timeline, fd, point: p.point })
+        }
+    }
+}
+
+/// Answers `SyncAcquireWanted` for an owner that polls `eventfd` itself: the commit shows once
+/// [[Compositor.notify_sync_eventfd]] reports it. [[Compositor.watch_sync_eventfd]] leaves that to the compositor. Fails when the commit no longer waits, as after its surface is gone.
+pub fn Compositor.arm_acquire(mut c: Compositor, surface: SurfaceId, commit_seq: u64, eventfd: i32) fails { CompositorError } {
+    if eventfd < 0 { fail .InvalidInput { detail: "not an eventfd" } }
+    let armed = false
+    c.commits.pending.modify(surface) { mut fifo =>
+        for entry in mut fifo {
+            if entry.commit_seq == commit_seq && entry.blocker is .SyncobjAcquire { point } {
+                entry.blocker = .SyncobjAcquire { point: SyncPoint { eventfd, ..point } }
+                armed = true
+            }
+        }
+    }
+    if !armed { fail .InvalidInput { detail: "commit $commit_seq does not wait" } }
+}
+
+/// Ends the client whose descriptor for `timeline` turned out to be no DRM syncobj.
+pub fn Compositor.reject_timeline(mut c: Compositor, mut poller: std.sys.Poller, timeline: u32) needs { std.sys.Poll, SocketIo } {
+    let .Some(i) = c.desktop.timelines.find_index({ t => t.timeline_id == timeline }) else { return }
+    let t = c.desktop.timelines[i]
+    let named = compositor_interface_of(c, t.client, t.manager_obj) == bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_INTERFACE
+    let e = if named {
+        fault(t.manager_obj, bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_ERROR_INVALID_TIMELINE, "the timeline is no DRM syncobj")
+    } else {
+        // The client destroyed the manager since, and may have given its ID to something else.
+        fault(WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_ERROR_IMPLEMENTATION, "the timeline is no DRM syncobj")
+    }
+    c.server.send_protocol_error(mut poller, t.client, e.object, e.code, e.message)
+}
+
+/// Closes the timelines without an object that no commit and no unread event needs.
+priv fn compositor_reap_timelines(mut c: Compositor) needs { SocketIo } {
+    if c.desktop.dead_timelines.is_empty() { return }
+    for id in std.mem.replace(mut c.desktop.dead_timelines, []) {
+        if c.is_timeline_used(id) {
+            c.desktop.dead_timelines.push(id)
+        } else {
+            if c.timeline_fd(id) is .Some(fd) { SocketIo.close_fd(fd) }
+            c.desktop.timelines.retain({ t => t.timeline_id != id })
+        }
+    }
+}
+
+priv fn Compositor.is_timeline_used(c: Compositor, id: u32) -> bool {
+    let told = c.desktop.events.any({ e => match e {
+        .SyncTimelineImported { timeline, .. } | .SyncAcquireWanted { timeline, .. } | .SyncReleaseDue { timeline, .. } => timeline == id
+        _ => false
+    } })
+    if told { return true }
+    for s in c.surfaces.surfaces {
+        if is_point_on(s.release, id) || is_point_on(s.pending_ext.release, id) { return true }
+        if s.cached is .Some(change) && is_point_on(change.ext.release, id) { return true }
+    }
+    for waiting in c.held.values_view() {
+        if waiting.any({ h => is_point_on(h.change.ext.release, id) }) { return true }
+    }
+    for fifo in c.commits.pending.values_view() {
+        if fifo.any({ p => p.blocker is .SyncobjAcquire { point } && point.timeline_id == id }) { return true }
+    }
+    c.desktop.syncs.values_view().any({ s => (s.acquire_point is .Some(p) && p.timeline_id == id) || (s.release_point is .Some(q) && q.timeline_id == id) })
+}
+
+priv fn is_point_on(point: Option<ReleasePoint>, timeline: u32) -> bool { point is .Some(p) && p.timeline == timeline }
+
+priv fn compositor_on_sync_manager(mut c: Compositor, at: Target, q: bwl.proto.linux_drm_syncobj_v1.WpLinuxDrmSyncobjManagerV1Request)
+    needs { SocketIo } fails { Fault } {
+    match q {
+        .Destroy => compositor_drop_object(mut c, at)
+        .GetSurface { id, surface } => {
+            let rec = compositor_surface_arg(c, at.client, surface)?
+            if compositor_objects_of(c, rec.slot).sync != 0 {
+                fail fault(at.object, bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_ERROR_SURFACE_EXISTS, "the surface has one")
+            }
+            compositor_add_object(mut c, at.client, id, bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_INTERFACE, at.version, rec.slot)?
+            c.desktop.objects.insert(rec.slot, SurfaceObjects { sync: id, ..compositor_objects_of(c, rec.slot) })
+        }
+        .ImportTimeline { id, fd } => {
+            let timeline_id = c.desktop.next_timeline
+            let state = SyncTimelineState { client: at.client, timeline_id, drm_syncobj_fd: fd, manager_obj: at.object }
+            if timeline_id == std.u32.MAX || (try state.register(mut c.desktop.timelines)).is_err() {
+                SocketIo.close_fd(fd)
+                fail fault(at.object, bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_ERROR_INVALID_TIMELINE, "no timeline")
+            }
+            c.desktop.next_timeline += 1
+            compositor_add_object(mut c, at.client, id, bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1_INTERFACE, at.version, timeline_id.to_u64())?
+            compositor_tell(mut c, .SyncTimelineImported { client: at.client, timeline: timeline_id, fd })
+        }
+    }
+}
+
+priv fn compositor_on_sync_surface(mut c: Compositor, at: Target, q: bwl.proto.linux_drm_syncobj_v1.WpLinuxDrmSyncobjSurfaceV1Request) fails { Fault } {
+    let live = compositor_rec_of_slot(c, at.tag)
+    if q is .Destroy {
+        if live is .Some(rec) { c.desktop.objects.insert(rec.slot, SurfaceObjects { sync: 0, ..compositor_objects_of(c, rec.slot) }) }
+        c.desktop.syncs.remove(at.tag)
+        compositor_drop_object(mut c, at)
+        return
+    }
+    if live is .None { fail fault(at.object, bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_SURFACE, "the wl_surface is gone") }
+    let points = c.desktop.syncs.lookup(at.tag) ?? SurfaceSyncState { client: at.client }
+    let done: Result<(), SyncobjProtocolError> = match q {
+        .Destroy => .Ok(())
+        .SetAcquirePoint { timeline, point_hi, point_lo } => {
+            let t = c.timeline_arg(at.client, timeline)?
+            try points.set_acquire(t, point_hi.to_u64() << 32 | point_lo.to_u64())
+        }
+        .SetReleasePoint { timeline, point_hi, point_lo } => {
+            let t = c.timeline_arg(at.client, timeline)?
+            try points.set_release(t, point_hi.to_u64() << 32 | point_lo.to_u64())
+        }
+    }
+    if done is .Err(e) { fail fault(at.object, sync_error_code(e), "explicit sync: $e") }
+    c.desktop.syncs.insert(at.tag, points)
+}
+
+priv fn Compositor.timeline_arg(c: Compositor, client: ClientId, id: u32) -> SyncTimelineState fails { Fault } {
+    let tag = compositor_tag_of(c, client, id, bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1_INTERFACE)?
+    match c.desktop.timelines.find_index({ t => t.timeline_id.to_u64() == tag }) {
+        .Some(i) => c.desktop.timelines[i]
+        .None => fail bad_object(id)
+    }
+}
+
+priv fn compositor_on_presentation(mut c: Compositor, at: Target, q: bwl.proto.presentation_time.WpPresentationRequest) fails { Fault } {
+    match q {
+        .Destroy => compositor_drop_object(mut c, at)
+        .Feedback { surface, callback } => {
+            let rec = compositor_surface_arg(c, at.client, surface)?
+            compositor_add_object(mut c, at.client, callback, bwl.proto.presentation_time.WP_PRESENTATION_FEEDBACK_INTERFACE, at.version, 0)?
+            c.desktop.asked.push_entry(rec.surface.raw, callback)
+        }
+    }
+}
+
+/// Says what became of the commit `commit_seq` of `surface`, for clients that asked. Commits before it that were
+/// not reported were never seen, and those clients are told so.
+pub fn Compositor.present_commit(mut c: Compositor, surface: SurfaceId, commit_seq: u64, result: PresentationResult) needs { SocketIo } {
+    let .Some(seqs) = c.desktop.awaited.remove(surface.raw) else { return }
+    let .Some(rec) = c.recs.lookup(surface.raw) else { return }
+    let later: Vec<u64> = []
+    for seq in seqs {
+        if seq > commit_seq {
+            later.push(seq)
+            continue
+        }
+        compositor_send_feedback_events(mut c, rec, c.desktop.feedback.resolve(surface, seq, if seq == commit_seq { result } else { .Discarded }))
+    }
+    if !later.is_empty() { c.desktop.awaited.insert(surface.raw, move later) }
+}
+
+priv fn compositor_send_feedback_events(mut c: Compositor, rec: SurfaceRec, events: Vec<PresentationEvent>) needs { SocketIo } {
+    let outputs = [o.obj for o in c.outputs if o.client == rec.client && o.name == rec.output]
+    for e in events {
+        let obj = e.feedback_obj
+        compositor_emit(mut c, rec.client) { mut w =>
+            try {
+                match e.result {
+                    .Presented { tv_sec, tv_nsec, refresh_ns, seq, flags } => {
+                        for output in outputs { bwl.proto.presentation_time.encode_wp_presentation_feedback_sync_output(mut w, obj, output)? }
+                        let (sec_hi, sec_lo) = halves(tv_sec)
+                        let (seq_hi, seq_lo) = halves(seq)
+                        bwl.proto.presentation_time.encode_wp_presentation_feedback_presented(mut w, obj, sec_hi, sec_lo, tv_nsec, refresh_ns, seq_hi, seq_lo, flags)?
+                    }
+                    .Discarded => bwl.proto.presentation_time.encode_wp_presentation_feedback_discarded(mut w, obj)?
+                }
+            }
+        }
+        compositor_forget_object(mut c, rec.client, obj)
+    }
+}
+
+priv fn halves(n: u64) -> (u32, u32) { ((n >> 32).to_u32(), (n & 0xffff_ffff).to_u32()) }
+
+/// Whether feedback waits for the commit `seq` or one before it.
+priv fn compositor_awaits_presentation(c: Compositor, surface: SurfaceId, seq: u64) -> bool {
+    match c.desktop.awaited.get_view(surface.raw) {
+        .Some(seqs) => seqs.any({ s => s <= seq })
+        .None => false
+    }
+}
+
+/// Reports the shown commit of a surface that is paced by a timer and so has no owner to do it. One that is
+/// hidden from a person, or without content, was not seen.
+priv fn compositor_present_on_timer(mut c: Compositor, rec: SurfaceRec) needs { SocketIo } {
+    let .Some(state) = c.surfaces.get_view(rec.surface) else { return }
+    let seq = state.commit_seq
+    if !compositor_awaits_presentation(c, rec.surface, seq) { return }
+    let shown = state.committed_buffer.is_some()
+    let result: PresentationResult = match compositor_pacing_of(c, rec.surface) {
+        .TimerPaced { interval_ms } if shown => .Presented {
+            tv_sec: (c.now_ms / 1000).to_u64(), tv_nsec: c.now_ms % 1000 * 1_000_000,
+            refresh_ns: std.num.min(interval_ms.to_u64() * NS_PER_MS, std.u32.MAX.to_u64()).to_u32(), seq: 0, flags: 0,
+        }
+        _ => .Discarded
+    }
+    c.present_commit(rec.surface, seq, result)
+    c.frame_times.insert(rec.surface.raw, c.now_ms)
+}
+
+priv fn compositor_toplevel_tags_of(c: Compositor, surface: SurfaceId) -> ToplevelTags {
+    c.desktop.toplevel_tags.lookup(surface.raw) ?? ToplevelTags {}
+}
+
+priv fn compositor_on_toplevel_tag_manager(mut c: Compositor, at: Target, q: bwl.proto.xdg_toplevel_tag_v1.XdgToplevelTagManagerV1Request, mut out: Vec<CompositorEvent>)
+    fails { Fault } {
+    match q {
+        .Destroy => compositor_drop_object(mut c, at)
+        .SetToplevelTag { toplevel, tag } => {
+            let surface = compositor_toplevel_arg(c, at.client, toplevel)?
+            c.set_toplevel_tags(surface, ToplevelTags { tag: toplevel_text(tag), ..compositor_toplevel_tags_of(c, surface) }, mut out)
+        }
+        .SetToplevelDescription { toplevel, description } => {
+            let surface = compositor_toplevel_arg(c, at.client, toplevel)?
+            c.set_toplevel_tags(surface, ToplevelTags { description: toplevel_text(description), ..compositor_toplevel_tags_of(c, surface) }, mut out)
+        }
+    }
+}
+
+priv fn Compositor.set_toplevel_tags(mut c: Compositor, surface: SurfaceId, move tags: ToplevelTags, mut out: Vec<CompositorEvent>) {
+    if tags == compositor_toplevel_tags_of(c, surface) { return }
+    out.push(.WindowTagChanged { surface, tag: tags.tag.clone(), description: tags.description.clone() })
+    if tags.tag.is_none() && tags.description.is_none() {
+        let _ = c.desktop.toplevel_tags.remove(surface.raw)
+    } else {
+        c.desktop.toplevel_tags.insert(surface.raw, move tags)
+    }
+}
+
+/// What is kept of a tag or description: nothing of an empty one, and at most [[MAX_TOPLEVEL_TAG_BYTES]].
+priv fn toplevel_text(text: str) -> Option<str> {
+    if text.is_empty() { return .None }
+    .Some(text[..text.floor_char_boundary(MAX_TOPLEVEL_TAG_BYTES)].clone())
+}
+
+// What extends one wl_surface.
+
+priv fn compositor_on_background_manager(mut c: Compositor, at: Target, q: bwl.proto.ext_background_effect_v1.ExtBackgroundEffectManagerV1Request) fails { Fault } {
+    match q {
+        .Destroy => compositor_drop_object(mut c, at)
+        .GetBackgroundEffect { id, surface } => {
+            let rec = compositor_surface_arg(c, at.client, surface)?
+            let objects = compositor_objects_of(c, rec.slot)
+            if objects.background_effect != 0 {
+                fail fault(at.object, bwl.proto.ext_background_effect_v1.EXT_BACKGROUND_EFFECT_MANAGER_V1_ERROR_BACKGROUND_EFFECT_EXISTS, "the surface already has a background effect")
+            }
+            compositor_add_object(mut c, at.client, id, bwl.proto.ext_background_effect_v1.EXT_BACKGROUND_EFFECT_SURFACE_V1_INTERFACE, at.version, rec.slot)?
+            c.desktop.objects.insert(rec.slot, SurfaceObjects { background_effect: id, ..objects })
+        }
+    }
+}
+
+priv fn compositor_on_background_surface(mut c: Compositor, at: Target, q: bwl.proto.ext_background_effect_v1.ExtBackgroundEffectSurfaceV1Request) fails { Fault } {
+    let live = compositor_rec_of_slot(c, at.tag)
+    match q {
+        .Destroy => {
+            if live is .Some(rec) {
+                c.desktop.objects.insert(rec.slot, SurfaceObjects { background_effect: 0, ..compositor_objects_of(c, rec.slot) })
+                compositor_check(c, rec, try c.surfaces.set_blur_region(rec.surface, .None))?
+            }
+            compositor_drop_object(mut c, at)
+        }
+        .SetBlurRegion { region_ } => {
+            let .Some(rec) = live else {
+                fail fault(at.object, bwl.proto.ext_background_effect_v1.EXT_BACKGROUND_EFFECT_SURFACE_V1_ERROR_SURFACE_DESTROYED, "the wl_surface is gone")
+            }
+            let area: Option<Vec<RegionOp>> = match compositor_region_arg(c, at.client, region_)? {
+                .Infinite => .None
+                .Ops(ops) => .Some(ops.clone())
+            }
+            compositor_check(c, rec, try c.surfaces.set_blur_region(rec.surface, area))?
+        }
+    }
+}
+
+priv fn compositor_on_alpha_modifier(mut c: Compositor, at: Target, q: bwl.proto.alpha_modifier_v1.WpAlphaModifierV1Request) fails { Fault } {
+    match q {
+        .Destroy => compositor_drop_object(mut c, at)
+        .GetSurface { id, surface } => {
+            let rec = compositor_surface_arg(c, at.client, surface)?
+            if compositor_objects_of(c, rec.slot).alpha != 0 { fail fault(at.object, bwl.proto.alpha_modifier_v1.WP_ALPHA_MODIFIER_V1_ERROR_ALREADY_CONSTRUCTED, "the surface has one") }
+            compositor_add_object(mut c, at.client, id, bwl.proto.alpha_modifier_v1.WP_ALPHA_MODIFIER_SURFACE_V1_INTERFACE, at.version, rec.slot)?
+            c.desktop.objects.insert(rec.slot, SurfaceObjects { alpha: id, ..compositor_objects_of(c, rec.slot) })
+        }
+    }
+}
+
+priv fn compositor_on_alpha_surface(mut c: Compositor, at: Target, q: bwl.proto.alpha_modifier_v1.WpAlphaModifierSurfaceV1Request) fails { Fault } {
+    let live = compositor_rec_of_slot(c, at.tag)
+    match q {
+        .Destroy => {
+            if live is .Some(rec) {
+                c.desktop.objects.insert(rec.slot, SurfaceObjects { alpha: 0, ..compositor_objects_of(c, rec.slot) })
+                compositor_check(c, rec, try c.surfaces.set_alpha_multiplier(rec.surface, std.u32.MAX))?
+            }
+            compositor_drop_object(mut c, at)
+        }
+        .SetMultiplier { factor } => {
+            let .Some(rec) = live else { fail fault(at.object, bwl.proto.alpha_modifier_v1.WP_ALPHA_MODIFIER_SURFACE_V1_ERROR_NO_SURFACE, "the wl_surface is gone") }
+            compositor_check(c, rec, try c.surfaces.set_alpha_multiplier(rec.surface, factor))?
+        }
+    }
+}
+
+priv fn compositor_on_tearing_manager(mut c: Compositor, at: Target, q: bwl.proto.tearing_control_v1.WpTearingControlManagerV1Request) fails { Fault } {
+    match q {
+        .Destroy => compositor_drop_object(mut c, at)
+        .GetTearingControl { id, surface } => {
+            let rec = compositor_surface_arg(c, at.client, surface)?
+            if compositor_objects_of(c, rec.slot).tearing != 0 { fail fault(at.object, bwl.proto.tearing_control_v1.WP_TEARING_CONTROL_MANAGER_V1_ERROR_TEARING_CONTROL_EXISTS, "the surface has one") }
+            compositor_add_object(mut c, at.client, id, bwl.proto.tearing_control_v1.WP_TEARING_CONTROL_V1_INTERFACE, at.version, rec.slot)?
+            c.desktop.objects.insert(rec.slot, SurfaceObjects { tearing: id, ..compositor_objects_of(c, rec.slot) })
+        }
+    }
+}
+
+priv fn compositor_on_tearing_control(mut c: Compositor, at: Target, q: bwl.proto.tearing_control_v1.WpTearingControlV1Request) fails { Fault } {
+    let live = compositor_rec_of_slot(c, at.tag)
+    match q {
+        .Destroy => {
+            if live is .Some(rec) {
+                c.desktop.objects.insert(rec.slot, SurfaceObjects { tearing: 0, ..compositor_objects_of(c, rec.slot) })
+                compositor_check(c, rec, try c.surfaces.set_tearing(rec.surface, false))?
+            }
+            compositor_drop_object(mut c, at)
+        }
+        .SetPresentationHint { hint } => {
+            // The protocol has no error for an unknown hint, which is no wish to tear.
+            let torn = hint == bwl.proto.tearing_control_v1.WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC
+            if live is .Some(rec) { compositor_check(c, rec, try c.surfaces.set_tearing(rec.surface, torn))? }
+        }
+    }
+}
+
+priv fn compositor_on_fractional_manager(mut c: Compositor, at: Target, q: bwl.proto.fractional_scale_v1.WpFractionalScaleManagerV1Request)
+    needs { SocketIo } fails { Fault } {
+    match q {
+        .Destroy => compositor_drop_object(mut c, at)
+        .GetFractionalScale { id, surface } => {
+            let found = compositor_surface_arg(c, at.client, surface)?
+            if compositor_objects_of(c, found.slot).fractional != 0 {
+                fail fault(at.object, bwl.proto.fractional_scale_v1.WP_FRACTIONAL_SCALE_MANAGER_V1_ERROR_FRACTIONAL_SCALE_EXISTS, "the surface has one")
+            }
+            compositor_add_object(mut c, at.client, id, bwl.proto.fractional_scale_v1.WP_FRACTIONAL_SCALE_V1_INTERFACE, at.version, found.slot)?
+            c.desktop.objects.insert(found.slot, SurfaceObjects { fractional: id, told_fraction: 0, ..compositor_objects_of(c, found.slot) })
+            compositor_send_fractional_scale(mut c, found)
+        }
+    }
+}
+
+priv fn Compositor.fractional_scale(c: Compositor, rec: SurfaceRec) -> u32 {
+    match compositor_output_desc(c, rec.client, compositor_output_for(c, rec)) {
+        .Some(desc) => desc.scale_x120
+        .None => 120
+    }
+}
+
+priv fn compositor_send_fractional_scale(mut c: Compositor, rec: SurfaceRec) needs { SocketIo } {
+    let objects = compositor_objects_of(c, rec.slot)
+    let obj = objects.fractional
+    let scale = c.fractional_scale(rec)
+    if obj == 0 || objects.told_fraction == scale { return }
+    c.desktop.objects.insert(rec.slot, SurfaceObjects { told_fraction: scale, ..objects })
+    compositor_emit(mut c, rec.client) { mut w => try bwl.proto.fractional_scale_v1.encode_wp_fractional_scale_v1_preferred_scale(mut w, obj, scale) }
+}
+
+priv fn compositor_on_single_pixel(mut c: Compositor, at: Target, q: bwl.proto.single_pixel_buffer_v1.WpSinglePixelBufferManagerV1Request) fails { Fault } {
+    match q {
+        .Destroy => compositor_drop_object(mut c, at)
+        .CreateU32RgbaBuffer { id, r, g, b, a } => {
+            // Like a dmabuf's, its number is not the store's.
+            let raw = compositor_add_dmabuf(mut c, at.client, id, .Pixel { red: r, green: g, blue: b, alpha: a })
+            compositor_add_object(mut c, at.client, id, bwl.proto.wayland.WL_BUFFER_INTERFACE, 1, raw)?
+        }
+    }
+}
+
+/// Takes what the next commit of `surface` carries for its objects.
+priv fn Compositor.take_side(mut c: Compositor, surface: SurfaceId) -> SideChange {
+    let out = SideChange { layer: .None, constraints: [] }
+    let .Some(rec) = c.recs.lookup(surface.raw) else { return out }
+    if rec.role == .Layer && c.desktop.layers.find_index({ l => l.slot == rec.slot }) is .Some(i) {
+        out.layer = .Some(c.desktop.layers[i].pending)
+    }
+    for i in 0..c.desktop.constraints.len() {
+        if c.desktop.constraints[i].slot != rec.slot { continue }
+        let area = std.mem.replace(mut c.desktop.constraints[i].next_area, .None)
+        let hint = std.mem.replace(mut c.desktop.constraints[i].next_hint, .None)
+        if area.is_some() || hint.is_some() { out.constraints.push((c.desktop.constraints[i].tag, move area, hint)) }
+    }
+    out
+}
+
+priv fn Compositor.apply_side(mut c: Compositor, slot: u64, side: SideChange) {
+    if side.layer is .Some(state) && c.desktop.layers.find_index({ l => l.slot == slot }) is .Some(i) {
+        c.desktop.layers[i].current = state
+        c.desktop.layers[i].begun = true
+    }
+    for change in side.constraints {
+        let .Some(i) = c.desktop.constraints.find_index({ r => r.tag == change.0 }) else { continue }
+        if change.1 is .Some(area) { c.desktop.constraints[i].area = area.clone() }
+        if change.2 is .Some(hint) { c.desktop.constraints[i].hint = .Some(hint) }
+    }
+}
+
+// Color management v1. The desktop stores immutable snapshots, not references to
+// the originating creator, output, or surface. One is reserved for default SDR.
+priv struct ColorState {
+    next_id: u32 = 2
+    creators: Vec<ColorCreator> = []
+    images: Vec<ColorImage> = []
+    snapshots: Vec<ColorSnapshot> = [ColorSnapshot { desc: SurfaceColorDesc { identity: 1 } }]
+    feedback: Vec<ColorFeedback> = []
+    outputs: Vec<OutputRec> = []
+}
+
+/// One reference from the publishing output, plus one per live output image.
+/// The default SDR snapshot (1) is permanent. Client images own their bytes.
+priv struct ColorSnapshot {
+    desc: SurfaceColorDesc
+    refs: u64 = 1
+}
+
+priv enum ColorSource {
+    Client(SurfaceColorDesc)
+    Output(u32)
+}
+
+priv struct ColorImage {
+    of: ObjectRef
+    source: ColorSource
+}
+
+priv fn color_snapshot_id(source: ColorSource) -> u32 {
+    match source {
+        .Client(_) => 0
+        .Output(id) => id
+    }
+}
+
+priv fn color_snapshot_index(colors: ColorState, id: u32) -> u64 {
+    let found = colors.snapshots.find_index({ s => s.desc.identity == id })
+    assert found.is_some()
+    found ?? 0
+}
+
+priv fn color_release_snapshot(mut colors: ColorState, id: u32) {
+    if id <= 1 { return }
+    let i = color_snapshot_index(colors, id)
+    colors.snapshots[i].refs -= 1
+    if colors.snapshots[i].refs == 0 { let _ = colors.snapshots.try_remove(i) }
+}
+
+priv fn color_release_output(mut colors: ColorState, output: WorldOutput) {
+    color_release_snapshot(mut colors, output.color_id)
+    if output.parametric_id != output.color_id { color_release_snapshot(mut colors, output.parametric_id) }
+}
+
+/// Count actual owners rather than tracking credits through merge, cancellation,
+/// role renewal, and synchronized subsurface promotion. Shared output snapshots
+/// are charged only when a client copies one into pending surface state.
+priv fn Compositor.client_icc_bytes(c: Compositor, client: ClientId) -> u64 {
+    let used: u64 = 0
+    for p in c.desktop.colors.creators {
+        if p.of.client == client && p.icc is .Some(.Ok(bytes)) { used += bytes.len() }
+    }
+    for image in c.desktop.colors.images {
+        if image.of.client == client && image.source is .Client(desc) { used += desc.icc_bytes.len() }
+    }
+    for s in c.surfaces.surfaces {
+        if s.client_id != client.raw { continue }
+        if s.color_desc is .Some(desc) { used += desc.icc_bytes.len() }
+        used += surface_ext_icc_bytes(s.pending_ext)
+        if s.cached is .Some(change) { used += surface_ext_icc_bytes(change.ext) }
+        if c.held.get_view(s.id.raw) is .Some(waiting) {
+            for h in waiting.view_of() { used += surface_ext_icc_bytes(h.change.ext) }
+        }
+    }
+    used
+}
+
+priv fn Compositor.icc_fits(c: Compositor, client: ClientId, bytes: u64) -> bool {
+    bytes == 0 || c.client_icc_bytes(client) + bytes <= c.server.quota.max_icc_bytes
+}
+
+@derive(Copy)
+priv struct ColorFeedback {
+    of: ObjectRef
+    slot: u64
+    last: u32
+}
+
+priv struct ColorCreator {
+    of: ObjectRef
+    transfer: Option<ColorTransfer> = .None
+    primaries: Option<ColorPrimaries> = .None
+    luminances: Option<(u32, u32, u32)> = .None
+    target: Option<MasteringMetadata> = .None
+    range: Option<(u32, u32)> = .None
+    cll: Option<u32> = .None
+    fall: Option<u32> = .None
+    icc: Option<Result<Vec<u8>, u32>> = .None
+}
+
+priv fn ColorState.fresh(mut colors: ColorState) -> u32 {
+    loop {
+        let id = colors.next_id
+        colors.next_id = if id == std.u32.MAX { 2 } else { id + 1 }
+        if !colors.snapshots.any({ s => s.desc.identity == id }) { return id }
+    }
+}
+
+priv fn put_color_caps(mut w: WireWriter, id: u32) fails { WireError } {
+    let intents: Vec<u32> = [0, 1, 4]
+    let functions: Vec<u32> = [2, 9, 10, 5, 11, 13]
+    let primaries: Vec<u32> = [1, 9, 6]
+    for value in intents { bwl.proto.color_management_v1.encode_wp_color_manager_v1_supported_intent(mut w, id, value)? }
+    for value in 0..=bwl.proto.color_management_v1.WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_SCRGB {
+        bwl.proto.color_management_v1.encode_wp_color_manager_v1_supported_feature(mut w, id, value)?
+    }
+    for value in functions { bwl.proto.color_management_v1.encode_wp_color_manager_v1_supported_tf_named(mut w, id, value)? }
+    for value in primaries { bwl.proto.color_management_v1.encode_wp_color_manager_v1_supported_primaries_named(mut w, id, value)? }
+    bwl.proto.color_management_v1.encode_wp_color_manager_v1_done(mut w, id)?
+}
+
+priv fn compositor_on_color_manager(mut c: Compositor, at: Target, q: bwl.proto.color_management_v1.WpColorManagerV1Request)
+    needs { SocketIo } fails { Fault } {
+    match q {
+        .Destroy => compositor_drop_object(mut c, at)
+        .GetSurface { id, surface } => {
+            let rec = compositor_surface_arg(c, at.client, surface)?
+            if compositor_objects_of(c, rec.slot).color != 0 {
+                fail fault(at.object, bwl.proto.color_management_v1.WP_COLOR_MANAGER_V1_ERROR_SURFACE_EXISTS, "surface already has color management")
+            }
+            compositor_add_object(mut c, at.client, id, bwl.proto.color_management_v1.WP_COLOR_MANAGEMENT_SURFACE_V1_INTERFACE, at.version, rec.slot)?
+            c.desktop.objects.insert(rec.slot, SurfaceObjects { color: id, ..compositor_objects_of(c, rec.slot) })
+        }
+        .GetSurfaceFeedback { id, surface } => {
+            let rec = compositor_surface_arg(c, at.client, surface)?
+            compositor_add_object(mut c, at.client, id, bwl.proto.color_management_v1.WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1_INTERFACE, at.version, rec.slot)?
+            let last = c.preferred_identity(rec)
+            c.desktop.colors.feedback.push(ColorFeedback { of: ref_of(at, id), slot: rec.slot, last })
+        }
+        .GetOutput { id, output } => {
+            let name = compositor_output_arg(c, at.client, output)?
+            compositor_add_object(mut c, at.client, id, bwl.proto.color_management_v1.WP_COLOR_MANAGEMENT_OUTPUT_V1_INTERFACE, at.version, 0)?
+            c.desktop.colors.outputs.push(OutputRec { client: at.client, obj: id, name })
+        }
+        .CreateIccCreator { obj } | .CreateParametricCreator { obj } => {
+            let interface = if q is .CreateIccCreator { .. } { bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_INTERFACE } else { bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_INTERFACE }
+            compositor_add_object(mut c, at.client, obj, interface, at.version, 0)?
+            c.desktop.colors.creators.push(ColorCreator { of: ref_of(at, obj) })
+        }
+        .CreateWindowsScrgb { image_description } => {
+            c.color_ready(at, image_description, .Client(SurfaceColorDesc { transfer: .Linear, min_lum: 0, max_lum: 10000 }))?
+        }
+        .GetImageDescription { .. } | .CreateWindowsBt2100 { .. } =>
+            fail fault(at.object, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_METHOD, "requires color management v2")
+    }
+}
+
+priv fn Compositor.color_ready(mut c: Compositor, at: Target, id: u32, move source: ColorSource)
+    needs { SocketIo } fails { Fault } {
+    compositor_add_object(mut c, at.client, id, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_INTERFACE, at.version, 0)?
+    let identity = match move source {
+        .Client(desc) => {
+            let identity = c.desktop.colors.fresh()
+            desc.identity = identity
+            c.desktop.colors.images.push(ColorImage { of: ref_of(at, id), source: .Client(move desc) })
+            identity
+        }
+        .Output(identity) => {
+            if identity != 1 {
+                let i = color_snapshot_index(c.desktop.colors, identity)
+                c.desktop.colors.snapshots[i].refs += 1
+            }
+            c.desktop.colors.images.push(ColorImage { of: ref_of(at, id), source: .Output(identity) })
+            identity
+        }
+    }
+    compositor_emit(mut c, at.client) { mut w => try bwl.proto.color_management_v1.encode_wp_image_description_v1_ready(mut w, id, identity) }
+}
+
+/// Failed images retain their wire object, but have no entry in the ready set.
+priv fn Compositor.color_failed(mut c: Compositor, at: Target, id: u32, cause: u32, why: str)
+    needs { SocketIo } fails { Fault } {
+    compositor_add_object(mut c, at.client, id, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_INTERFACE, at.version, 0)?
+    compositor_emit(mut c, at.client) { mut w => try bwl.proto.color_management_v1.encode_wp_image_description_v1_failed(mut w, id, cause, why) }
+}
+
+/// The color state of the most recently applied commit, not a held or pending change.
+pub fn Compositor.surface_color_desc(c: Compositor, surface: SurfaceId) -> Option<SurfaceColorDesc> {
+    let .Some(s) = c.surfaces.get_view(surface) else { return .None }
+    s.color_desc.clone()
+}
+
+priv fn compositor_on_color_surface(mut c: Compositor, at: Target, q: bwl.proto.color_management_v1.WpColorManagementSurfaceV1Request) fails { Fault } {
+    let live = compositor_rec_of_slot(c, at.tag)
+    if q is .Destroy {
+        compositor_drop_object(mut c, at)
+        if live is .None { return }
+        c.desktop.objects.insert(at.tag, SurfaceObjects { color: 0, ..compositor_objects_of(c, at.tag) })
+    }
+    let .Some(rec) = live else { fail fault(at.object, bwl.proto.color_management_v1.WP_COLOR_MANAGEMENT_SURFACE_V1_ERROR_INERT, "surface is gone") }
+    let .Some(i) = surface_find(c.surfaces, rec.surface) else { fail bad_object(at.object) }
+    match q {
+        .UnsetImageDescription | .Destroy => c.surfaces.surfaces[i].pending_ext.color_desc = .Some(.None)
+        .SetImageDescription { image_description, render_intent } => {
+            let intent: RenderIntent = match render_intent {
+                0 => .Perceptual
+                1 => .Relative
+                4 => .RelativeBpc
+                _ => fail fault(at.object, bwl.proto.color_management_v1.WP_COLOR_MANAGEMENT_SURFACE_V1_ERROR_RENDER_INTENT, "intent not advertised")
+            }
+            compositor_tag_of(c, at.client, image_description, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_INTERFACE)?
+            let .Some(j) = c.desktop.colors.images.find_index({ image => image.of.client == at.client && image.of.obj == image_description }) else {
+                fail fault(at.object, bwl.proto.color_management_v1.WP_COLOR_MANAGEMENT_SURFACE_V1_ERROR_IMAGE_DESCRIPTION, "image not ready")
+            }
+            // Replacing pending state frees its bytes before another copy is made.
+            c.surfaces.surfaces[i].pending_ext.color_desc = .None
+            let desc = match c.desktop.colors.images[j].source {
+                .Client(d) => c.copy_surface_color(at.client, d, intent)?
+                .Output(id) => {
+                    let k = color_snapshot_index(c.desktop.colors, id)
+                    c.copy_surface_color(at.client, c.desktop.colors.snapshots[k].desc, intent)?
+                }
+            }
+            c.surfaces.surfaces[i].pending_ext.color_desc = .Some(.Some(move desc))
+        }
+    }
+}
+
+priv fn Compositor.copy_surface_color(c: Compositor, client: ClientId, desc: SurfaceColorDesc, intent: RenderIntent) -> SurfaceColorDesc fails { Fault } {
+    if !c.icc_fits(client, desc.icc_bytes.len()) { fail no_memory("ICC profile quota exceeded") }
+    SurfaceColorDesc { intent, ..desc.clone() }
+}
+
+/// The current immutable snapshot for this World's output ID. Missing and
+/// unconfigured outputs share the default SDR description.
+pub fn Compositor.output_color_desc(c: Compositor, world: WorldId, output_id: u32) -> SurfaceColorDesc {
+    if compositor_world_at(c, world) is .Some(at) {
+        for output in c.worlds[at].outputs {
+            if output.desc.id == output_id {
+                let i = color_snapshot_index(c.desktop.colors, output.color_id)
+                return c.desktop.colors.snapshots[i].desc.clone()
+            }
+        }
+    }
+    SurfaceColorDesc { identity: 1 }
+}
+
+/// Publishes a new snapshot. Output IDs are World-local, registry names are
+/// compositor-wide. Never direct a human output's color events to an agent.
+pub fn Compositor.set_output_color_desc(mut c: Compositor, world: WorldId, output_id: u32, desc: SurfaceColorDesc) needs { SocketIo } {
+    let .Some(at) = compositor_world_at(c, world) else { return }
+    if c.worlds[at].config.kind is .Agent { return }
+    let .Some(i) = c.worlds[at].outputs.find_index({ o => o.desc.id == output_id }) else { return }
+    let name = c.worlds[at].outputs[i].name
+    let identity = c.desktop.colors.fresh()
+    color_release_output(mut c.desktop.colors, c.worlds[at].outputs[i])
+    let snapshot = SurfaceColorDesc { identity, ..desc.clone() }
+    let parametric = identity
+    if !snapshot.icc_bytes.is_empty() {
+        let profile = std.mem.replace(mut snapshot.icc_bytes, [])
+        parametric = c.desktop.colors.fresh()
+        let params = SurfaceColorDesc { identity: parametric, ..snapshot.clone() }
+        c.desktop.colors.snapshots.push(ColorSnapshot { desc: move params })
+        snapshot.icc_bytes = move profile
+    }
+    c.desktop.colors.snapshots.push(ColorSnapshot { desc: move snapshot })
+    c.worlds[at].outputs[i].color_id = identity
+    c.worlds[at].outputs[i].parametric_id = parametric
+    let told: Vec<ClientId> = []
+    for o in c.desktop.colors.outputs.clone() {
+        if o.name != name { continue }
+        told.push(o.client)
+        compositor_emit(mut c, o.client) { mut w => try bwl.proto.color_management_v1.encode_wp_color_management_output_v1_image_description_changed(mut w, o.obj) }
+    }
+    for o in c.outputs.clone() {
+        if o.name == name && told.contains(o.client) && compositor_object_version(c, o.client, o.obj) >= 2 {
+            compositor_emit(mut c, o.client) { mut w => try bwl.proto.wayland.encode_wl_output_done(mut w, o.obj) }
+        }
+    }
+    compositor_refresh_colors(mut c)
+}
+
+priv fn Compositor.color_output_view(c: Compositor, client: ClientId, name: u32) -> Option<view WorldOutput> {
+    let .Some(at) = compositor_home(c, client) else { return .None }
+    let .Some(i) = c.worlds[at].outputs.find_index({ o => o.name == name }) else { return .None }
+    c.worlds[at].outputs.get_view(i)
+}
+
+priv fn Compositor.preferred_identity(c: Compositor, rec: SurfaceRec) -> u32 {
+    match c.color_output_view(rec.client, compositor_output_for(c, rec)) {
+        .Some(o) => o.color_id
+        .None => 1
+    }
+}
+
+/// Also handles output removal, migration and a change of surface role.
+priv fn compositor_refresh_colors(mut c: Compositor) needs { SocketIo } {
+    for i in 0..c.desktop.colors.feedback.len() {
+        let f = c.desktop.colors.feedback[i]
+        let .Some(rec) = compositor_rec_of_slot(c, f.slot) else { continue }
+        let identity = c.preferred_identity(rec)
+        if identity == f.last { continue }
+        c.desktop.colors.feedback[i].last = identity
+        compositor_emit(mut c, f.of.client) { mut w => try bwl.proto.color_management_v1.encode_wp_color_management_surface_feedback_v1_preferred_changed(mut w, f.of.obj, identity) }
+    }
+}
+
+priv fn compositor_on_color_output(mut c: Compositor, at: Target, q: bwl.proto.color_management_v1.WpColorManagementOutputV1Request)
+    needs { SocketIo } fails { Fault } {
+    match q {
+        .Destroy => {
+            c.desktop.colors.outputs.retain({ o => o.client != at.client || o.obj != at.object })
+            compositor_drop_object(mut c, at)
+        }
+        .GetImageDescription { image_description } => {
+            let name = match c.desktop.colors.outputs.find_index({ o => o.client == at.client && o.obj == at.object }) {
+                .Some(i) => c.desktop.colors.outputs[i].name
+                .None => 0
+            }
+            let .Some(output) = c.color_output_view(at.client, name) else {
+                return c.color_failed(at, image_description, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_CAUSE_NO_OUTPUT, "output is gone")?
+            }
+            let id = output.color_id
+            c.color_ready(at, image_description, .Output(id))?
+        }
+    }
+}
+
+priv fn compositor_on_color_feedback(mut c: Compositor, at: Target, q: bwl.proto.color_management_v1.WpColorManagementSurfaceFeedbackV1Request)
+    needs { SocketIo } fails { Fault } {
+    match q {
+        .Destroy => {
+            c.desktop.colors.feedback.retain({ f => !is_target(f.of, at) })
+            compositor_drop_object(mut c, at)
+        }
+        .GetPreferred { image_description } | .GetPreferredParametric { image_description } => {
+            let .Some(rec) = compositor_rec_of_slot(c, at.tag) else {
+                fail fault(at.object, bwl.proto.color_management_v1.WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1_ERROR_INERT, "surface is gone")
+            }
+            let id = match c.color_output_view(at.client, compositor_output_for(c, rec)) {
+                .Some(o) => if q is .GetPreferredParametric { .. } { o.parametric_id } else { o.color_id }
+                .None => 1
+            }
+            c.color_ready(at, image_description, .Output(id))?
+        }
+    }
+}
+
+priv fn primary_xy(p: ColorPrimaries) -> MasteringMetadata {
+    match p {
+        .Srgb => MasteringMetadata { rx: 640000, ry: 330000, gx: 300000, gy: 600000, bx: 150000, by: 60000, wx: 312700, wy: 329000 }
+        .DisplayP3 => MasteringMetadata { rx: 680000, ry: 320000, gx: 265000, gy: 690000, bx: 150000, by: 60000, wx: 312700, wy: 329000 }
+        .Bt2020 => MasteringMetadata { rx: 708000, ry: 292000, gx: 170000, gy: 797000, bx: 131000, by: 46000, wx: 312700, wy: 329000 }
+        .Custom { rx, ry, gx, gy, bx, by, wx, wy } => MasteringMetadata { rx, ry, gx, gy, bx, by, wx, wy }
+    }
+}
+
+priv fn above_min(value: u32, minimum: u32) -> bool { value.to_u64() * 10000 > minimum.to_u64() }
+
+priv fn bad_luminance(at: Target) -> Fault {
+    fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_LUMINANCE, "invalid luminance range or light level")
+}
+
+priv fn ColorCreator.finish_params(p: ColorCreator, at: Target) -> SurfaceColorDesc fails { Fault } {
+    let incomplete = fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INCOMPLETE_SET, "missing primaries or transfer")
+    let .Some(primaries) = p.primaries else { fail incomplete }
+    let .Some(transfer) = p.transfer else { fail incomplete }
+    let defaults: (u32, u32, u32) = match transfer {
+        .St2084Pq => (50, 10000, 203)
+        .Hlg => (50, 1000, 203)
+        _ => (2000, 80, 80)
+    }
+    let (min_lum, peak, ref_lum) = p.luminances ?? defaults
+    // PQ spans 10000 cd/m², independent of the requested maximum.
+    let max_lum = if transfer == .St2084Pq { 10000 + min_lum / 10000 } else { peak }
+    if !above_min(max_lum, min_lum) { fail bad_luminance(at) }
+    let (low, high) = p.range ?? (min_lum, max_lum)
+    for value in [p.cll, p.fall] {
+        if value is .Some(level) && (!above_min(level, low) || level > high) { fail bad_luminance(at) }
+    }
+    if p.cll is .Some(cll) && p.fall is .Some(fall) && fall > cll { fail bad_luminance(at) }
+    let mastering: Option<MasteringMetadata> = if p.target.is_some() || p.range.is_some() || p.cll.is_some() || p.fall.is_some() {
+        .Some(MasteringMetadata { min_lum: low, max_lum: high, max_cll: p.cll ?? 0, max_fall: p.fall ?? 0, ..(p.target ?? primary_xy(primaries)) })
+    } else { .None }
+    SurfaceColorDesc { primaries, transfer, min_lum, max_lum, ref_lum, mastering }
+}
+
+priv fn compositor_on_color_params(mut c: Compositor, at: Target, q: bwl.proto.color_management_v1.WpImageDescriptionCreatorParamsV1Request)
+    needs { SocketIo } fails { Fault } {
+    let .Some(i) = c.desktop.colors.creators.find_index({ p => is_target(p.of, at) }) else { fail bad_object(at.object) }
+    if q is .Create { image_description } {
+        let desc = c.desktop.colors.creators[i].finish_params(at)?
+        c.color_ready(at, image_description, .Client(move desc))?
+        let _ = c.desktop.colors.creators.try_remove(i)
+        compositor_drop_object(mut c, at)
+        return
+    }
+    c.desktop.colors.creators[i].set_param(at, q)?
+}
+
+priv fn ColorCreator.set_param(mut p: ColorCreator, at: Target, q: bwl.proto.color_management_v1.WpImageDescriptionCreatorParamsV1Request) fails { Fault } {
+    let duplicate = fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_ALREADY_SET, "property already set")
+    let invalid_tf = fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_TF, "invalid transfer function")
+    match q {
+        .Create { .. } => fail bad_object(at.object)
+        .SetTfNamed { tf } => {
+            if p.transfer.is_some() { fail duplicate }
+            p.transfer = match tf {
+                2 => .Some(.Gamma22)
+                5 => .Some(.Linear)
+                9 => .Some(.Srgb)
+                10 => .Some(.ExtSrgb)
+                11 => .Some(.St2084Pq)
+                13 => .Some(.Hlg)
+                _ => fail invalid_tf
+            }
+        }
+        .SetTfPower { eexp } => {
+            if p.transfer.is_some() { fail duplicate }
+            if eexp < 10000 || eexp > 100000 { fail invalid_tf }
+            p.transfer = .Some(.Power(eexp))
+        }
+        .SetPrimariesNamed { primaries } => {
+            if p.primaries.is_some() { fail duplicate }
+            p.primaries = match primaries {
+                1 => .Some(.Srgb)
+                6 => .Some(.Bt2020)
+                9 => .Some(.DisplayP3)
+                _ => fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_PRIMARIES_NAMED, "unsupported primaries")
+            }
+        }
+        .SetPrimaries { r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y } => {
+            if p.primaries.is_some() { fail duplicate }
+            p.primaries = .Some(.Custom { rx: r_x, ry: r_y, gx: g_x, gy: g_y, bx: b_x, by: b_y, wx: w_x, wy: w_y })
+        }
+        .SetLuminances { min_lum, max_lum, reference_lum } => {
+            if p.luminances.is_some() { fail duplicate }
+            if !above_min(reference_lum, min_lum) || (p.transfer != .Some(.St2084Pq) && !above_min(max_lum, min_lum)) { fail bad_luminance(at) }
+            p.luminances = .Some((min_lum, max_lum, reference_lum))
+        }
+        .SetMasteringDisplayPrimaries { r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y } => {
+            if p.target.is_some() { fail duplicate }
+            p.target = .Some(MasteringMetadata { rx: r_x, ry: r_y, gx: g_x, gy: g_y, bx: b_x, by: b_y, wx: w_x, wy: w_y })
+        }
+        .SetMasteringLuminance { min_lum, max_lum } => {
+            if p.range.is_some() { fail duplicate }
+            if !above_min(max_lum, min_lum) { fail bad_luminance(at) }
+            p.range = .Some((min_lum, max_lum))
+        }
+        .SetMaxCll { max_cll } => {
+            if p.cll.is_some() { fail duplicate }
+            p.cll = .Some(max_cll)
+        }
+        .SetMaxFall { max_fall } => {
+            if p.fall.is_some() { fail duplicate }
+            p.fall = .Some(max_fall)
+        }
+    }
+}
+
+/// The protocol's file bound is 32 MiB. Larger than the compositor's 4 MiB
+/// profile budget but within the protocol bound is unsupported, not bad_size.
+priv fn read_icc(at: Target, fd: i32, offset: u32, length: u32, fits: bool) -> Result<Vec<u8>, u32> needs { ScmSys } fails { Fault } {
+    if length == 0 || length > 33554432 {
+        fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_BAD_SIZE, "invalid ICC length")
+    }
+    let bad = fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_BAD_FD, "ICC file must be readable and seekable")
+    let size = scm_fd_size(fd) catch { _ => fail bad }
+    if offset.to_u64() + length.to_u64() > size {
+        // Pipes have a reported size of zero. Distinguish ESPIPE from an empty file.
+        let probe: Vec<u8> = [0]
+        if (try scm_pread_exact(fd, mut probe, 0)) is .Err(e) && e.code != 5 { fail bad }
+        fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_OUT_OF_FILE, "ICC range outside file")
+    }
+    if !fits || length > 4194304 { return .Err(bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_CAUSE_UNSUPPORTED) }
+    let bytes = Vec.filled<u8>(length.to_u64(), 0)
+    if (try scm_pread_exact(fd, mut bytes, offset.to_u64())) is .Err(e) {
+        if e.code == 9 || e.code == 29 || e.code == 21 || e.code == 22 { fail bad }
+        return .Err(bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_CAUSE_OPERATING_SYSTEM)
+    }
+    .Ok(move bytes)
+}
+
+/// Widen every ICC word before doing arithmetic on untrusted offsets and counts.
+priv fn icc_word(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() * 16777216 + bytes[at + 1].to_u64() * 65536 + bytes[at + 2].to_u64() * 256 + bytes[at + 3].to_u64()
+}
+
+priv fn icc_sig(bytes: [u8], at: u64, sig: str) -> bool {
+    for i in 0..4 { if bytes[at + i] != sig.byte(i) { return false } }
+    true
+}
+
+priv fn icc_curve(bytes: [u8], offset: u64, size: u64) -> bool {
+    if icc_sig(bytes, offset, "curv") { return size >= 12 && 12 + icc_word(bytes, offset + 8) * 2 <= size }
+    if !icc_sig(bytes, offset, "para") || size < 16 { return false }
+    let kind = bytes[offset + 8].to_u64() * 256 + bytes[offset + 9].to_u64()
+    let params: [u64; 5] = [1, 3, 4, 5, 7]
+    kind <= 4 && 12 + params[kind] * 4 <= size
+}
+
+/// The renderer consumes RGB matrix/TRC profiles, not arbitrary three-channel
+/// profiles. Validate the entire directory even after all six tags are known.
+priv fn supported_icc(bytes: [u8]) -> bool {
+    if bytes.len() < 132 || bytes.len() > 4194304 || icc_word(bytes, 0) != bytes.len() { return false }
+    if (bytes[8] != 2 && bytes[8] != 4) || !icc_sig(bytes, 36, "acsp") { return false }
+    if !icc_sig(bytes, 12, "mntr") && !icc_sig(bytes, 12, "scnr") && !icc_sig(bytes, 12, "prtr") && !icc_sig(bytes, 12, "spac") { return false }
+    if !icc_sig(bytes, 16, "RGB ") || !icc_sig(bytes, 20, "XYZ ") { return false }
+    let count = icc_word(bytes, 128)
+    let end = 132 + count * 12
+    if count == 0 || count > 128 || end > bytes.len() { return false }
+    let required = ["rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC"]
+    let seen: [bool; 6] = [false; 6]
+    for i in 0..count {
+        let entry = 132 + 12 * i
+        let offset = icc_word(bytes, entry + 4)
+        let size = icc_word(bytes, entry + 8)
+        if offset < end || size < 8 || offset + size > bytes.len() { return false }
+        for k in 0..6 {
+            if !icc_sig(bytes, entry, required[k]) { continue }
+            if seen[k] { return false }
+            seen[k] = true
+            if k < 3 {
+                if size < 20 || !icc_sig(bytes, offset, "XYZ ") { return false }
+            } else if !icc_curve(bytes, offset, size) { return false }
+        }
+    }
+    for value in seen { if !value { return false } }
+    true
+}
+
+priv fn compositor_on_color_icc(mut c: Compositor, at: Target, q: bwl.proto.color_management_v1.WpImageDescriptionCreatorIccV1Request)
+    needs { SocketIo, ScmSys } fails { Fault } {
+    match q {
+        .SetIccFile { icc_profile, offset, length } => {
+            defer SocketIo.close_fd(icc_profile)
+            let .Some(i) = c.desktop.colors.creators.find_index({ p => is_target(p.of, at) }) else { fail bad_object(at.object) }
+            if c.desktop.colors.creators[i].icc.is_some() {
+                fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_ALREADY_SET, "ICC file already set")
+            }
+            let fits = c.icc_fits(at.client, length.to_u64())
+            c.desktop.colors.creators[i].icc = .Some(read_icc(at, icc_profile, offset, length, fits)?)
+        }
+        .Create { image_description } => {
+            let .Some(i) = c.desktop.colors.creators.find_index({ p => is_target(p.of, at) }) else { fail bad_object(at.object) }
+            let .Some(p) = c.desktop.colors.creators.try_remove(i) else { fail bad_object(at.object) }
+            let .Some(result) = p.icc else { fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_INCOMPLETE_SET, "missing ICC file") }
+            match move result {
+                .Err(cause) => c.color_failed(at, image_description, cause, "ICC profile unavailable")?
+                .Ok(bytes) => if c.icc_fits(at.client, bytes.len()) && supported_icc(bytes) {
+                    c.color_ready(at, image_description, .Client(SurfaceColorDesc { icc_bytes: move bytes }))?
+                } else {
+                    c.color_failed(at, image_description, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_CAUSE_UNSUPPORTED, "unsupported ICC profile")?
+                }
+            }
+            compositor_drop_object(mut c, at)
+        }
+    }
+}
+
+priv fn compositor_on_color_image(mut c: Compositor, at: Target, q: bwl.proto.color_management_v1.WpImageDescriptionV1Request)
+    needs { SocketIo, ScmSys } fails { Fault } {
+    match q {
+        .Destroy => {
+            if c.desktop.colors.images.find_index({ image => is_target(image.of, at) }) is .Some(i) {
+                let id = color_snapshot_id(c.desktop.colors.images[i].source)
+                color_release_snapshot(mut c.desktop.colors, id)
+                let _ = c.desktop.colors.images.try_remove(i)
+            }
+            compositor_drop_object(mut c, at)
+        }
+        .GetInformation { information } => {
+            let .Some(i) = c.desktop.colors.images.find_index({ image => is_target(image.of, at) }) else {
+                fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_ERROR_NOT_READY, "image not ready")
+            }
+            let .Output(identity) = c.desktop.colors.images[i].source else {
+                fail fault(at.object, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_V1_ERROR_NO_INFORMATION, "client image has no information")
+            }
+            compositor_add_object(mut c, at.client, information, bwl.proto.color_management_v1.WP_IMAGE_DESCRIPTION_INFO_V1_INTERFACE, at.version, 0)?
+            let j = color_snapshot_index(c.desktop.colors, identity)
+            let length = c.desktop.colors.snapshots[j].desc.icc_bytes.len().to_u32()
+            if length == 0 {
+                let desc = c.desktop.colors.snapshots[j].desc.clone()
+                compositor_emit(mut c, at.client) { mut w => try put_color_info(mut w, information, desc) }
+            } else {
+                let fd = match try memfd_from_bytes(c"bwl-icc", c.desktop.colors.snapshots[j].desc.icc_bytes, true) {
+                    .Ok(file) => std.os.into_raw(move file)
+                    .Err(_) => fail no_memory("cannot share ICC profile")
+                }
+                compositor_emit(mut c, at.client) { mut w =>
+                    try {
+                        bwl.proto.color_management_v1.encode_wp_image_description_info_v1_icc_file(mut w, information, fd, length)?
+                        bwl.proto.color_management_v1.encode_wp_image_description_info_v1_done(mut w, information)?
+                    }
+                }
+            }
+            compositor_forget_object(mut c, at.client, information)
+        }
+    }
+}
+
+priv fn put_color_info(mut w: WireWriter, id: u32, desc: SurfaceColorDesc) fails { WireError } {
+    let p = primary_xy(desc.primaries)
+    bwl.proto.color_management_v1.encode_wp_image_description_info_v1_primaries(mut w, id, p.rx, p.ry, p.gx, p.gy, p.bx, p.by, p.wx, p.wy)?
+    let named: u32 = match desc.primaries {
+        .Srgb => 1
+        .DisplayP3 => 9
+        .Bt2020 => 6
+        .Custom { .. } => 0
+    }
+    if named != 0 { bwl.proto.color_management_v1.encode_wp_image_description_info_v1_primaries_named(mut w, id, named)? }
+    let tf: u32 = match desc.transfer {
+        .Gamma22 => 2
+        .Linear => 5
+        .Srgb => 9
+        .ExtSrgb => 10
+        .St2084Pq => 11
+        .Hlg => 13
+        .Power(e) => {
+            bwl.proto.color_management_v1.encode_wp_image_description_info_v1_tf_power(mut w, id, e)?
+            0
+        }
+    }
+    if tf != 0 { bwl.proto.color_management_v1.encode_wp_image_description_info_v1_tf_named(mut w, id, tf)? }
+    bwl.proto.color_management_v1.encode_wp_image_description_info_v1_luminances(mut w, id, desc.min_lum, desc.max_lum, desc.ref_lum)?
+    let target = desc.mastering ?? MasteringMetadata { min_lum: desc.min_lum, max_lum: desc.max_lum, ..p }
+    bwl.proto.color_management_v1.encode_wp_image_description_info_v1_target_primaries(mut w, id, target.rx, target.ry, target.gx, target.gy, target.bx, target.by, target.wx, target.wy)?
+    bwl.proto.color_management_v1.encode_wp_image_description_info_v1_target_luminance(mut w, id, target.min_lum, target.max_lum)?
+    if target.max_cll != 0 { bwl.proto.color_management_v1.encode_wp_image_description_info_v1_target_max_cll(mut w, id, target.max_cll)? }
+    if target.max_fall != 0 { bwl.proto.color_management_v1.encode_wp_image_description_info_v1_target_max_fall(mut w, id, target.max_fall)? }
+    bwl.proto.color_management_v1.encode_wp_image_description_info_v1_done(mut w, id)?
+}

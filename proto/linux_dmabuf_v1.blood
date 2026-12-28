@@ -33,6 +33,17 @@ pub enum ZwpLinuxDmabufV1Request {
     GetSurfaceFeedback { id: u32, surface: u32 }
 }
 
+/// Version of `zwp_linux_dmabuf_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_linux_dmabuf_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_LINUX_DMABUF_V1_REQ_DESTROY => .Some(1u32)
+        ZWP_LINUX_DMABUF_V1_REQ_CREATE_PARAMS => .Some(1u32)
+        ZWP_LINUX_DMABUF_V1_REQ_GET_DEFAULT_FEEDBACK => .Some(4u32)
+        ZWP_LINUX_DMABUF_V1_REQ_GET_SURFACE_FEEDBACK => .Some(4u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `zwp_linux_dmabuf_v1` request; `.None` means an unknown opcode.
 pub fn decode_zwp_linux_dmabuf_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ZwpLinuxDmabufV1Request> fails { bwl.WireError } {
     match opcode {
@@ -192,6 +203,18 @@ pub enum ZwpLinuxBufferParamsV1Request {
     CreateImmed { buffer_id: u32, width: i32, height: i32, format: u32, flags: u32 }
     /// `set_sampling_device`, since version 6.
     SetSamplingDevice { device: Vec<u8> }
+}
+
+/// Version of `zwp_linux_buffer_params_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_linux_buffer_params_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_LINUX_BUFFER_PARAMS_V1_REQ_DESTROY => .Some(1u32)
+        ZWP_LINUX_BUFFER_PARAMS_V1_REQ_ADD => .Some(1u32)
+        ZWP_LINUX_BUFFER_PARAMS_V1_REQ_CREATE => .Some(1u32)
+        ZWP_LINUX_BUFFER_PARAMS_V1_REQ_CREATE_IMMED => .Some(2u32)
+        ZWP_LINUX_BUFFER_PARAMS_V1_REQ_SET_SAMPLING_DEVICE => .Some(6u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `zwp_linux_buffer_params_v1` request; `.None` means an unknown opcode.
@@ -354,6 +377,14 @@ pub const ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING: u32 = 2u32
 pub enum ZwpLinuxDmabufFeedbackV1Request {
     /// `destroy`, destructor.
     Destroy
+}
+
+/// Version of `zwp_linux_dmabuf_feedback_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_linux_dmabuf_feedback_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_LINUX_DMABUF_FEEDBACK_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `zwp_linux_dmabuf_feedback_v1` request; `.None` means an unknown opcode.

@@ -53,6 +53,22 @@ pub enum ZwlrVirtualPointerV1Request {
     Destroy
 }
 
+/// Version of `zwlr_virtual_pointer_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwlr_virtual_pointer_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWLR_VIRTUAL_POINTER_V1_REQ_MOTION => .Some(1u32)
+        ZWLR_VIRTUAL_POINTER_V1_REQ_MOTION_ABSOLUTE => .Some(1u32)
+        ZWLR_VIRTUAL_POINTER_V1_REQ_BUTTON => .Some(1u32)
+        ZWLR_VIRTUAL_POINTER_V1_REQ_AXIS => .Some(1u32)
+        ZWLR_VIRTUAL_POINTER_V1_REQ_FRAME => .Some(1u32)
+        ZWLR_VIRTUAL_POINTER_V1_REQ_AXIS_SOURCE => .Some(1u32)
+        ZWLR_VIRTUAL_POINTER_V1_REQ_AXIS_STOP => .Some(1u32)
+        ZWLR_VIRTUAL_POINTER_V1_REQ_AXIS_DISCRETE => .Some(1u32)
+        ZWLR_VIRTUAL_POINTER_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `zwlr_virtual_pointer_v1` request; `.None` means an unknown opcode.
 pub fn decode_zwlr_virtual_pointer_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ZwlrVirtualPointerV1Request> fails { bwl.WireError } {
     match opcode {
@@ -213,6 +229,16 @@ pub enum ZwlrVirtualPointerManagerV1Request {
     Destroy
     /// `create_virtual_pointer_with_output`, since version 2.
     CreateVirtualPointerWithOutput { seat: Option<u32>, output: Option<u32>, id: u32 }
+}
+
+/// Version of `zwlr_virtual_pointer_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwlr_virtual_pointer_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWLR_VIRTUAL_POINTER_MANAGER_V1_REQ_CREATE_VIRTUAL_POINTER => .Some(1u32)
+        ZWLR_VIRTUAL_POINTER_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        ZWLR_VIRTUAL_POINTER_MANAGER_V1_REQ_CREATE_VIRTUAL_POINTER_WITH_OUTPUT => .Some(2u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `zwlr_virtual_pointer_manager_v1` request; `.None` means an unknown opcode.

@@ -30,6 +30,16 @@ pub enum ExtImageCopyCaptureManagerV1Request {
     Destroy
 }
 
+/// Version of `ext_image_copy_capture_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_image_copy_capture_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_REQ_CREATE_SESSION => .Some(1u32)
+        EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_REQ_CREATE_POINTER_CURSOR_SESSION => .Some(1u32)
+        EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `ext_image_copy_capture_manager_v1` request; `.None` means an unknown opcode.
 pub fn decode_ext_image_copy_capture_manager_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ExtImageCopyCaptureManagerV1Request> fails { bwl.WireError } {
     match opcode {
@@ -112,6 +122,15 @@ pub enum ExtImageCopyCaptureSessionV1Request {
     CreateFrame { frame: u32 }
     /// `destroy`, destructor.
     Destroy
+}
+
+/// Version of `ext_image_copy_capture_session_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_image_copy_capture_session_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_IMAGE_COPY_CAPTURE_SESSION_V1_REQ_CREATE_FRAME => .Some(1u32)
+        EXT_IMAGE_COPY_CAPTURE_SESSION_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `ext_image_copy_capture_session_v1` request; `.None` means an unknown opcode.
@@ -291,6 +310,17 @@ pub enum ExtImageCopyCaptureFrameV1Request {
     Capture
 }
 
+/// Version of `ext_image_copy_capture_frame_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_image_copy_capture_frame_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_IMAGE_COPY_CAPTURE_FRAME_V1_REQ_DESTROY => .Some(1u32)
+        EXT_IMAGE_COPY_CAPTURE_FRAME_V1_REQ_ATTACH_BUFFER => .Some(1u32)
+        EXT_IMAGE_COPY_CAPTURE_FRAME_V1_REQ_DAMAGE_BUFFER => .Some(1u32)
+        EXT_IMAGE_COPY_CAPTURE_FRAME_V1_REQ_CAPTURE => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `ext_image_copy_capture_frame_v1` request; `.None` means an unknown opcode.
 pub fn decode_ext_image_copy_capture_frame_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ExtImageCopyCaptureFrameV1Request> fails { bwl.WireError } {
     match opcode {
@@ -467,6 +497,15 @@ pub enum ExtImageCopyCaptureCursorSessionV1Request {
     Destroy
     /// `get_capture_session`.
     GetCaptureSession { session: u32 }
+}
+
+/// Version of `ext_image_copy_capture_cursor_session_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_image_copy_capture_cursor_session_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1_REQ_DESTROY => .Some(1u32)
+        EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1_REQ_GET_CAPTURE_SESSION => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `ext_image_copy_capture_cursor_session_v1` request; `.None` means an unknown opcode.

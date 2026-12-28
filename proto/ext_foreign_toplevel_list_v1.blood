@@ -25,6 +25,15 @@ pub enum ExtForeignToplevelListV1Request {
     Destroy
 }
 
+/// Version of `ext_foreign_toplevel_list_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_foreign_toplevel_list_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_FOREIGN_TOPLEVEL_LIST_V1_REQ_STOP => .Some(1u32)
+        EXT_FOREIGN_TOPLEVEL_LIST_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `ext_foreign_toplevel_list_v1` request; `.None` means an unknown opcode.
 pub fn decode_ext_foreign_toplevel_list_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ExtForeignToplevelListV1Request> fails { bwl.WireError } {
     match opcode {
@@ -114,6 +123,14 @@ pub const EXT_FOREIGN_TOPLEVEL_HANDLE_V1_EVT_IDENTIFIER: u16 = 4u16
 pub enum ExtForeignToplevelHandleV1Request {
     /// `destroy`, destructor.
     Destroy
+}
+
+/// Version of `ext_foreign_toplevel_handle_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_foreign_toplevel_handle_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_FOREIGN_TOPLEVEL_HANDLE_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `ext_foreign_toplevel_handle_v1` request; `.None` means an unknown opcode.

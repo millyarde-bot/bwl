@@ -20,6 +20,15 @@ pub enum ZwpRelativePointerManagerV1Request {
     GetRelativePointer { id: u32, pointer: u32 }
 }
 
+/// Version of `zwp_relative_pointer_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_relative_pointer_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_RELATIVE_POINTER_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        ZWP_RELATIVE_POINTER_MANAGER_V1_REQ_GET_RELATIVE_POINTER => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `zwp_relative_pointer_manager_v1` request; `.None` means an unknown opcode.
 pub fn decode_zwp_relative_pointer_manager_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ZwpRelativePointerManagerV1Request> fails { bwl.WireError } {
     match opcode {
@@ -67,6 +76,14 @@ pub const ZWP_RELATIVE_POINTER_V1_EVT_RELATIVE_MOTION: u16 = 0u16
 pub enum ZwpRelativePointerV1Request {
     /// `destroy`, destructor.
     Destroy
+}
+
+/// Version of `zwp_relative_pointer_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn zwp_relative_pointer_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        ZWP_RELATIVE_POINTER_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `zwp_relative_pointer_v1` request; `.None` means an unknown opcode.

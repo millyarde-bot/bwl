@@ -24,6 +24,16 @@ pub enum ExtDataControlManagerV1Request {
     Destroy
 }
 
+/// Version of `ext_data_control_manager_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_data_control_manager_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_DATA_CONTROL_MANAGER_V1_REQ_CREATE_DATA_SOURCE => .Some(1u32)
+        EXT_DATA_CONTROL_MANAGER_V1_REQ_GET_DATA_DEVICE => .Some(1u32)
+        EXT_DATA_CONTROL_MANAGER_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `ext_data_control_manager_v1` request; `.None` means an unknown opcode.
 pub fn decode_ext_data_control_manager_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ExtDataControlManagerV1Request> fails { bwl.WireError } {
     match opcode {
@@ -100,6 +110,16 @@ pub enum ExtDataControlDeviceV1Request {
     Destroy
     /// `set_primary_selection`.
     SetPrimarySelection { source: Option<u32> }
+}
+
+/// Version of `ext_data_control_device_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_data_control_device_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_DATA_CONTROL_DEVICE_V1_REQ_SET_SELECTION => .Some(1u32)
+        EXT_DATA_CONTROL_DEVICE_V1_REQ_DESTROY => .Some(1u32)
+        EXT_DATA_CONTROL_DEVICE_V1_REQ_SET_PRIMARY_SELECTION => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `ext_data_control_device_v1` request; `.None` means an unknown opcode.
@@ -236,6 +256,15 @@ pub enum ExtDataControlSourceV1Request {
     Destroy
 }
 
+/// Version of `ext_data_control_source_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_data_control_source_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_DATA_CONTROL_SOURCE_V1_REQ_OFFER => .Some(1u32)
+        EXT_DATA_CONTROL_SOURCE_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
+}
+
 /// Decodes the arguments of one `ext_data_control_source_v1` request; `.None` means an unknown opcode.
 pub fn decode_ext_data_control_source_v1_request(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<ExtDataControlSourceV1Request> fails { bwl.WireError } {
     match opcode {
@@ -325,6 +354,15 @@ pub enum ExtDataControlOfferV1Request {
     Receive { mime_type: str, fd: i32 }
     /// `destroy`, destructor.
     Destroy
+}
+
+/// Version of `ext_data_control_offer_v1` that added the request `opcode`; `.None` means an unknown opcode.
+pub fn ext_data_control_offer_v1_request_since(opcode: u16) -> Option<u32> {
+    match opcode {
+        EXT_DATA_CONTROL_OFFER_V1_REQ_RECEIVE => .Some(1u32)
+        EXT_DATA_CONTROL_OFFER_V1_REQ_DESTROY => .Some(1u32)
+        _ => .None
+    }
 }
 
 /// Decodes the arguments of one `ext_data_control_offer_v1` request; `.None` means an unknown opcode.

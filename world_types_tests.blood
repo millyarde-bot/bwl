@@ -27,7 +27,7 @@ test "World global presets reserve only physical desktop controls and foreign to
         .Core, .XdgShell, .Dmabuf, .Syncobj, .Seat, .DataDevice, .DataControl, .Screencopy,
         .ImageCopyCapture, .VirtualKeyboard, .VirtualPointer,
     ]
-    let desktop: Vec<GlobalClass> = [.LayerShell, .SessionLock, .InputMethod, .OutputControl, .ForeignToplevel]
+    let desktop: Vec<GlobalClass> = [.LayerShell, .SessionLock, .InputMethod, .OutputControl, .ForeignToplevel, .SecurityContext]
     for global in shared { assert human.allows(global) && agent.allows(global) }
     for global in desktop { assert human.allows(global) && !agent.allows(global) }
 }
@@ -346,4 +346,41 @@ test "BufferStore.Default never shows a backend a descriptor without bytes: an e
             }
         }
     }
+}
+
+test "a sandboxed policy keeps windows and the seat, and no privilege of either kind of World" {
+    let kept: Vec<GlobalClass> = [.Core, .XdgShell, .Dmabuf, .Syncobj, .Seat, .DataDevice]
+    let lost: Vec<GlobalClass> = [
+        .Screencopy, .ImageCopyCapture, .OutputControl, .VirtualKeyboard, .VirtualPointer, .DataControl, .SessionLock, .LayerShell,
+        .ForeignToplevel, .InputMethod, .SecurityContext,
+    ]
+    for policy in [GlobalScopePolicy.human(), GlobalScopePolicy.agent()] {
+        let boxed = policy.sandboxed()
+        assert boxed != policy && boxed.sandboxed() == boxed
+        for global in kept { assert boxed.allows(global) && policy.allows(global) }
+        for global in lost { assert !boxed.allows(global) }
+    }
+}
+
+test "CommitQueue holds acquires and gates in one order, and each is lifted only by its own name" {
+    let (a, b) = (SurfaceId { raw: 1 }, SurfaceId { raw: 2 })
+    let gate = CommitGate { kind: .Transaction, id: 5 }
+    let other = CommitGate { kind: .Custom { tag: 9 }, id: 5 }
+    let q = CommitQueue.new()
+    q.enqueue(PendingCommit { surface: a, commit_seq: 1, blocker: .Gate { gate } })
+    q.enqueue(acquire_commit(a, 2, 21))
+    q.enqueue(PendingCommit { surface: a, commit_seq: 3, blocker: .Gate { gate: other } })
+    q.enqueue(PendingCommit { surface: a, commit_seq: 4 })
+    q.enqueue(PendingCommit { surface: b, commit_seq: 5, blocker: .Gate { gate } })
+    // Neither a fence nor a gate of another kind or number is the one waited for.
+    q.mark_signaled_point(8, 1)
+    assert q.open_gate(CommitGate { id: 6, ..gate }) == 0 && q.open_gate(CommitGate { kind: .Custom { tag: 8 }, id: 5 }) == 0
+    assert q.drain_ready(a).is_empty() && q.drain_ready(b).is_empty()
+    // One gate frees every surface behind it, once.
+    assert q.open_gate(gate) == 2 && q.open_gate(gate) == 0
+    assert [c.commit_seq for c in q.drain_ready(a)] == [1, 2] && [c.commit_seq for c in q.drain_ready(b)] == [5]
+    q.enqueue(PendingCommit { surface: b, commit_seq: 6, blocker: .Gate { gate } })
+    assert q.drain_ready(b).is_empty()
+    assert q.open_gate(other) == 1 && [c.commit_seq for c in q.drain_ready(a)] == [3, 4]
+    assert q.open_gate(gate) == 1 && [c.commit_seq for c in q.drain_ready(b)] == [6]
 }

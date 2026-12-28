@@ -120,7 +120,7 @@ test "desktop: each World has the globals its policy allows, and a forged bind e
             let .Some(g) = desktop_global_at(name) else { fail std.NotFound {} }
             assert all.contains((name, g.0.clone(), g.1))
             let allowed = GlobalScopePolicy.agent().allows(g.2) && g.0 != "wp_color_manager_v1"
-            assert some.any({ s => s.0 == name }) == allowed && allowed == (!(g.2 is .LayerShell | .SessionLock) && g.0 != "wp_color_manager_v1")
+            assert some.any({ s => s.0 == name }) == allowed && allowed == (!(g.2 is .LayerShell | .SessionLock | .SecurityContext) && g.0 != "wp_color_manager_v1")
             if allowed { continue }
             let forger = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
             defer peer_close(mut forger)
@@ -3216,8 +3216,8 @@ test "desktop fuzz: no request to any desktop object, however wrong, ends more t
             assert !c.outputs.any({ o => o.client.raw != 1 }) && !c.pools.values_view().any({ owner => owner.raw != 1 })
             assert c.params.is_empty() && c.positioners.is_empty() && c.zombies.is_empty()
             assert d.layers.is_empty() && d.orphan_popups.is_empty() && d.locks.is_empty() && d.lock_surfaces.is_empty() && d.constraints.is_empty()
-            assert d.relative_pointers.is_empty() && d.shortcuts.is_empty() && d.idle_inhibitors.is_empty() && d.idles.is_empty() && d.xdg_outputs.is_empty()
-            assert d.asked.is_empty() && d.awaited.is_empty() && d.primary_devices.is_empty() && d.control_devices.is_empty()
+            assert d.seat_ext.objects.is_empty() && d.contexts.is_empty() && d.shortcuts.is_empty() && d.idle_inhibitors.is_empty() && d.idles.is_empty() && d.xdg_outputs.is_empty()
+            assert d.asked.is_empty() && d.awaited.is_empty()
             assert d.drags.is_empty() && d.toplevel_drags.is_empty() && d.keyboards.is_empty() && d.feedback.pending.is_empty()
             for w in c.worlds { assert w.shortcuts.entries.is_empty() && w.primary.selection(w.config.id).is_none() }
             assert std.sys.Fs.list("/proc/self/fd")?.len() == descriptors
@@ -4178,5 +4178,41 @@ test "desktop: a tag or description for a destroyed toplevel, or for what is non
             }
         }
         assert is_tagged(c, surface, .Some("kept"), .None) && still_open(mut witness)?
+    }
+}
+
+@timeout(ms: 60000)
+test "desktop: commits behind a named gate show in order once it opens, and no other gate opens it" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("gk")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        map_window(mut c, mut poller, mut p, mut seen)?
+        let window = last_window(c)
+        let gate = CommitGate { kind: .Transaction, id: 7 }
+        c.enqueue_commit(window, .Gate { gate })?
+        for (pool, red) in [(40u32, 0xff20_0000u32), (42, 0xff30_0000)] {
+            peer_buffer(p, c"bwl-gate", pool, 4, 4, red)?
+            peer_draw(p, 20, pool + 1)?
+        }
+        peer_turn(mut c, mut poller, mut seen)?
+        assert held_len(c, window) == 3 && red_of(c, window)? == 0x10
+        assert c.open_commit_gate(CommitGate { kind: .Custom { tag: 1 }, id: 7 }) == 0 && c.open_commit_gate(CommitGate { kind: .Transaction, id: 8 }) == 0
+        peer_turn(mut c, mut poller, mut seen)?
+        assert held_len(c, window) == 3 && red_of(c, window)? == 0x10
+        assert c.open_commit_gate(gate) == 1 && c.open_commit_gate(gate) == 0
+        peer_turn(mut c, mut poller, mut seen)?
+        assert held_len(c, window) == 0 && red_of(c, window)? == 0x30 && still_open(mut p)?
+        // The buffer in between was shown and given back.
+        assert peer_read(mut p)? && peer_count(p, 41, bwl.proto.wayland.WL_BUFFER_EVT_RELEASE) == 1
     }
 }

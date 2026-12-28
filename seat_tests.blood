@@ -719,3 +719,35 @@ priv fn client_of(action: SeatAction) -> u64 {
         .ClipboardSourceCancelled { client_id, .. } => client_id
     }
 }
+
+test "seat extensions: an object is found by kind and client until it or its client goes" {
+    let s = SeatExt {}
+    let (one, two) = (ClientId { raw: 1 }, ClientId { raw: 2 })
+    // Object numbers are each client's own.
+    let kinds: [SeatExtKind; 3] = [.RelativePointer, .PrimaryDevice, .ControlDevice]
+    for kind in kinds {
+        for client in [one, two] { seat_ext_attach(mut s, kind, ObjectRef { client, obj: 10 }) }
+        seat_ext_attach(mut s, kind, ObjectRef { client: one, obj: 11 })
+        assert [o.obj for o in seat_ext_of(s, kind, .Some(one))] == [10, 11]
+        assert seat_ext_of(s, kind, .Some(two)) == [ObjectRef { client: two, obj: 10 }]
+        assert seat_ext_of(s, kind, .None).len() == 3
+        seat_ext_detach(mut s, Target { client: one, object: 10, version: 1, tag: 0 })
+        assert [o.obj for o in seat_ext_of(s, kind, .Some(one))] == [11] && seat_ext_of(s, kind, .Some(two)).len() == 1
+        for left in kinds { assert left == kind || seat_ext_of(s, left, .None).is_empty() }
+        seat_ext_detach(mut s, Target { client: one, object: 11, version: 1, tag: 0 })
+        seat_ext_detach(mut s, Target { client: two, object: 10, version: 1, tag: 0 })
+        assert s.objects.is_empty()
+    }
+}
+
+test "seat extensions: each request is decoded by its own seam and by no other" {
+    let w = WireWriter.new()
+    bwl.proto.relative_pointer_v1.encode_zwp_relative_pointer_manager_v1_get_relative_pointer(mut w, 9, 10, 11)?
+    let data = w.bytes.view_of()
+    let interface = "zwp_relative_pointer_manager_v1"
+    let r = WireReader.begin(data, 0, 0)?
+    assert decode_surface_ext(interface, 1, r.header.opcode, mut r, data, [])? is .None && decode_security(interface, 1, r.header.opcode, mut r, data, [])? is .None
+    assert decode_seat_ext(interface, 1, r.header.opcode, mut r, data, [])? is .Some(.RelativeManager(.GetRelativePointer { id: 10, pointer: 11 }))
+    let again = WireReader.begin(data, 0, 0)?
+    assert decode_request(interface, 1, again.header.opcode, mut again, data, [])? is .Some(.SeatExt(.RelativeManager(.GetRelativePointer { .. })))
+}

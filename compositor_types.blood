@@ -55,6 +55,10 @@ pub struct WindowSnapshot {
     pub toplevel_tag: Option<str> = .None
     /// The same for people to read, translated.
     pub toplevel_description: Option<str> = .None
+    /// The sandbox its client runs in, such as "org.flatpak", and the application there, as the engine that brought the
+    /// client named them. [[Compositor.client_security_context]] has the instance too.
+    pub sandbox_engine: Option<str> = .None
+    pub sandbox_app_id: Option<str> = .None
     pub parent: Option<SurfaceId>
     pub width: u32
     pub height: u32
