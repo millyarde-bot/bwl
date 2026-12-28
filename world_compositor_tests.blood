@@ -48,7 +48,7 @@ priv fn live_globals(p: TestPeer) -> Vec<(u32, str, u32)> fails { WireError } {
         if e.obj != PEER_REGISTRY { continue }
         let r = WireReader.begin(e.frame, 0, 0)?
         match bwl.proto.wayland.decode_wl_registry_event(e.opcode, mut r, e.frame, [])? {
-            .Some(.Global { name, interface, version }) => live.push((name, interface.clone(), version))
+            .Some(.Global { name, interface, version }) => live.push((name, interface, version))
             .Some(.GlobalRemove(gone)) => {
                 assert live.any({ g => g.0 == gone })
                 live.retain({ g => g.0 != gone })
@@ -894,7 +894,7 @@ test "worlds: a moved client hears nothing more of the outputs of the World it l
         assert peer_arg(mate, PEER_REGISTRY, bwl.proto.wayland.WL_REGISTRY_EVT_GLOBAL, 0)? == first_output(c, AGENT_A)
         mate.log.clear()
         changed.width = 900
-        c.apply_output_change(AGENT_A, .Updated(changed.clone()))?
+        c.apply_output_change(AGENT_A, .Updated(changed))?
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut mate)?
         assert output_news(mate).0 == 0 && output_news(mate).1 == 0

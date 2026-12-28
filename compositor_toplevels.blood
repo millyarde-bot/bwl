@@ -75,8 +75,8 @@ priv fn taskbar_windows(c: Compositor, world: WorldId) -> Vec<TaskbarWindow> {
     }
     found.sort_by({ a, b => a.surface.raw.cmp(b.surface.raw) })
     let listed = [w.surface for w in found]
-    for i in 0..found.len() {
-        if found[i].facts.parent is .Some(parent) && !listed.contains(parent) { found[i].facts.parent = .None }
+    for w in mut found {
+        if w.facts.parent is .Some(parent) && !listed.contains(parent) { w.facts.parent = .None }
     }
     found
 }
@@ -90,7 +90,7 @@ priv fn compositor_add_toplevel_manager(mut c: Compositor, of: ObjectRef, lists_
 /// Tells every taskbar, or those of `only`, what changed about the windows of its World.
 priv fn compositor_refresh_toplevels(mut c: Compositor, only: Option<ClientId>) needs { SocketIo } {
     let managers = std.mem.replace(mut c.desktop.toplevel_managers, [])
-    for i in 0..managers.len() { if concerns(managers[i].of, only) { compositor_update_toplevels(mut c, mut managers[i]) } }
+    for m in mut managers { if concerns(m.of, only) { compositor_update_toplevels(mut c, mut m) } }
     c.desktop.toplevel_managers = move managers
     drop_empty_lists(mut c)
 }
@@ -162,7 +162,7 @@ priv fn list_toplevel(mut c: Compositor, mut m: ToplevelManager, window: Taskbar
     if found is .None && m.stopped { return }
     let i = found ?? m.handles.len()
     if found is .None {
-        let interface = bwl.proto.ext_foreign_toplevel_list_v1.EXT_FOREIGN_TOPLEVEL_HANDLE_V1_INTERFACE.clone()
+        let interface = bwl.proto.ext_foreign_toplevel_list_v1.EXT_FOREIGN_TOPLEVEL_HANDLE_V1_INTERFACE
         let made = try c.server.alloc_object(of.client, ObjectEntry { interface: move interface, version: compositor_object_version(c, of.client, of.obj), tag: 0 })
         let id: u32 = if made is .Ok(new) { new } else { 0 }
         m.handles.push(ToplevelHandle { obj: id, surface: window.surface, mapping: window.mapping })
@@ -213,7 +213,7 @@ priv fn toplevel_handle_of(m: ToplevelManager, window: Option<SurfaceId>) -> Opt
 /// Announces a new handle, or returns `0` when the client can have none.
 priv fn compositor_add_toplevel_handle(mut c: Compositor, manager: ObjectRef) -> u32 needs { SocketIo } {
     let entry = ObjectEntry {
-        interface: bwl.proto.wlr_foreign_toplevel_management_v1.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_INTERFACE.clone(),
+        interface: bwl.proto.wlr_foreign_toplevel_management_v1.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_INTERFACE,
         version: compositor_object_version(c, manager.client, manager.obj), tag: 0,
     }
     let made = try c.server.alloc_object(manager.client, move entry)
@@ -226,7 +226,7 @@ priv fn compositor_add_toplevel_handle(mut c: Compositor, manager: ObjectRef) ->
 priv fn tell_toplevel(mut c: Compositor, manager: ObjectRef, h: ToplevelHandle, now: ToplevelFacts, outputs: Vec<u32>) -> (bool, bool) needs { SocketIo } {
     let (client, obj) = (manager.client, h.obj)
     let fresh = h.told.is_none()
-    let before = h.told.clone() ?? ToplevelFacts { title: "", app_id: "", states: 0, parent: .None }
+    let before = h.told ?? ToplevelFacts { title: "", app_id: "", states: 0, parent: .None }
     let changed = fresh
     if fresh || before.title != now.title {
         changed = true

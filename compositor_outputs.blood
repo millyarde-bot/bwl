@@ -105,7 +105,7 @@ priv fn heads_of_outputs(outputs: Vec<WorldOutput>) -> Vec<OutputHead> {
     let heads: Vec<OutputHead> = []
     for o in outputs {
         if o.desc.capture_only { continue }
-        let d = o.desc.clone()
+        let d = o.desc
         heads.push(OutputHead {
             id: d.id, name: d.name.clone(), description: d.name.clone(), physical_w_mm: d.physical_w_mm, physical_h_mm: d.physical_h_mm,
             modes: [OutputMode { width: d.width, height: d.height, refresh_mhz: d.refresh_mhz, preferred: true }], current_mode: .Some(0),
@@ -169,7 +169,7 @@ priv fn compositor_add_output_manager(mut c: Compositor, of: ObjectRef, at: u64)
 /// Tells display settings, or those of `only`, what changed about the outputs of their World.
 priv fn compositor_refresh_outputs(mut c: Compositor, only: Option<ClientId>) needs { SocketIo } {
     let managers = std.mem.replace(mut c.desktop.output_managers, [])
-    for i in 0..managers.len() { if concerns(managers[i].of, only) { compositor_update_heads(mut c, mut managers[i]) } }
+    for m in mut managers { if concerns(m.of, only) { compositor_update_heads(mut c, mut m) } }
     c.desktop.output_managers = move managers
     for i in 0..c.desktop.output_configs.len() {
         let of = c.desktop.output_configs[i].of
@@ -194,7 +194,7 @@ priv fn compositor_update_heads(mut c: Compositor, mut m: OutputManager) needs {
     let serial = c.worlds[at].heads_serial
     if m.serial == .Some(serial) { return }
     m.serial = .Some(serial)
-    let heads = c.worlds[at].heads.clone()
+    let heads = c.worlds[at].heads
     for h in m.heads { if !heads.any({ now => is_same_head(h.told, now) }) { finish_head(mut c, m.of, h) } }
     m.heads.retain({ h => heads.any({ now => is_same_head(h.told, now) }) })
     for head in heads { tell_head(mut c, mut m, head) }
@@ -303,7 +303,7 @@ priv fn mode_in_use(head: OutputHead) -> Option<OutputMode> {
 
 /// What is told of a head once.
 priv fn put_head(mut w: WireWriter, obj: u32, version: u32, head: OutputHead) fails { WireError } {
-    let description = if head.description.is_empty() { head.name.clone() } else { head.description.clone() }
+    let description = if head.description.is_empty() { head.name } else { head.description }
     bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_name(mut w, obj, head.name)?
     bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_description(mut w, obj, description)?
     if head.physical_w_mm > 0 && head.physical_h_mm > 0 {

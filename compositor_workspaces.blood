@@ -82,7 +82,7 @@ priv fn send_workspaces_done(mut c: Compositor, of: ObjectRef) needs { SocketIo 
 /// Tells every manager, or those of `only`, what changed about the workspaces of its World.
 priv fn compositor_refresh_workspaces(mut c: Compositor, only: Option<ClientId>) needs { SocketIo } {
     let managers = std.mem.replace(mut c.desktop.workspace_managers, [])
-    for i in 0..managers.len() { if concerns(managers[i].of, only) { let _ = compositor_update_workspaces(mut c, mut managers[i]) } }
+    for m in mut managers { if concerns(m.of, only) { let _ = compositor_update_workspaces(mut c, mut m) } }
     c.desktop.workspace_managers = move managers
 }
 
@@ -107,10 +107,10 @@ priv fn compositor_update_workspaces(mut c: Compositor, mut m: WorkspaceManager)
 priv fn tell_workspaces(mut c: Compositor, mut m: WorkspaceManager, groups: Vec<WorkspaceGroup>, workspaces: Vec<Workspace>) -> bool needs { SocketIo } {
     let changed = false
     for g in groups { if tell_group(mut c, mut m, g) { changed = true } }
-    for i in 0..m.workspaces.len() {
-        if stays(m.workspaces[i], workspaces) { continue }
+    for h in m.workspaces {
+        if stays(h, workspaces) { continue }
         changed = true
-        let (obj, group) = (m.workspaces[i].obj, group_told(m.workspaces[i]))
+        let (obj, group) = (h.obj, group_told(h))
         cross_group(mut c, m, obj, group, false)
         if obj != 0 { compositor_emit(mut c, m.of.client) { mut w => try bwl.proto.ext_workspace_v1.encode_ext_workspace_handle_v1_removed(mut w, obj) } }
     }
@@ -304,12 +304,12 @@ priv fn compositor_on_workspaces(mut c: Compositor, at: Target, request: Workspa
             compositor_drop_object(mut c, at)
         }
         .Group(.CreateWorkspace { workspace }) => {
-            let name = workspace[..workspace.floor_char_boundary(MAX_WORKSPACE_TEXT)].clone()
+            let name: view str = workspace[..workspace.floor_char_boundary(MAX_WORKSPACE_TEXT)]
             for k in 0..c.desktop.workspace_managers.len() {
                 if c.desktop.workspace_managers[k].of.client != at.client { continue }
                 let .Some(i) = c.desktop.workspace_managers[k].groups.find_index({ g => g.obj == at.object }) else { continue }
                 let group = c.desktop.workspace_managers[k].groups[i].id
-                ask_workspace(mut c.desktop.workspace_managers[k], .Create { group, name: name.clone() })?
+                ask_workspace(mut c.desktop.workspace_managers[k], .Create { group, name: name.to_owned() })?
             }
         }
         .Handle(.Destroy) => {
@@ -327,7 +327,7 @@ priv fn compositor_on_workspaces(mut c: Compositor, at: Target, request: Workspa
                 if c.desktop.workspace_managers[k].of.client != at.client { continue }
                 let .Some(i) = c.desktop.workspace_managers[k].workspaces.find_index({ h => h.obj == at.object }) else { continue }
                 let action = workspace_action(c.desktop.workspace_managers[k], c.desktop.workspace_managers[k].workspaces[i].id, q)
-                if move action is .Some(asked) { ask_workspace(mut c.desktop.workspace_managers[k], asked.clone())? }
+                if move action is .Some(asked) { ask_workspace(mut c.desktop.workspace_managers[k], asked)? }
             }
         }
     }

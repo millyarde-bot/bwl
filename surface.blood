@@ -396,12 +396,12 @@ pub fn SurfaceTable.destroy_surface(mut t: SurfaceTable, id: SurfaceId) -> Optio
             surface_drop_child(mut t.surfaces[parent], id, gone.committed_buffer.is_some())
         }
     }
-    for i in 0..t.surfaces.len() {
-        if t.surfaces[i].subsurface is .Some(sub) && sub.parent == id {
-            t.surfaces[i].subsurface = .None
+    for s in mut t.surfaces {
+        if s.subsurface is .Some(sub) && sub.parent == id {
+            s.subsurface = .None
         }
-        if t.surfaces[i].popup is .Some(popup) && popup.parent == id {
-            t.surfaces[i].popup = .None
+        if s.popup is .Some(popup) && popup.parent == id {
+            s.popup = .None
         }
     }
     if gone.toplevel is .Some(toplevel) {
@@ -1208,15 +1208,15 @@ priv fn surface_apply(mut s: SurfaceState, move change: SurfaceChange, moved: bo
     if swapped || (buffer.is_some() && (restacked || resized || drawn)) {
         s.damage_seq += 1
         let told = !restacked && !resized
-        s.last_damage = if told { change.damage.clone() } else { [] }
-        s.last_buffer_damage = if told { change.buffer_damage.clone() } else { [] }
+        s.last_damage = if told { change.damage } else { [] }
+        s.last_buffer_damage = if told { change.buffer_damage } else { [] }
         out.damaged = true
     }
     if change.window_geometry.is_some() {
         s.window_geometry = change.window_geometry
     }
     if change.input_region is .Some(area) {
-        s.input_region = area.clone()
+        s.input_region = area
     }
     surface_set_mapped(mut s, buffer.is_some())
     out.frame_callbacks.append_copy(change.frame_callbacks)
@@ -1239,7 +1239,7 @@ priv fn surface_merge(move first: SurfaceChange, move second: SurfaceChange, com
         merged.window_geometry = second.window_geometry
     }
     if second.input_region.is_some() {
-        merged.input_region = second.input_region.clone()
+        merged.input_region = second.input_region
     }
     if second.buffer_scale.is_some() {
         merged.buffer_scale = second.buffer_scale

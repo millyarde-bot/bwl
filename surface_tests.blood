@@ -430,11 +430,11 @@ priv fn test_scaling(t: SurfaceTable, id: SurfaceId) -> Option<(i32, ViewportSta
 test "a surface is as large as its destination, else its source, else its scaled buffer" {
     let plain = SurfaceState { id: SurfaceId { raw: 1 }, client_id: TEST_CLIENT, wl_surface_obj: 1 }
     assert surface_extent(plain, 101, 50) == SurfaceExtent { width: 101, height: 50 }
-    let scaled = SurfaceState { buffer_scale: 2, ..plain.clone() }
+    let scaled = SurfaceState { buffer_scale: 2, ..plain }
     assert surface_extent(scaled, 101, 50) == SurfaceExtent { width: 50, height: 25 }
     let cropped = SurfaceState { viewport: test_source(1, 2, 30, 20), ..scaled.clone() }
     assert surface_extent(cropped, 101, 50) == SurfaceExtent { width: 30, height: 20 }
-    let both = SurfaceState { viewport: ViewportState { has_dest: true, dst_w: 7, dst_h: 9, ..cropped.viewport }, ..scaled.clone() }
+    let both = SurfaceState { viewport: ViewportState { has_dest: true, dst_w: 7, dst_h: 9, ..cropped.viewport }, ..scaled }
     assert surface_extent(both, 101, 50) == SurfaceExtent { width: 7, height: 9 }
 
     verify.property(seed: 43, trials: 500) { mut t =>
@@ -596,7 +596,7 @@ test "an input region takes effect with the commit, and a synchronized one with 
     let _ = t.commit(child)?
     t.set_input_region(child, .Infinite)?
     let _ = t.subsurface_set_sync(child, false)?
-    assert test_region(t, child) == .Some(small.clone())
+    assert test_region(t, child) == .Some(small)
     let _ = t.commit(child)?
     assert test_region(t, child) == .Some(.Infinite)
     assert test_error(try t.set_input_region(SurfaceId { raw: 99 }, .Infinite)) == .Some(.NotFound)
@@ -711,11 +711,11 @@ priv fn model_buffer(id: SurfaceId, slot: u64) -> BufferRef {
 /// Buffers a table holds from commits, each once.
 priv fn model_held(t: SurfaceTable) -> Vec<BufferRef> {
     let held: Vec<BufferRef> = []
-    for i in 0..t.surfaces.len() {
-        if t.surfaces[i].committed_buffer is .Some(buffer) {
+    for s in t.surfaces {
+        if s.committed_buffer is .Some(buffer) {
             held.push(buffer)
         }
-        let waiting: Option<BufferRef> = match t.surfaces[i].cached {
+        let waiting: Option<BufferRef> = match s.cached {
             .Some(change) => surface_attached(change.buffer)
             .None => .None
         }
@@ -728,9 +728,9 @@ priv fn model_held(t: SurfaceTable) -> Vec<BufferRef> {
 
 priv fn model_callbacks(t: SurfaceTable) -> u64 {
     let count: u64 = 0
-    for i in 0..t.surfaces.len() {
-        count += t.surfaces[i].pending_frame_callbacks.len() + t.surfaces[i].frame_callbacks.len()
-        if t.surfaces[i].cached is .Some(change) {
+    for s in t.surfaces {
+        count += s.pending_frame_callbacks.len() + s.frame_callbacks.len()
+        if s.cached is .Some(change) {
             count += change.frame_callbacks.len()
         }
     }
@@ -796,7 +796,7 @@ priv fn model_regions_kept(before: SurfaceTable, after: SurfaceTable, act: Surfa
         let pending: Option<InputRegion> = match act.op {
             .Region(open) if own => .Some(model_region(open))
             .Commit if own => .None
-            _ => old.pending_input_region.clone()
+            _ => old.pending_input_region
         }
         let committed = model_committed_region(old)
         if act.op is .Commit && own && old.pending_input_region is .Some(asked) {
@@ -856,8 +856,8 @@ priv fn model_plant(m: SurfaceModel, before: SurfaceTable, mut t: SurfaceTable, 
 /// What the step from `before` to `after` broke.
 priv fn model_fault(before: SurfaceTable, after: SurfaceTable, act: SurfaceAct, outcome: Option<CommitOutcome>, released: Vec<BufferRef>) -> SurfaceFault {
     let raised = false
-    for i in 0..after.surfaces.len() {
-        let id = after.surfaces[i].id
+    for s in after.surfaces {
+        let id = s.id
         let (old, new) = (test_seq(before, id), test_seq(after, id))
         if new < old || new > old + 1 {
             return .SequenceBroken
@@ -904,22 +904,22 @@ priv fn model_fault(before: SurfaceTable, after: SurfaceTable, act: SurfaceAct, 
 /// Folds counters the implementation only compares: `damage_seq` to "never" or "ever", serials to their
 /// distance. Behaviour does not depend on more, so the finite model covers runs of any length.
 priv fn model_normalize(mut t: SurfaceTable) {
-    for i in 0..t.surfaces.len() {
-        t.surfaces[i].last_damage.clear()
-        if t.surfaces[i].damage_seq > 1 {
-            t.surfaces[i].damage_seq = 1
+    for s in mut t.surfaces {
+        s.last_damage.clear()
+        if s.damage_seq > 1 {
+            s.damage_seq = 1
         }
-        if surface_configure_state(t.surfaces[i]) is .Some(state) && state.acked > 1 {
+        if surface_configure_state(s) is .Some(state) && state.acked > 1 {
             let back = state.acked - 1
-            surface_set_configure_state(mut t.surfaces[i], ConfigureState { acked: 1, pending: state.pending - back, sent: state.sent })
+            surface_set_configure_state(mut s, ConfigureState { acked: 1, pending: state.pending - back, sent: state.sent })
         }
     }
 }
 
 /// The first rule `t` breaks.
 priv fn model_broken_rule(t: SurfaceTable) -> Option<str> {
-    for i in 0..t.surfaces.len() {
-        if surface_broken_rule(t, t.surfaces[i]) is .Some(rule) {
+    for s in t.surfaces {
+        if surface_broken_rule(t, s) is .Some(rule) {
             return .Some(rule)
         }
     }
@@ -1032,8 +1032,8 @@ impl verify.Model<SurfaceModelState, SurfaceAct> for SurfaceModel {
     /// Everything a client may ask for, refused or not. Damage and callbacks are offered while none are
     /// queued, and configures while at most one is unanswered, which keeps the model finite.
     fn actions(m: Self, state: SurfaceModelState, mut out: Vec<SurfaceAct>) {
-        for i in 0..state.table.surfaces.len() {
-            let id = state.table.surfaces[i].id
+        for s in state.table.surfaces {
+            let id = s.id
             for slot in 0..m.slots {
                 out.push(SurfaceAct { id, op: .Attach(slot) })
             }
@@ -1052,9 +1052,9 @@ impl verify.Model<SurfaceModelState, SurfaceAct> for SurfaceModel {
                 out.push(SurfaceAct { id, op: .Region(true) })
                 out.push(SurfaceAct { id, op: .Region(false) })
             }
-            let waiting = state.table.surfaces[i].cached
+            let waiting = s.cached
             let quiet = waiting is .None || (waiting is .Some(change) && change.damage.is_empty())
-            if m.damage && quiet && state.table.surfaces[i].pending_damage.is_empty() {
+            if m.damage && quiet && s.pending_damage.is_empty() {
                 out.push(SurfaceAct { id, op: .Damage })
             }
             if m.frames {
@@ -1094,7 +1094,7 @@ impl verify.Model<SurfaceModelState, SurfaceAct> for SurfaceModel {
         let released: Vec<BufferRef> = []
         let result = try model_run(mut table, act, mut released)
         let outcome: Option<CommitOutcome> = match result {
-            .Ok(done) => done.clone()
+            .Ok(done) => done
             .Err(_) => {
                 if m.plant is .ChangeOnRefusal {
                     table.next_id += 1
@@ -1181,14 +1181,14 @@ test "the models reach the states they are about" {
     let (popups, children, waiting, inert) = (false, false, false, false)
     for i in 0..space.states_len() {
         let .Some(state) = space.get_cloned(i) else { continue }
-        for k in 0..state.table.surfaces.len() {
-            let window = state.table.collect_window_layers(state.table.surfaces[k].id).len() == 2
-            for j in 0..state.table.surfaces.len() {
-                popups = popups || (window && state.table.surfaces[j].popup is .Some(popup) && popup.mapped)
-                children = children || (window && state.table.surfaces[j].role == .Subsurface)
+        for s in state.table.surfaces {
+            let window = state.table.collect_window_layers(s.id).len() == 2
+            for other in state.table.surfaces {
+                popups = popups || (window && other.popup is .Some(popup) && popup.mapped)
+                children = children || (window && other.role == .Subsurface)
             }
-            waiting = waiting || (state.table.surfaces[k].cached.is_some() && state.table.surfaces[k].committed_buffer.is_some())
-            inert = inert || model_is_inert(state.table, state.table.surfaces[k])
+            waiting = waiting || (s.cached.is_some() && s.committed_buffer.is_some())
+            inert = inert || model_is_inert(state.table, s)
         }
     }
     assert popups && children && waiting && inert
@@ -1242,7 +1242,7 @@ test "surface extensions: every field goes from pending through cached to commit
     t.commit(child)?
     assert surface_ext_of(t.surfaces[at]) == plain && t.surfaces[at].pending_ext == SurfaceExt {} && t.surfaces[at].commit_seq == 0
     t.commit(parent)?
-    let s = t.surfaces[at].clone()
+    let s = t.surfaces[at]
     assert surface_ext_of(s) == SurfaceExt { commit_seq: 0, release: .None, offset: .None, alpha: .Some(9), blur_region: .Some(.None), ..every_ext(3) }
     assert s.commit_seq == 4 && s.origin_x == 3 && s.cached is .None
     // Without a buffer there is nothing to release.

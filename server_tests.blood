@@ -347,7 +347,7 @@ test "conn buffer: a long backlog keeps its order through queue compaction" {
 /// Queues a chunk for mock socket `fd` and marks it readable.
 priv fn deliver(io: std.sync.Shared<std.sync.Mutex<MockIo>>, mut poller: std.sys.Poller, fd: i32, bytes: [u8], fds: [i32]) fails { std.sys.IoError } {
     let chunk = MockChunk { fd, bytes: to_vec(bytes), fds: to_fds(fds) }
-    std.sync.Shared.with_mutex(io) { mut st => st.rx.push(chunk.clone()) }
+    std.sync.Shared.with_mutex(io) { mut st => st.rx.push(chunk) }
     std.sys.test_poll_ready(mut poller, fd, std.sys.ReadySet.of(.Readable))?
 }
 

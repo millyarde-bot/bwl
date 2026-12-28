@@ -286,7 +286,7 @@ priv fn plane_sizes(desc: DmaBufDesc) -> Vec<u64> needs { ScmSys } fails { Dmabu
 priv fn check_planes(desc: DmaBufDesc, sizes: Vec<u64>) fails { BufferDescError } {
     let count = desc.planes.len()
     if count == 0 || count > MAX_DMABUF_PLANES.to_u64() || sizes.len() != count { fail .PlaneCount }
-    DmaBufDesc { planes: [desc.planes[0]], ..desc.clone() }.validate([sizes[0]])?
+    DmaBufDesc { planes: [desc.planes[0]], ..desc }.validate([sizes[0]])?
     for i in 1..count {
         let plane = desc.planes[i]
         if plane.fd < 0 || plane.stride == 0 { fail .InvalidPlane }

@@ -1194,10 +1194,10 @@ priv fn Compositor.typing_focus(c: Compositor, client: ClientId) -> Option<Keybo
 /// Gives the keyboards of `client` the keymap of the virtual keyboard at `i`.
 priv fn Compositor.lend_keymap(mut c: Compositor, i: u64, client: ClientId) needs { SocketIo, ScmSys } {
     if c.desktop.keyboards[i].lent == .Some(client) { return }
-    for k in 0..c.desktop.keyboards.len() {
-        if c.desktop.keyboards[k].lent == .Some(client) { c.desktop.keyboards[k].lent = .None }
+    for k in mut c.desktop.keyboards {
+        if k.lent == .Some(client) { k.lent = .None }
     }
-    let text = c.desktop.keyboards[i].keymap.clone()
+    let text = c.desktop.keyboards[i].keymap
     c.replace_keymap(client, text)
     c.desktop.keyboards[i].lent = .Some(client)
 }
@@ -1269,9 +1269,9 @@ priv fn compositor_on_gestures(mut c: Compositor, at: Target, q: bwl.proto.point
             compositor_drop_object(mut c, at)
             return
         }
-        .GetSwipeGesture { id, pointer } => (id, pointer, .Swipe, bwl.proto.pointer_gestures_v1.ZWP_POINTER_GESTURE_SWIPE_V1_INTERFACE.clone())
-        .GetPinchGesture { id, pointer } => (id, pointer, .Pinch, bwl.proto.pointer_gestures_v1.ZWP_POINTER_GESTURE_PINCH_V1_INTERFACE.clone())
-        .GetHoldGesture { id, pointer } => (id, pointer, .Hold, bwl.proto.pointer_gestures_v1.ZWP_POINTER_GESTURE_HOLD_V1_INTERFACE.clone())
+        .GetSwipeGesture { id, pointer } => (id, pointer, .Swipe, bwl.proto.pointer_gestures_v1.ZWP_POINTER_GESTURE_SWIPE_V1_INTERFACE)
+        .GetPinchGesture { id, pointer } => (id, pointer, .Pinch, bwl.proto.pointer_gestures_v1.ZWP_POINTER_GESTURE_PINCH_V1_INTERFACE)
+        .GetHoldGesture { id, pointer } => (id, pointer, .Hold, bwl.proto.pointer_gestures_v1.ZWP_POINTER_GESTURE_HOLD_V1_INTERFACE)
     }
     compositor_tag_of(c, at.client, pointer, bwl.proto.wayland.WL_POINTER_INTERFACE)?
     compositor_add_object(mut c, at.client, id, interface, at.version, 0)?
@@ -1447,7 +1447,7 @@ priv fn compositor_cancel_source(mut c: Compositor, client: ClientId, obj: u32) 
 /// [[Compositor.paste]]'s.
 priv fn compositor_offered_source(c: Compositor, at: Target) -> Option<SelectionSource> {
     if compositor_drag_of(c, at) is .Some(i) && c.desktop.drags[i].state.source_obj is .Some(source_obj) {
-        let state = c.desktop.drags[i].state.clone()
+        let state = c.desktop.drags[i].state
         return .Some(SelectionSource { client_id: state.client.raw, source_obj, mime_types: state.offered_mimes.clone() })
     }
     let .Some(home) = compositor_home(c, at.client) else { return .None }
@@ -1476,15 +1476,15 @@ pub fn Compositor.world_primary_mimes(c: Compositor, world: WorldId) -> Vec<str>
 priv fn control_interfaces(c: Compositor, client: ClientId, obj: u32) -> ControlInterfaces {
     if compositor_interface_of(c, client, obj).starts_with("zwlr_") {
         return ControlInterfaces {
-            wlr: true, source: bwl.proto.wlr_data_control_v1.ZWLR_DATA_CONTROL_SOURCE_V1_INTERFACE.clone(),
-            device: bwl.proto.wlr_data_control_v1.ZWLR_DATA_CONTROL_DEVICE_V1_INTERFACE.clone(),
-            offer: bwl.proto.wlr_data_control_v1.ZWLR_DATA_CONTROL_OFFER_V1_INTERFACE.clone(),
+            wlr: true, source: bwl.proto.wlr_data_control_v1.ZWLR_DATA_CONTROL_SOURCE_V1_INTERFACE,
+            device: bwl.proto.wlr_data_control_v1.ZWLR_DATA_CONTROL_DEVICE_V1_INTERFACE,
+            offer: bwl.proto.wlr_data_control_v1.ZWLR_DATA_CONTROL_OFFER_V1_INTERFACE,
         }
     }
     ControlInterfaces {
-        wlr: false, source: bwl.proto.ext_data_control_v1.EXT_DATA_CONTROL_SOURCE_V1_INTERFACE.clone(),
-        device: bwl.proto.ext_data_control_v1.EXT_DATA_CONTROL_DEVICE_V1_INTERFACE.clone(),
-        offer: bwl.proto.ext_data_control_v1.EXT_DATA_CONTROL_OFFER_V1_INTERFACE.clone(),
+        wlr: false, source: bwl.proto.ext_data_control_v1.EXT_DATA_CONTROL_SOURCE_V1_INTERFACE,
+        device: bwl.proto.ext_data_control_v1.EXT_DATA_CONTROL_DEVICE_V1_INTERFACE,
+        offer: bwl.proto.ext_data_control_v1.EXT_DATA_CONTROL_OFFER_V1_INTERFACE,
     }
 }
 
@@ -1502,7 +1502,7 @@ priv fn compositor_send_selection(mut c: Compositor, to: ObjectRef, kind: OfferK
     // Version 1 of the wlr protocol knows the clipboard only.
     if names.wlr && kind == .ControlPrimary && compositor_object_version(c, to.client, to.obj) < 2 { return }
     if !mimes.is_empty() {
-        let interface = if primary { bwl.proto.primary_selection_v1.ZWP_PRIMARY_SELECTION_OFFER_V1_INTERFACE.clone() } else { names.offer.clone() }
+        let interface = if primary { bwl.proto.primary_selection_v1.ZWP_PRIMARY_SELECTION_OFFER_V1_INTERFACE } else { names.offer.clone() }
         let made = try c.server.alloc_object(to.client, ObjectEntry { interface: move interface, version: compositor_object_version(c, to.client, to.obj), tag })
         let .Ok(id) = made else { return }
         offer = .Some(id)
@@ -1743,11 +1743,11 @@ priv fn compositor_leave_seat_ext(mut c: Compositor, client: ClientId, at: u64) 
     for i in 0..c.desktop.keyboards.len() {
         if c.desktop.keyboards[i].of.client == client { compositor_release_keys(mut c, i) }
     }
-    for s in c.desktop.shortcuts.clone() {
+    for s in c.desktop.shortcuts {
         if s.of.client == client { compositor_release_shortcuts(mut c, s) }
     }
-    for i in 0..c.desktop.shortcuts.len() {
-        if c.desktop.shortcuts[i].of.client == client { c.desktop.shortcuts[i].active = .None }
+    for s in mut c.desktop.shortcuts {
+        if s.of.client == client { s.active = .None }
     }
     if c.worlds[at].gesture is .Some(g) && g.client == client { compositor_end_gesture(mut c, at, c.now_ms, true) }
     if c.worlds[at].typing == .Some(client.raw) { c.worlds[at].typing = .None }
@@ -1767,18 +1767,18 @@ priv fn compositor_enter_seat_ext(mut c: Compositor, client: ClientId, at: u64) 
 
 /// Forgets what a client that is gone added to its seat.
 priv fn compositor_forget_seat_ext(mut c: Compositor, client: ClientId) {
-    for i in 0..c.desktop.constraints.len() {
-        let state = c.desktop.constraints[i].state
-        if c.desktop.constraints[i].of.client != client || !state.active { continue }
-        compositor_tell(mut c, .ConstraintReleased { surface: state.surface, kind: state.kind, hint: c.desktop.constraints[i].hint })
+    for r in c.desktop.constraints {
+        let state = r.state
+        if r.of.client != client || !state.active { continue }
+        compositor_tell(mut c, .ConstraintReleased { surface: state.surface, kind: state.kind, hint: r.hint })
     }
     c.desktop.constraints.retain({ r => r.of.client != client })
     c.desktop.seat_ext.objects.retain({ o => o.1.client != client })
     c.desktop.shortcuts.retain({ s => s.of.client != client })
     c.desktop.idle_inhibitors.retain({ i => i.of.client != client })
     c.desktop.idles.retain({ i => i.of.client != client })
-    for i in 0..c.desktop.keyboards.len() {
-        if c.desktop.keyboards[i].lent == .Some(client) { c.desktop.keyboards[i].lent = .None }
-        if c.desktop.keyboards[i].of.client == client { c.desktop.keyboards[i].of.obj = 0 }
+    for k in mut c.desktop.keyboards {
+        if k.lent == .Some(client) { k.lent = .None }
+        if k.of.client == client { k.of.obj = 0 }
     }
 }

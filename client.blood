@@ -292,8 +292,7 @@ priv fn close_ring_file(move file: Option<std.os.Fd>) needs { std.sys.Net } {
 /// Forget busy objects here. Their releases still find them in the window's object table.
 priv fn WaylandWindow.resize_ring(mut w: WaylandWindow, width: u32, height: u32, size: i32)
     needs { std.sys.Net, ScmSys } fails { ClientError } {
-    for i in 0..w.ring.slots.len() {
-        let slot = w.ring.slots[i]
+    for slot in w.ring.slots {
         if !slot.busy { w.destroy_buffer(slot.obj)? }
     }
     w.ring.slots.clear()
@@ -344,13 +343,12 @@ priv fn WaylandWindow.create_buffers(mut w: WaylandWindow, move file: std.os.Fd,
 
 priv fn WaylandWindow.write_frame(mut w: WaylandWindow, width: i32, height: i32, size: i32) -> u32
     needs { std.sys.Net, ScmSys } fails { ClientError } {
-    for i in 0..w.ring.slots.len() {
-        let slot = w.ring.slots[i]
+    for slot in mut w.ring.slots {
         if !slot.busy && std.os.borrow_fd_opt(w.ring.memfd) is .Some(fd) {
             scm_pwrite_exact(fd.raw_fd(), w.xrgb_scratch, slot.offset.to_u64()) catch {
                 std.os.Errno { code } => fail io_error(std.sys.io_of(code, "")),
             }
-            w.ring.slots[i].busy = true
+            slot.busy = true
             return slot.obj
         }
     }
@@ -590,9 +588,7 @@ priv fn WaylandWindow.new_object(mut w: WaylandWindow, kind: ClientObjectKind) -
 
 /// Marks `id` as destroyed. The compositor's `delete_id` frees it.
 priv fn WaylandWindow.retire(mut w: WaylandWindow, id: u32) {
-    if w.objects.lookup(id) is .Some(object) {
-        w.objects.insert(id, ClientObject { retired: true, ..object })
-    }
+    let _ = w.objects.modify(id) { mut object => object.retired = true }
 }
 
 /// Queues the requests `build` writes. The window owns their descriptors from now on, also on failure, which
@@ -727,9 +723,9 @@ priv fn WaylandWindow.handle_event(mut w: WaylandWindow, id: u32, object: Client
             }
         }
         .Buffer(.Release) => {
-            for i in 0..w.ring.slots.len() {
-                if w.ring.slots[i].obj == id {
-                    w.ring.slots[i].busy = false
+            for slot in mut w.ring.slots {
+                if slot.obj == id {
+                    slot.busy = false
                     return
                 }
             }

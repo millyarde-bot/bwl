@@ -269,10 +269,10 @@ pub fn SeatState.remove_surface(mut s: SeatState, surface_id: u64) {
     s.keyboard_focus.retain({ f => f.surface_id != surface_id })
     s.leases.retain({ f => f.surface_id != surface_id })
     s.pointer_focus.retain({ f => f.surface_id != surface_id })
-    for i in 0..s.text_inputs.len() {
-        if s.text_inputs[i].focused_surface is .Some(focused) {
+    for t in mut s.text_inputs {
+        if t.focused_surface is .Some(focused) {
             if focused.0 == surface_id {
-                s.text_inputs[i].blur()
+                t.blur()
             }
         }
     }
@@ -340,16 +340,15 @@ pub fn SeatState.focus_keyboard(mut s: SeatState, client_id: u64, surface_id: u6
 }
 
 priv fn SeatState.enter_target(mut s: SeatState, client_id: u64, surface_id: u64, surface_obj: u32, mut out: Vec<SeatAction>) {
-    for i in 0..s.keyboards.len() {
-        let keyboard = s.keyboards[i]
+    for keyboard in s.keyboards {
         if keyboard.client_id == client_id {
             s.enter_keyboard(keyboard, surface_obj, mut out)
         }
     }
-    for i in 0..s.text_inputs.len() {
-        if s.text_inputs[i].client_id == client_id {
-            s.text_inputs[i].focused_surface = .Some((surface_id, surface_obj))
-            out.push(.TextInputEnter { client_id, text_input_obj: s.text_inputs[i].obj, surface_obj })
+    for t in mut s.text_inputs {
+        if t.client_id == client_id {
+            t.focused_surface = .Some((surface_id, surface_obj))
+            out.push(.TextInputEnter { client_id, text_input_obj: t.obj, surface_obj })
         }
     }
 }
@@ -683,10 +682,10 @@ priv fn SeatState.leave_keyboard(mut s: SeatState, focus: KeyboardFocus, mut out
             out.push(.KeyboardLeave { client_id, keyboard_obj: k.obj, serial, surface_obj })
         }
     }
-    for i in 0..s.text_inputs.len() {
-        if s.text_inputs[i].client_id == client_id {
-            s.text_inputs[i].blur()
-            out.push(.TextInputLeave { client_id, text_input_obj: s.text_inputs[i].obj, surface_obj })
+    for t in mut s.text_inputs {
+        if t.client_id == client_id {
+            t.blur()
+            out.push(.TextInputLeave { client_id, text_input_obj: t.obj, surface_obj })
         }
     }
 }
@@ -1188,7 +1187,7 @@ priv fn build_unicode_keymap(codepoints: [u32], ascii: bool) -> str fails { Comp
     if codepoints.len() > UNICODE_KEYCODE_COUNT {
         fail .InvalidInput { detail: "${codepoints.len()} codepoints in a keymap of at most $UNICODE_KEYCODE_COUNT" }
     }
-    if codepoints.is_empty() { return MINIMAL_XKB_KEYMAP.clone() }
+    if codepoints.is_empty() { return MINIMAL_XKB_KEYMAP }
     let keycodes = ""
     let symbols = ""
     for i in 0..codepoints.len() {

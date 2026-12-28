@@ -140,7 +140,7 @@ priv fn peer_bind_all(p: TestPeer) needs { ScmSys } fails { std.os.Errno } {
             for i in 0..ids.len() {
                 let name = i.to_u32() + 1
                 if global_at(name) is .Some(global) {
-                    let id = UntypedNewId { interface: global.0.clone(), version: global.1, id: ids[i] }
+                    let id = UntypedNewId { interface: global.0, version: global.1, id: ids[i] }
                     bwl.proto.wayland.encode_wl_registry_bind(mut w, PEER_REGISTRY, name, id)?
                 }
             }
@@ -205,7 +205,7 @@ priv fn peer_draw(p: TestPeer, surface: u32, buffer: u32) needs { ScmSys } fails
 /// Binds the global called `name` in `version` as `id`.
 priv fn peer_bind(p: TestPeer, name: u32, version: u32, id: u32) needs { ScmSys } fails { std.os.Errno, std.NotFound } {
     let .Some(global) = global_at(name) else { fail std.NotFound {} }
-    let new = UntypedNewId { interface: global.0.clone(), version, id }
+    let new = UntypedNewId { interface: global.0, version, id }
     peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_registry_bind(mut w, PEER_REGISTRY, name, new) }?
 }
 
@@ -2498,7 +2498,7 @@ test "compositor: dmabuf formats are told as feedback from version 4 on, and as 
             assert got == [
                 .FormatTable { fd: table_fd, size: 64 },
                 .MainDevice { device: device.clone() },
-                .TrancheTargetDevice { device: device.clone() },
+                .TrancheTargetDevice { device },
                 .TrancheFormats { indices: [0, 0, 1, 0, 2, 0, 3, 0] },
                 .TrancheDone,
                 .Done,

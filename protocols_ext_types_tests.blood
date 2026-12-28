@@ -164,7 +164,7 @@ test "primary selection cannot be read, replaced or cleared from another World" 
     selection.disconnect(other, ClientId { raw: 1 })
     assert selection.selection(world) == .Some(source.clone())
     assert selection.replace(world, .None) == .Some(source.clone())
-    assert selection.replace(world, .Some(source.clone())).is_none()
+    assert selection.replace(world, .Some(source)).is_none()
     selection.disconnect(world, ClientId { raw: 1 })
     assert selection.selection(world).is_none()
 }
@@ -416,7 +416,7 @@ test "property: a primary selection is the last one its own World set and its ow
         } else {
             let next: Option<SelectionSource> = if rng.below(4) == 0 { .None } else { .Some(SelectionSource { client_id: client, source_obj: i, mime_types: ["t"] }) }
             let old = state.replace(world, next.clone())
-            assert old == if world == home { held.clone() } else { Option<SelectionSource>.None }
+            assert old == if world == home { held } else { Option<SelectionSource>.None }
             if world == home { held = move next }
         }
         assert state.selection(home) == held && state.selection(WorldId { raw: 2 }).is_none()
@@ -441,7 +441,7 @@ test "property: a drag drops only what its target accepted, and ends once, with 
                     let mime: Option<str> = if rng.below(4) == 0 { .None } else { .Some(["a", "b", "c"][rng.below(3)].clone()) }
                     let known = mime is .None | .Some("a") | .Some("b")
                     let able = action is .None | .Copy | .Ask
-                    assert drag.accept(target, mime.clone(), action) == (before.phase == .Dragging && before.target == .Some(target) && sourced && known && able)
+                    assert drag.accept(target, mime, action) == (before.phase == .Dragging && before.target == .Some(target) && sourced && known && able)
                 }
                 5 => drag.unmap(target)
                 6 => { assert drag.attach(DraggedToplevel { surface: target, x_offset: 0, y_offset: 0 }) == (before.phase == .Dragging && sourced && before.toplevel.is_none()) }

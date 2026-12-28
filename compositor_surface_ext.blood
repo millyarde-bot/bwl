@@ -209,7 +209,7 @@ priv fn compositor_on_surface_ext(mut c: Compositor, at: Target, request: Surfac
         .AlphaSurface(q) => compositor_on_alpha_surface(mut c, at, q)?
         .FractionalManager(q) => compositor_on_fractional_manager(mut c, at, q)?
         .FractionalScale(.Destroy) => {
-            if compositor_rec_of_slot(c, at.tag) is .Some(rec) { c.desktop.objects.insert(rec.slot, SurfaceObjects { fractional: 0, ..compositor_objects_of(c, rec.slot) }) }
+            if compositor_rec_of_slot(c, at.tag) is .Some(rec) { compositor_edit_objects(mut c, rec.slot) { mut o => o.fractional = 0 } }
             compositor_drop_object(mut c, at)
         }
         .SyncManager(q) => compositor_on_sync_manager(mut c, at, q)?
@@ -363,14 +363,12 @@ priv fn compositor_client_held_count(c: Compositor, client: ClientId) -> u32 {
 }
 
 priv fn compositor_take_held(mut c: Compositor, surface: SurfaceId, seq: u64) -> Option<HeldCommit> {
-    let .Some(found) = c.held.remove(surface.raw) else { return .None }
-    let waiting = found
-    let taken: Option<HeldCommit> = match waiting.find_index({ h => h.seq == seq }) {
-        .Some(at) => waiting.try_remove(at)
-        .None => .None
+    let taken: Option<HeldCommit> = .None
+    let _ = c.held.modify(surface.raw) { mut waiting =>
+        if waiting.find_index({ h => h.seq == seq }) is .Some(at) { taken = waiting.try_remove(at) }
     }
-    if !waiting.is_empty() { c.held.insert(surface.raw, move waiting) }
-    taken
+    if compositor_held_count(c, surface) == 0 { c.held.remove(surface.raw) }
+    move taken
 }
 
 /// Moves the pending state of `surface` into the queue. What the commit violates by itself is refused now;
@@ -497,14 +495,14 @@ priv fn put_pending_state(mut t: SurfaceTable, at: u64, move state: SurfaceChang
     t.surfaces[at].pending_below = [p.surface for p in state.below]
     t.surfaces[at].pending_above = [p.surface for p in state.above]
     t.surfaces[at].pending_buffer = state.buffer
-    t.surfaces[at].pending_damage = state.damage.clone()
-    t.surfaces[at].pending_buffer_damage = state.buffer_damage.clone()
-    t.surfaces[at].pending_frame_callbacks = state.frame_callbacks.clone()
+    t.surfaces[at].pending_damage = state.damage
+    t.surfaces[at].pending_buffer_damage = state.buffer_damage
+    t.surfaces[at].pending_frame_callbacks = state.frame_callbacks
     t.surfaces[at].pending_window_geometry = state.window_geometry
-    t.surfaces[at].pending_input_region = state.input_region.clone()
+    t.surfaces[at].pending_input_region = state.input_region
     t.surfaces[at].pending_buffer_scale = state.buffer_scale
     t.surfaces[at].pending_viewport = state.viewport
-    t.surfaces[at].pending_ext = state.ext.clone()
+    t.surfaces[at].pending_ext = state.ext
 }
 
 /// Makes `surface` and the sub-surfaces above it desynchronized, returning the indices of those that were not.
@@ -543,11 +541,7 @@ priv fn Compositor.note_parent_commit(mut c: Compositor, surface: SurfaceId) {
             }
             if next == .Some(surface) { below = true }
         }
-        if below && c.held.remove(raw) is .Some(found) {
-            let waiting = found
-            for h in mut waiting { h.parent_committed = true }
-            c.held.insert(raw, move waiting)
-        }
+        if below { let _ = c.held.modify(raw) { mut waiting => for h in mut waiting { h.parent_committed = true } } }
     }
 }
 
@@ -662,7 +656,7 @@ priv fn compositor_renew_surface(mut c: Compositor, rec: SurfaceRec, mut out: Ve
     if surface_find(c.surfaces, surface) is .Some(i) {
         c.surfaces.surfaces[i].buffer_scale = scale ?? c.surfaces.surfaces[i].buffer_scale
         c.surfaces.surfaces[i].viewport = viewport ?? c.surfaces.surfaces[i].viewport
-        if area is .Some(ops) { c.surfaces.surfaces[i].input_region = ops.clone() }
+        if area is .Some(ops) { c.surfaces.surfaces[i].input_region = ops }
         if c.held.get_view(rec.surface.raw) is .Some(waiting) {
             for h in waiting.view_of() {
                 let _ = surface_ext_apply(mut c.surfaces.surfaces[i], h.change.ext)
@@ -676,8 +670,9 @@ priv fn compositor_renew_surface(mut c: Compositor, rec: SurfaceRec, mut out: Ve
         compositor_leave_surface(mut c, at, rec.surface)
     }
     compositor_retire_surface(mut c, rec.surface, mut out)
-    if c.desktop.objects.contains(rec.slot) {
-        c.desktop.objects.insert(rec.slot, SurfaceObjects { deferred_configure: false, states: WindowStates {}, ..compositor_objects_of(c, rec.slot) })
+    let _ = c.desktop.objects.modify(rec.slot) { mut o =>
+        o.deferred_configure = false
+        o.states = WindowStates {}
     }
     let fresh = SurfaceRec { surface, role_obj: 0, announced: false, damage_seq: 0, output: 0, ..rec }
     c.slots.insert(rec.slot, surface.raw)
@@ -907,7 +902,7 @@ priv fn compositor_on_sync_manager(mut c: Compositor, at: Target, q: bwl.proto.l
                 fail fault(at.object, bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_ERROR_SURFACE_EXISTS, "the surface has one")
             }
             compositor_add_object(mut c, at.client, id, bwl.proto.linux_drm_syncobj_v1.WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_INTERFACE, at.version, rec.slot)?
-            c.desktop.objects.insert(rec.slot, SurfaceObjects { sync: id, ..compositor_objects_of(c, rec.slot) })
+            compositor_edit_objects(mut c, rec.slot) { mut o => o.sync = id }
         }
         .ImportTimeline { id, fd } => {
             let timeline_id = c.desktop.next_timeline
@@ -926,7 +921,7 @@ priv fn compositor_on_sync_manager(mut c: Compositor, at: Target, q: bwl.proto.l
 priv fn compositor_on_sync_surface(mut c: Compositor, at: Target, q: bwl.proto.linux_drm_syncobj_v1.WpLinuxDrmSyncobjSurfaceV1Request) fails { Fault } {
     let live = compositor_rec_of_slot(c, at.tag)
     if q is .Destroy {
-        if live is .Some(rec) { c.desktop.objects.insert(rec.slot, SurfaceObjects { sync: 0, ..compositor_objects_of(c, rec.slot) }) }
+        if live is .Some(rec) { compositor_edit_objects(mut c, rec.slot) { mut o => o.sync = 0 } }
         c.desktop.syncs.remove(at.tag)
         compositor_drop_object(mut c, at)
         return
@@ -1256,7 +1251,7 @@ priv fn compositor_on_background_manager(mut c: Compositor, at: Target, q: bwl.p
                 fail fault(at.object, bwl.proto.ext_background_effect_v1.EXT_BACKGROUND_EFFECT_MANAGER_V1_ERROR_BACKGROUND_EFFECT_EXISTS, "the surface already has a background effect")
             }
             compositor_add_object(mut c, at.client, id, bwl.proto.ext_background_effect_v1.EXT_BACKGROUND_EFFECT_SURFACE_V1_INTERFACE, at.version, rec.slot)?
-            c.desktop.objects.insert(rec.slot, SurfaceObjects { background_effect: id, ..objects })
+            compositor_edit_objects(mut c, rec.slot) { mut o => o.background_effect = id }
         }
     }
 }
@@ -1266,7 +1261,7 @@ priv fn compositor_on_background_surface(mut c: Compositor, at: Target, q: bwl.p
     match q {
         .Destroy => {
             if live is .Some(rec) {
-                c.desktop.objects.insert(rec.slot, SurfaceObjects { background_effect: 0, ..compositor_objects_of(c, rec.slot) })
+                compositor_edit_objects(mut c, rec.slot) { mut o => o.background_effect = 0 }
                 compositor_check(c, rec, try c.surfaces.set_blur_region(rec.surface, .None))?
             }
             compositor_drop_object(mut c, at)
@@ -1277,7 +1272,7 @@ priv fn compositor_on_background_surface(mut c: Compositor, at: Target, q: bwl.p
             }
             let area: Option<Vec<RegionOp>> = match compositor_region_arg(c, at.client, region_)? {
                 .Infinite => .None
-                .Ops(ops) => .Some(ops.clone())
+                .Ops(ops) => .Some(ops)
             }
             compositor_check(c, rec, try c.surfaces.set_blur_region(rec.surface, area))?
         }
@@ -1291,7 +1286,7 @@ priv fn compositor_on_alpha_modifier(mut c: Compositor, at: Target, q: bwl.proto
             let rec = compositor_surface_arg(c, at.client, surface)?
             if compositor_objects_of(c, rec.slot).alpha != 0 { fail fault(at.object, bwl.proto.alpha_modifier_v1.WP_ALPHA_MODIFIER_V1_ERROR_ALREADY_CONSTRUCTED, "the surface has one") }
             compositor_add_object(mut c, at.client, id, bwl.proto.alpha_modifier_v1.WP_ALPHA_MODIFIER_SURFACE_V1_INTERFACE, at.version, rec.slot)?
-            c.desktop.objects.insert(rec.slot, SurfaceObjects { alpha: id, ..compositor_objects_of(c, rec.slot) })
+            compositor_edit_objects(mut c, rec.slot) { mut o => o.alpha = id }
         }
     }
 }
@@ -1301,7 +1296,7 @@ priv fn compositor_on_alpha_surface(mut c: Compositor, at: Target, q: bwl.proto.
     match q {
         .Destroy => {
             if live is .Some(rec) {
-                c.desktop.objects.insert(rec.slot, SurfaceObjects { alpha: 0, ..compositor_objects_of(c, rec.slot) })
+                compositor_edit_objects(mut c, rec.slot) { mut o => o.alpha = 0 }
                 compositor_check(c, rec, try c.surfaces.set_alpha_multiplier(rec.surface, std.u32.MAX))?
             }
             compositor_drop_object(mut c, at)
@@ -1320,7 +1315,7 @@ priv fn compositor_on_tearing_manager(mut c: Compositor, at: Target, q: bwl.prot
             let rec = compositor_surface_arg(c, at.client, surface)?
             if compositor_objects_of(c, rec.slot).tearing != 0 { fail fault(at.object, bwl.proto.tearing_control_v1.WP_TEARING_CONTROL_MANAGER_V1_ERROR_TEARING_CONTROL_EXISTS, "the surface has one") }
             compositor_add_object(mut c, at.client, id, bwl.proto.tearing_control_v1.WP_TEARING_CONTROL_V1_INTERFACE, at.version, rec.slot)?
-            c.desktop.objects.insert(rec.slot, SurfaceObjects { tearing: id, ..compositor_objects_of(c, rec.slot) })
+            compositor_edit_objects(mut c, rec.slot) { mut o => o.tearing = id }
         }
     }
 }
@@ -1330,7 +1325,7 @@ priv fn compositor_on_tearing_control(mut c: Compositor, at: Target, q: bwl.prot
     match q {
         .Destroy => {
             if live is .Some(rec) {
-                c.desktop.objects.insert(rec.slot, SurfaceObjects { tearing: 0, ..compositor_objects_of(c, rec.slot) })
+                compositor_edit_objects(mut c, rec.slot) { mut o => o.tearing = 0 }
                 compositor_check(c, rec, try c.surfaces.set_tearing(rec.surface, false))?
             }
             compositor_drop_object(mut c, at)
@@ -1353,7 +1348,10 @@ priv fn compositor_on_fractional_manager(mut c: Compositor, at: Target, q: bwl.p
                 fail fault(at.object, bwl.proto.fractional_scale_v1.WP_FRACTIONAL_SCALE_MANAGER_V1_ERROR_FRACTIONAL_SCALE_EXISTS, "the surface has one")
             }
             compositor_add_object(mut c, at.client, id, bwl.proto.fractional_scale_v1.WP_FRACTIONAL_SCALE_V1_INTERFACE, at.version, found.slot)?
-            c.desktop.objects.insert(found.slot, SurfaceObjects { fractional: id, told_fraction: 0, ..compositor_objects_of(c, found.slot) })
+            compositor_edit_objects(mut c, found.slot) { mut o =>
+                o.fractional = id
+                o.told_fraction = 0
+            }
             compositor_send_fractional_scale(mut c, found)
         }
     }
@@ -1371,7 +1369,7 @@ priv fn compositor_send_fractional_scale(mut c: Compositor, rec: SurfaceRec) nee
     let obj = objects.fractional
     let scale = c.fractional_scale(rec)
     if obj == 0 || objects.told_fraction == scale { return }
-    c.desktop.objects.insert(rec.slot, SurfaceObjects { told_fraction: scale, ..objects })
+    compositor_edit_objects(mut c, rec.slot) { mut o => o.told_fraction = scale }
     compositor_emit(mut c, rec.client) { mut w => try bwl.proto.fractional_scale_v1.encode_wp_fractional_scale_v1_preferred_scale(mut w, obj, scale) }
 }
 
@@ -1393,11 +1391,11 @@ priv fn Compositor.take_side(mut c: Compositor, surface: SurfaceId) -> SideChang
     if rec.role == .Layer && c.desktop.layers.find_index({ l => l.slot == rec.slot }) is .Some(i) {
         out.layer = .Some(c.desktop.layers[i].pending)
     }
-    for i in 0..c.desktop.constraints.len() {
-        if c.desktop.constraints[i].slot != rec.slot { continue }
-        let area = std.mem.replace(mut c.desktop.constraints[i].next_area, .None)
-        let hint = std.mem.replace(mut c.desktop.constraints[i].next_hint, .None)
-        if area.is_some() || hint.is_some() { out.constraints.push((c.desktop.constraints[i].tag, move area, hint)) }
+    for r in mut c.desktop.constraints {
+        if r.slot != rec.slot { continue }
+        let area = std.mem.replace(mut r.next_area, .None)
+        let hint = std.mem.replace(mut r.next_hint, .None)
+        if area.is_some() || hint.is_some() { out.constraints.push((r.tag, move area, hint)) }
     }
     out
 }
@@ -1544,7 +1542,7 @@ priv fn compositor_on_color_manager(mut c: Compositor, at: Target, q: bwl.proto.
                 fail fault(at.object, bwl.proto.color_management_v1.WP_COLOR_MANAGER_V1_ERROR_SURFACE_EXISTS, "surface already has color management")
             }
             compositor_add_object(mut c, at.client, id, bwl.proto.color_management_v1.WP_COLOR_MANAGEMENT_SURFACE_V1_INTERFACE, at.version, rec.slot)?
-            c.desktop.objects.insert(rec.slot, SurfaceObjects { color: id, ..compositor_objects_of(c, rec.slot) })
+            compositor_edit_objects(mut c, rec.slot) { mut o => o.color = id }
         }
         .GetSurfaceFeedback { id, surface } => {
             let rec = compositor_surface_arg(c, at.client, surface)?
@@ -1610,7 +1608,7 @@ priv fn compositor_on_color_surface(mut c: Compositor, at: Target, q: bwl.proto.
     if q is .Destroy {
         compositor_drop_object(mut c, at)
         if live is .None { return }
-        c.desktop.objects.insert(at.tag, SurfaceObjects { color: 0, ..compositor_objects_of(c, at.tag) })
+        compositor_edit_objects(mut c, at.tag) { mut o => o.color = 0 }
     }
     let .Some(rec) = live else { fail fault(at.object, bwl.proto.color_management_v1.WP_COLOR_MANAGEMENT_SURFACE_V1_ERROR_INERT, "surface is gone") }
     let .Some(i) = surface_find(c.surfaces, rec.surface) else { fail bad_object(at.object) }
@@ -1674,7 +1672,7 @@ pub fn Compositor.set_output_color_desc(mut c: Compositor, world: WorldId, outpu
     if !snapshot.icc_bytes.is_empty() {
         let profile = std.mem.replace(mut snapshot.icc_bytes, [])
         parametric = c.desktop.colors.fresh()
-        let params = SurfaceColorDesc { identity: parametric, ..snapshot.clone() }
+        let params = SurfaceColorDesc { identity: parametric, ..snapshot }
         c.desktop.colors.snapshots.push(ColorSnapshot { desc: move params })
         snapshot.icc_bytes = move profile
     }
@@ -1682,12 +1680,12 @@ pub fn Compositor.set_output_color_desc(mut c: Compositor, world: WorldId, outpu
     c.worlds[at].outputs[i].color_id = identity
     c.worlds[at].outputs[i].parametric_id = parametric
     let told: Vec<ClientId> = []
-    for o in c.desktop.colors.outputs.clone() {
+    for o in c.desktop.colors.outputs {
         if o.name != name { continue }
         told.push(o.client)
         compositor_emit(mut c, o.client) { mut w => try bwl.proto.color_management_v1.encode_wp_color_management_output_v1_image_description_changed(mut w, o.obj) }
     }
-    for o in c.outputs.clone() {
+    for o in c.outputs {
         if o.name == name && told.contains(o.client) && compositor_object_version(c, o.client, o.obj) >= 2 {
             compositor_emit(mut c, o.client) { mut w => try bwl.proto.wayland.encode_wl_output_done(mut w, o.obj) }
         }
@@ -1995,7 +1993,7 @@ priv fn compositor_on_color_image(mut c: Compositor, at: Target, q: bwl.proto.co
             let j = color_snapshot_index(c.desktop.colors, identity)
             let length = c.desktop.colors.snapshots[j].desc.icc_bytes.len().to_u32()
             if length == 0 {
-                let desc = c.desktop.colors.snapshots[j].desc.clone()
+                let desc = c.desktop.colors.snapshots[j].desc
                 compositor_emit(mut c, at.client) { mut w => try put_color_info(mut w, information, desc) }
             } else {
                 let fd = match try memfd_from_bytes(c"bwl-icc", c.desktop.colors.snapshots[j].desc.icc_bytes, true) {

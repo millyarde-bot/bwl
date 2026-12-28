@@ -293,8 +293,7 @@ pub fn Server.step(mut s: Server, mut poller: std.sys.Poller, timeout_ns: Option
     let wait: Option<u64> = if out.is_empty() { timeout_ns } else { .Some(0) }
     let _ = std.sys.Poll.wait(mut poller, mut s.ready_scratch, wait)?
     let ringing: Vec<u64> = []
-    for i in 0..s.ready_scratch.len() {
-        let event = s.ready_scratch[i]
+    for event in s.ready_scratch {
         let raw = event.token.raw
         if raw == LISTENER_TOKEN || (raw >= LISTENER_TOKEN_BASE && raw - LISTENER_TOKEN_BASE < s.next_listener) {
             ringing.push(raw)
@@ -545,12 +544,12 @@ priv fn Server.admit(mut s: Server, mut poller: std.sys.Poller, fd: i32, world_i
 
 /// Watches a listener again once a client has left since accepting ran out of descriptors.
 priv fn Server.resume_accept(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.Poll } fails { std.sys.IoError } {
-    for i in 0..s.listeners.len() {
-        let .Some(at) = s.listeners[i].paused_at else { continue }
+    for l in mut s.listeners {
+        let .Some(at) = l.paused_at else { continue }
         if s.clients.len() < at {
-            let token = std.sys.Token { raw: s.listeners[i].token }
-            std.sys.Poll.register(mut poller, s.listeners[i].fd, token, std.sys.Interest.of(.Readable))?
-            s.listeners[i].paused_at = .None
+            let token = std.sys.Token { raw: l.token }
+            std.sys.Poll.register(mut poller, l.fd, token, std.sys.Interest.of(.Readable))?
+            l.paused_at = .None
         }
     }
 }

@@ -536,7 +536,7 @@ pub fn Compositor.add_world(mut c: Compositor, mut poller: std.sys.Poller, confi
     if name.is_empty() || name.contains("\0") || (!name.contains("/") && c.config.socket_dir.is_empty()) {
         fail .InvalidInput { detail: "no socket path for World ${config.id.raw}" }
     }
-    let path = if name.contains("/") { name.clone() } else { "${c.config.socket_dir}/$name" }
+    let path = if name.contains("/") { name } else { "${c.config.socket_dir}/$name" }
     c.server.add_socket(mut poller, config.id, path) catch { e => fail .Io { detail: "$e" } }
     c.push_world(config.clone())
 }
@@ -614,9 +614,8 @@ pub fn Compositor.set_world_suspended(mut c: Compositor, world: WorldId, suspend
     let .Some(at) = compositor_world_at(c, world) else { return false }
     if c.worlds[at].suspended == suspended { return true }
     c.worlds[at].suspended = suspended
-    for raw in c.pings.keys() {
-        if c.homes.lookup(raw) == .Some(world) { c.reset_client_ping(ClientId { raw }) }
-    }
+    let homes = c.homes
+    c.pings.for_each_mut { raw, mut ping => if homes.lookup(raw) == .Some(world) { ping.pending_serial = .None } }
     if suspended { return true }
     for rec in c.recs.values() {
         if c.homes.lookup(rec.client.raw) != .Some(world) { continue }
@@ -713,7 +712,7 @@ pub fn Compositor.apply_output_change(mut c: Compositor, world: WorldId, change:
             let name = c.worlds[at].outputs[i].name
             c.refresh_captures()
             c.update_xdg_outputs(world, name, output)
-            for bound in c.outputs.clone() {
+            for bound in c.outputs {
                 if bound.name == name && c.homes.lookup(bound.client.raw) == .Some(world) {
                     let version = compositor_object_version(c, bound.client, bound.obj)
                     compositor_emit(mut c, bound.client) { mut w => try put_output(mut w, bound.obj, version, output) }
@@ -1085,10 +1084,10 @@ pub fn Compositor.window_snapshot(c: Compositor, surface: SurfaceId) -> Option<W
         pid,
         app_id: toplevel.app_id.clone(),
         title: toplevel.title.clone(),
-        toplevel_tag: tags.tag.clone(),
-        toplevel_description: tags.description.clone(),
-        sandbox_engine: sandbox.sandbox_engine.clone(),
-        sandbox_app_id: sandbox.app_id.clone(),
+        toplevel_tag: tags.tag,
+        toplevel_description: tags.description,
+        sandbox_engine: sandbox.sandbox_engine,
+        sandbox_app_id: sandbox.app_id,
         modal: compositor_is_modal(c, surface),
         parent: toplevel.parent,
         width,
@@ -1383,11 +1382,9 @@ pub fn Compositor.inject_pointer_button(mut c: Compositor, surface: SurfaceId, t
     compositor_with_seat(mut c, ClientId { raw: aim.client_id }) { mut seat, mut out =>
         seat.send_pointer_button(aim.client_id, aim.target.raw, aim.target_obj, time_ms, button, pressed, aim.x, aim.y, mut out)
     }
-    if pressed && compositor_home(c, ClientId { raw: aim.client_id }) is .Some(home) && c.grabs.remove(surface.raw) is .Some(grab) {
-        c.grabs.insert(surface.raw, PointerGrab {
-            root: grab.root, target: grab.target, target_obj: grab.target_obj, client_id: grab.client_id,
-            pressed_buttons: grab.pressed_buttons.clone(), serial: c.worlds[home].seat.last_serial,
-        })
+    if pressed && compositor_home(c, ClientId { raw: aim.client_id }) is .Some(home) {
+        let serial = c.worlds[home].seat.last_serial
+        let _ = c.grabs.modify(surface.raw) { mut grab => grab.serial = serial }
     }
 }
 
@@ -1982,6 +1979,11 @@ priv fn compositor_objects_of(c: Compositor, slot: u64) -> SurfaceObjects {
     c.desktop.objects.lookup(slot) ?? SurfaceObjects {}
 }
 
+priv fn compositor_edit_objects(mut c: Compositor, slot: u64, edit: |mut SurfaceObjects| -> ()) {
+    if !c.desktop.objects.contains(slot) { c.desktop.objects.insert(slot, SurfaceObjects {}) }
+    let _ = c.desktop.objects.modify(slot, edit)
+}
+
 priv fn compositor_put_rec(mut c: Compositor, rec: SurfaceRec) {
     c.recs.insert(rec.surface.raw, rec)
 }
@@ -2077,13 +2079,7 @@ priv fn Compositor.on_region(mut c: Compositor, at: Target, q: bwl.proto.wayland
 
 /// Appends `op` to a region. One that is full stays as it is.
 priv fn Compositor.extend_region(mut c: Compositor, tag: u64, op: RegionOp) {
-    if c.regions.remove(tag) is .Some(found) {
-        let rec = found
-        if rec.ops.len() < MAX_REGION_OPS {
-            rec.ops.push(op)
-        }
-        c.regions.insert(tag, move rec)
-    }
+    let _ = c.regions.modify(tag) { mut rec => if rec.ops.len() < MAX_REGION_OPS { rec.ops.push(op) } }
 }
 
 /// What the `wl_region` an argument names holds now; no region means everywhere.
@@ -2150,10 +2146,7 @@ priv fn Compositor.on_shm_pool(mut c: Compositor, at: Target, q: bwl.proto.wayla
 /// Handles `wl_buffer.destroy`. The pixels stay for as long as a surface uses them, so a window whose
 /// client destroys buffers early can still be captured.
 priv fn Compositor.destroy_buffer(mut c: Compositor, at: Target) needs { std.sys.Fs, DmabufBackend } {
-    if c.buffers.lookup(at.tag) is .Some(rec) {
-        c.buffers.insert(at.tag, BufferRec { obj: 0, ..rec })
-        c.zombies.push(at.tag)
-    }
+    if c.buffers.modify(at.tag, { mut rec => rec.obj = 0 }) { c.zombies.push(at.tag) }
     compositor_drop_object(mut c, at)
     c.reap_buffers()
 }
@@ -2282,10 +2275,8 @@ priv fn Compositor.on_dmabuf_params(mut c: Compositor, at: Target, q: bwl.proto.
         }
         .Add { fd, plane_idx, offset, stride, modifier_hi, modifier_lo } => {
             let modifier = modifier_hi.to_u64() << 32 | modifier_lo.to_u64()
-            if (try c.add_plane(at, DmabufPlane { fd, plane_idx, offset, stride, modifier })) is .Err(e) {
-                SocketIo.close_fd(fd)
-                fail e
-            }
+            errdefer SocketIo.close_fd(fd)
+            c.add_plane(at, DmabufPlane { fd, plane_idx, offset, stride, modifier })?
         }
         .Create { width, height, format, flags } => {
             let made = c.import_dmabuf(at, width, height, format, flags)?
@@ -2318,11 +2309,7 @@ priv fn Compositor.add_plane(mut c: Compositor, at: Target, plane: DmabufPlane) 
         fail fault(at.object, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_SET, "plane $index is set already")
     }
     compositor_check_quota(c, ClientUsage { dmabuf_planes: c.planes_of(at.client) + 1 })?
-    if c.params.remove(at.tag) is .Some(found) {
-        let rec = found
-        rec.planes.push(plane)
-        c.params.insert(at.tag, move rec)
-    }
+    let _ = c.params.modify(at.tag) { mut rec => rec.planes.push(plane) }
 }
 
 /// The planes of all dmabufs of `client`, imported or not yet. The quota keeps the sum small.
@@ -2392,7 +2379,7 @@ priv fn Compositor.announce_dmabuf(mut c: Compositor, at: Target, kind: BufferKi
         if kind is .Dmabuf { id, .. } { DmabufBackend.release_buffer(id) }
         return false
     }
-    c.buffers.insert(raw, BufferRec { client: at.client, obj, kind })
+    let _ = c.buffers.modify(raw) { mut rec => rec.obj = obj }
     compositor_emit(mut c, at.client) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_created(mut w, at.object, obj) }
     true
 }
@@ -2473,7 +2460,7 @@ priv fn Compositor.on_surface(mut c: Compositor, at: Target, q: bwl.proto.waylan
         .SetOpaqueRegion(named) => {
             // No region promises nothing, where no input region takes everything.
             let ops: Vec<RegionOp> = match compositor_region_arg(c, at.client, named)? {
-                .Ops(ops) => ops.clone()
+                .Ops(ops) => ops
                 .Infinite => []
             }
             compositor_check(c, rec, try c.surfaces.set_opaque_region(surface, move ops))?
@@ -2840,7 +2827,7 @@ priv fn Compositor.send_scale(mut c: Compositor, rec: SurfaceRec) needs { Socket
     let scale = c.scale_for(rec)
     let objects = compositor_objects_of(c, rec.slot)
     if objects.told_scale == scale { return }
-    c.desktop.objects.insert(rec.slot, SurfaceObjects { told_scale: scale, ..objects })
+    compositor_edit_objects(mut c, rec.slot) { mut o => o.told_scale = scale }
     compositor_emit(mut c, rec.client) { mut w => try bwl.proto.wayland.encode_wl_surface_preferred_buffer_scale(mut w, rec.surface_obj, scale) }
 }
 
@@ -2925,7 +2912,7 @@ priv fn Compositor.send_configure(mut c: Compositor, surface: SurfaceId, initial
     let objects = compositor_objects_of(c, rec.slot)
     let frozen = c.client_suspended(rec.client)
     if frozen != objects.deferred_configure {
-        c.desktop.objects.insert(rec.slot, SurfaceObjects { deferred_configure: frozen, ..objects })
+        compositor_edit_objects(mut c, rec.slot) { mut o => o.deferred_configure = frozen }
     }
     if frozen { return .None }
     let shown_as = objects.states
@@ -3176,7 +3163,7 @@ priv fn check_sibling(at: Target, done: Result<(), SurfaceError>) fails { Fault 
 priv fn Compositor.set_sync(mut c: Compositor, rec: SurfaceRec, sync: bool, mut out: Vec<CompositorEvent>) needs { SocketIo, std.sys.Fs, DmabufBackend } {
     let done = try c.surfaces.subsurface_set_sync(rec.surface, sync)
     if done is .Ok(outcome) {
-        compositor_after_commit(mut c, rec.surface, outcome.clone(), mut out)
+        compositor_after_commit(mut c, rec.surface, outcome, mut out)
     }
 }
 
@@ -3212,11 +3199,11 @@ pub fn Compositor.reset_client_ping(mut c: Compositor, client: ClientId) {
 priv fn Compositor.on_wm_base(mut c: Compositor, at: Target, q: bwl.proto.xdg_shell.XdgWmBaseRequest) fails { Fault } {
     match q {
         .Destroy => {
-            if c.pings.remove(at.client.raw) is .Some(ping) {
+            let _ = c.pings.modify(at.client.raw) { mut ping =>
                 if ping.bindings[0] == at.object { ping.pending_serial = .None }
                 ping.bindings.retain { obj => obj != at.object }
-                if !ping.bindings.is_empty() { c.pings.insert(at.client.raw, move ping) }
             }
+            if c.pings.get_view(at.client.raw) is .Some(ping) && ping.bindings.is_empty() { c.pings.remove(at.client.raw) }
             compositor_drop_object(mut c, at)
         }
         .CreatePositioner(id) => {
@@ -3465,7 +3452,7 @@ priv fn Compositor.on_popup(mut c: Compositor, at: Target, q: bwl.proto.xdg_shel
             if rules.width <= 0 || rules.height <= 0 || rules.anchor_rect.width <= 0 || rules.anchor_rect.height <= 0 {
                 fail fault(rec.wm_base_obj, bwl.proto.xdg_shell.XDG_WM_BASE_ERROR_INVALID_POSITIONER, "incomplete positioner")
             }
-            if c.desktop.orphan_popups.contains(rec.slot) { c.desktop.orphan_popups.insert(rec.slot, rules) }
+            let _ = c.desktop.orphan_popups.modify(rec.slot) { mut orphan => orphan = rules }
             move_popup(mut c.surfaces, rec.surface, compute_popup_rect(rules))
             compositor_emit(mut c, at.client) { mut w => try bwl.proto.xdg_shell.encode_xdg_popup_repositioned(mut w, at.object, token) }
             let _ = c.reconfigure(rec.surface)
@@ -3563,11 +3550,7 @@ priv fn Compositor.on_data_manager(mut c: Compositor, at: Target, q: bwl.proto.w
 priv fn Compositor.on_data_source(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlDataSourceRequest) needs { SocketIo } {
     match q {
         .Offer(mime_type) => {
-            if c.sources.remove(at.tag) is .Some(found) {
-                let source = found
-                source.mime_types.push(mime_type.clone())
-                c.sources.insert(at.tag, move source)
-            }
+            let _ = c.sources.modify(at.tag) { mut s => s.mime_types.push(mime_type.clone()) }
         }
         .Destroy => {
             c.end_source_drag(at.tag)
@@ -3759,7 +3742,7 @@ priv fn Compositor.grab_aim(c: Compositor, root: SurfaceId, wx: Fixed, wy: Fixed
 /// Notes a button going down or up at `aim`: the first one down starts `root`'s grab, the last one up ends it.
 priv fn Compositor.track_grab(mut c: Compositor, root: SurfaceId, aim: PointerAim, button: u32, pressed: bool) {
     let held: Vec<u32> = match c.grabs.remove(root.raw) {
-        .Some(grab) => grab.pressed_buttons.clone()
+        .Some(grab) => grab.pressed_buttons
         .None => []
     }
     held.retain { b => b != button }
@@ -4288,7 +4271,7 @@ pub fn Compositor.surface_commit(c: Compositor, surface: SurfaceId) -> Option<u6
 pub fn Compositor.set_window_states(mut c: Compositor, surface: SurfaceId, states: WindowStates) needs { SocketIo } fails { CompositorError } {
     let rec = compositor_toplevel_rec(c, surface)?
     let before = compositor_objects_of(c, rec.slot)
-    c.desktop.objects.insert(rec.slot, SurfaceObjects { states, ..before })
+    compositor_edit_objects(mut c, rec.slot) { mut o => o.states = states }
     // Whether it is minimized is nothing a configure could say.
     if (WindowStates { minimized: states.minimized, ..before.states }) != states { let _ = c.reconfigure(surface) }
 }
@@ -4358,7 +4341,7 @@ priv fn put_xdg_output(mut w: WireWriter, obj: u32, version: u32, desc: OutputDe
 
 /// Tells the clients of `world` of a change of its output `name`, before its `wl_output`s do.
 priv fn Compositor.update_xdg_outputs(mut c: Compositor, world: WorldId, name: u32, desc: OutputDescriptor) needs { SocketIo } {
-    for o in c.desktop.xdg_outputs.clone() {
+    for o in c.desktop.xdg_outputs {
         if o.name != name || c.homes.lookup(o.client.raw) != .Some(world) { continue }
         let version = compositor_object_version(c, o.client, o.obj)
         compositor_emit(mut c, o.client) { mut w => try put_xdg_output(mut w, o.obj, version, desc) }
@@ -4592,7 +4575,7 @@ priv fn Compositor.after_layer_commit(mut c: Compositor, i: u64, rec: SurfaceRec
 /// Lays out the layer surfaces of an output of the World at `at` and configures those whose size changes.
 priv fn Compositor.arrange_output(mut c: Compositor, at: u64, output: u32) needs { SocketIo } {
     let .Some(o) = c.worlds[at].outputs.find_index({ o => o.name == output }) else { return }
-    let desc = c.worlds[at].outputs[o].desc.clone()
+    let desc = c.worlds[at].outputs[o].desc
     let (width, height) = logical_size(desc)
     let mapped = [l.current for l in c.desktop.layers if l.output == output && l.mapped && !l.closed]
     let layout = arrange_layers(width, height, mapped)
@@ -5142,7 +5125,7 @@ priv fn Compositor.move_drag(mut c: Compositor, i: u64, root: SurfaceId, time_ms
     compositor_note_activity(mut c, aim.client_id)
     let client = ClientId { raw: aim.client_id }
     if c.desktop.drags[i].state.target == .Some(aim.target) && c.desktop.drags[i].target is .Some(target) {
-        for d in target.devices.clone() {
+        for d in target.devices {
             compositor_emit(mut c, client) { mut w => try bwl.proto.wayland.encode_wl_data_device_motion(mut w, d.0, time_ms, aim.x, aim.y) }
         }
         return
@@ -5152,7 +5135,7 @@ priv fn Compositor.move_drag(mut c: Compositor, i: u64, root: SurfaceId, time_ms
     if !c.desktop.drags[i].state.enter(aim.target, client) { return }
     let .Some(home) = compositor_home(c, client) else { return }
     let serial = compositor_next_serial(mut c, client)
-    let mimes = c.desktop.drags[i].state.offered_mimes.clone()
+    let mimes = c.desktop.drags[i].state.offered_mimes
     let (tag, offered) = (c.desktop.drags[i].tag, drag_mask(c.desktop.drags[i].state.actions))
     let devices: Vec<(u32, Option<u32>)> = []
     for device in [d.obj for d in c.worlds[home].seat.data_devices if d.client_id == aim.client_id] {
@@ -5224,7 +5207,7 @@ priv fn Compositor.settle_drag(mut c: Compositor, i: u64) needs { SocketIo } {
     }
     if c.desktop.drags[i].target is .Some(target) {
         let to = target.client
-        for d in target.devices.clone() {
+        for d in target.devices {
             if d.1 is .Some(offer) && compositor_object_version(c, to, offer) >= 3 {
                 compositor_emit(mut c, to) { mut w => try bwl.proto.wayland.encode_wl_data_offer_action(mut w, offer, bit) }
             }
@@ -5241,7 +5224,7 @@ priv fn Compositor.drop_drag(mut c: Compositor, i: u64) needs { SocketIo } {
     }
     if c.desktop.drags[i].target is .Some(target) {
         let to = target.client
-        for d in target.devices.clone() { compositor_emit(mut c, to) { mut w => try bwl.proto.wayland.encode_wl_data_device_drop(mut w, d.0) } }
+        for d in target.devices { compositor_emit(mut c, to) { mut w => try bwl.proto.wayland.encode_wl_data_device_drop(mut w, d.0) } }
     }
     compositor_tell(mut c, .DragEnded { world, dropped: true })
     let .Some(obj) = source else {
@@ -5274,8 +5257,8 @@ priv fn Compositor.drop_drag_surface(mut c: Compositor, surface: SurfaceId) need
         c.desktop.drags[i].state.unmap(surface)
         if c.desktop.drags[i].state.icon == .Some(surface) && !compositor_is_shown(c, surface) { c.desktop.drags[i].state.icon = .None }
     }
-    for i in 0..c.desktop.toplevel_drags.len() {
-        if c.desktop.toplevel_drags[i].item is .Some(item) && item.surface == surface { c.desktop.toplevel_drags[i].item = .None }
+    for d in mut c.desktop.toplevel_drags {
+        if d.item is .Some(item) && item.surface == surface { d.item = .None }
     }
 }
 
@@ -5300,7 +5283,7 @@ priv fn Compositor.accept_offer(mut c: Compositor, at: Target, mime: Option<str>
     c.settle_drag(i)
     let client = c.desktop.drags[i].state.client
     if c.desktop.drags[i].state.source_obj is .Some(source) {
-        compositor_emit(mut c, client) { mut w => try bwl.proto.wayland.encode_wl_data_source_target(mut w, source, mime.clone()) }
+        compositor_emit(mut c, client) { mut w => try bwl.proto.wayland.encode_wl_data_source_target(mut w, source, mime) }
     }
 }
 
@@ -5688,7 +5671,7 @@ priv fn Compositor.on_image_session(mut c: Compositor, at: Target, q: bwl.proto.
                 return
             }
             let .Some(desc) = compositor_output_desc(c, at.client, s.name) else { return }
-            c.desktop.sessions.insert(at.tag, CaptureSession { frame: tag, ..s })
+            let _ = c.desktop.sessions.modify(at.tag) { mut held => held.frame = tag }
             c.track_capture(at.client, frame, tag, s.name, desc.id, s.r#region, s.overlay, .Some(at.tag))
         }
     }
@@ -5707,7 +5690,7 @@ priv fn Compositor.on_image_frame(mut c: Compositor, at: Target, q: bwl.proto.ex
         .Destroy => ()
         .AttachBuffer(buffer) => {
             let raw = compositor_tag_of(c, at.client, buffer, bwl.proto.wayland.WL_BUFFER_INTERFACE)?
-            c.desktop.captures.insert(at.tag, CaptureFrame { buffer: .Some(raw), ..f })
+            let _ = c.desktop.captures.modify(at.tag) { mut frame => frame.buffer = .Some(raw) }
         }
         .DamageBuffer { x, y, width, height } => {
             // Always overwrite every pixel, so the client's stale area needs no accumulation.
@@ -5747,7 +5730,7 @@ priv fn Compositor.capture_target(c: Compositor, f: CaptureFrame) -> Option<(Shm
 
 priv fn Compositor.queue_capture(mut c: Compositor, f: CaptureFrame) -> bool needs { ScmSys } {
     if c.capture_target(f).is_none() { return false }
-    c.desktop.captures.insert(f.request.frame.raw, CaptureFrame { pending: true, ..f.clone() })
+    c.desktop.captures.insert(f.request.frame.raw, CaptureFrame { pending: true, ..f })
     compositor_tell(mut c, .ScreencopyCopyRequested { request: f.request })
     true
 }
@@ -5765,13 +5748,7 @@ priv fn Compositor.drop_capture(mut c: Compositor, at: Target) {
     c.desktop.captures.remove(at.tag)
     c.discard_cancelled_captures()
     // Even a completed ext frame occupies its session until its destructor.
-    let sessions = [tag for tag in c.desktop.sessions.keys_view()]
-    for tag in sessions {
-        if c.desktop.sessions.lookup(tag) is .Some(s) && s.frame == at.tag {
-            c.desktop.sessions.insert(tag, CaptureSession { frame: 0, ..s })
-            break
-        }
-    }
+    c.desktop.sessions.for_each_mut { _, mut s => if s.frame == at.tag { s.frame = 0 } }
     compositor_drop_object(mut c, at)
 }
 

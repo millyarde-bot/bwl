@@ -252,12 +252,12 @@ test "BufferStore.Default hands out handles, checks dmabufs by their files, and 
             ]
             for (offset, stride, modifier, broken, why) in bad {
                 let fd = if broken < 0 { -1 } else { desc.planes[0].fd }
-                let wrong = DmaBufDesc { planes: [DmaBufPlaneDesc { fd, offset, stride, modifier }], ..desc.clone() }
+                let wrong = DmaBufDesc { planes: [DmaBufPlaneDesc { fd, offset, stride, modifier }], ..desc }
                 let taken: Option<CompositorBuffer> = try BufferStore.import_dmabuf(wrong)
                 assert taken is .None && (try check_planes(wrong, [20])) == .Err(why)
             }
             // A format only the backend knows to refuse.
-            let odd: Option<CompositorBuffer> = try BufferStore.import_dmabuf(DmaBufDesc { fourcc: 0x3231_564e, ..desc.clone() })
+            let odd: Option<CompositorBuffer> = try BufferStore.import_dmabuf(DmaBufDesc { fourcc: 0x3231_564e, ..desc })
             assert odd is .None
             // The store has descriptors of its own, for as long as a handle lives and once per release.
             std.os.close_quiet(move std.os.from_raw(kept))
@@ -282,7 +282,7 @@ test "check_planes leaves the shape of further planes to the backend, but not th
     check_planes(nv12, [24, 24])?
     assert (try check_planes(nv12, [24, 16])) == .Err(.OutOfBounds) && (try check_planes(nv12, [15, 24])) == .Err(.OutOfBounds)
     assert (try check_planes(nv12, [24])) == .Err(.PlaneCount)
-    assert (try check_planes(DmaBufDesc { planes: [], ..nv12.clone() }, [])) == .Err(.PlaneCount)
+    assert (try check_planes(DmaBufDesc { planes: [], ..nv12 }, [])) == .Err(.PlaneCount)
     nv12.planes[1].stride = 0
     assert (try check_planes(nv12, [24, 24])) == .Err(.InvalidPlane)
     nv12.planes[1].stride = 4

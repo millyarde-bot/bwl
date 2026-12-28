@@ -20,7 +20,7 @@ priv fn iface_index(spec: ProtocolSpec, name: str) -> u64 fails { NotFound } {
 }
 
 priv fn assert_iface(spec: ProtocolSpec, name: str, version: u32, requests: [str], events: [str]) fails { NotFound } {
-    let iface = spec.interfaces[iface_index(spec, name)?].clone()
+    let iface = spec.interfaces[iface_index(spec, name)?]
     assert iface.version == version
     assert_messages(iface.requests, requests)
     assert_messages(iface.events, events)
@@ -62,7 +62,7 @@ test "real wayland.xml parses to the core interfaces, versions, opcodes and enum
             ["start_drag", "set_selection", "release"],
             ["data_offer", "enter", "leave", "motion", "drop", "selection"],
         )?
-        let output = spec.interfaces[iface_index(spec, "wl_output")?].clone()
+        let output = spec.interfaces[iface_index(spec, "wl_output")?]
         assert output.enums[1].name == "transform"
         assert output.enums[1].entries[1].name == "90"
         assert output.enums[1].entries[1].value == "1"
@@ -113,7 +113,7 @@ test "real extension XMLs parse to their interfaces, versions, opcodes and enums
         let layer_shell = load_spec(pinned("BWL_WLR_PROTOCOLS_DIR", "/unstable/wlr-layer-shell-unstable-v1.xml")?)?
         assert layer_shell.interfaces.len() == 2
         assert_iface(layer_shell, "zwlr_layer_shell_v1", 4, ["get_layer_surface", "destroy"], [])?
-        let shell = layer_shell.interfaces[iface_index(layer_shell, "zwlr_layer_shell_v1")?].clone()
+        let shell = layer_shell.interfaces[iface_index(layer_shell, "zwlr_layer_shell_v1")?]
         assert shell.enums[1].name == "layer"
         assert shell.enums[1].entries[3].name == "overlay"
         assert shell.enums[1].entries[3].value == "3"

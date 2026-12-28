@@ -49,7 +49,7 @@ priv struct Global {
 }
 
 priv fn output_global(name: u32) -> Global {
-    Global { name, interface: bwl.proto.wayland.WL_OUTPUT_INTERFACE.clone(), version: OUTPUT_VERSION, class: .Core }
+    Global { name, interface: bwl.proto.wayland.WL_OUTPUT_INTERFACE, version: OUTPUT_VERSION, class: .Core }
 }
 
 /// Tells the registry at `i` of `added` globals and then of `removed` ones.
@@ -91,7 +91,7 @@ priv fn compositor_globals_of(c: Compositor, at: u64, client: ClientId) -> Vec<G
     for name in 1..=GLOBAL_COUNT {
         if name == FIRST_OUTPUT_GLOBAL || (name == DECORATION_GLOBAL && !c.config.advertise_ssd) { continue }
         if name == DMABUF_GLOBAL && c.dmabuf_formats.is_empty() { continue }
-        if global_at(name) is .Some(g) { found.push(Global { name, interface: g.0.clone(), version: g.1, class: g.2 }) }
+        if global_at(name) is .Some(g) { found.push(Global { name, interface: g.0, version: g.1, class: g.2 }) }
     }
     if c.config.desktop_protocols {
         for i in 0..DESKTOP_GLOBAL_COUNT {
@@ -100,12 +100,12 @@ priv fn compositor_globals_of(c: Compositor, at: u64, client: ClientId) -> Vec<G
             // Color is core desktop functionality. Agent Worlds always use deterministic SDR.
             if g.0 == "wp_color_manager_v1" && c.worlds[at].config.kind is .Agent { continue }
             if g.2 != .Syncobj || c.config.explicit_sync {
-                found.push(Global { name, interface: g.0.clone(), version: g.1, class: g.2 })
+                found.push(Global { name, interface: g.0, version: g.1, class: g.2 })
             }
         }
     }
     for i in 0..c.extensions.len() {
-        let e = c.extensions[i].clone()
+        let e = c.extensions[i]
         found.push(Global { name: EXTENSION_GLOBAL_BASE + i.to_u32(), interface: e.0.clone(), version: e.1, class: e.2 })
     }
     for o in c.worlds[at].outputs {
@@ -148,8 +148,7 @@ priv fn compositor_bind_global(mut c: Compositor, at: Target, name: u32, id: Unt
             }
         }
         "xdg_wm_base" => {
-            if !c.pings.contains(client.raw) { c.pings.insert(client.raw, ClientPing { bindings: [] }) }
-            let _ = c.pings.modify(client.raw) { mut ping => ping.bindings.push(obj) }
+            let _ = c.pings.update_or_insert(client.raw, || ClientPing { bindings: [obj] }) { mut ping => ping.bindings.push(obj) }
         }
         "wl_shm" => compositor_emit(mut c, client) { mut w =>
             try {
@@ -158,7 +157,7 @@ priv fn compositor_bind_global(mut c: Compositor, at: Target, name: u32, id: Unt
             }
         }
         "wl_seat" => {
-            let seat_name = c.worlds[home].config.seat_name.clone()
+            let seat_name = c.worlds[home].config.seat_name
             compositor_emit(mut c, client) { mut w =>
                 try {
                     let both = bwl.proto.wayland.WL_SEAT_CAPABILITY_POINTER | bwl.proto.wayland.WL_SEAT_CAPABILITY_KEYBOARD
@@ -172,7 +171,7 @@ priv fn compositor_bind_global(mut c: Compositor, at: Target, name: u32, id: Unt
         "wl_output" => {
             c.outputs.push(OutputRec { client, obj, name })
             let .Some(i) = c.worlds[home].outputs.find_index({ o => o.name == name }) else { return }
-            let desc = c.worlds[home].outputs[i].desc.clone()
+            let desc = c.worlds[home].outputs[i].desc
             let here = [rec.surface_obj for rec in c.recs.values_view() if rec.client == client && rec.output == name]
             compositor_emit(mut c, client) { mut w =>
                 try {
@@ -182,7 +181,7 @@ priv fn compositor_bind_global(mut c: Compositor, at: Target, name: u32, id: Unt
             }
         }
         "zwp_linux_dmabuf_v1" => if version < 4 {
-            let formats = c.dmabuf_formats.clone()
+            let formats = c.dmabuf_formats
             compositor_emit(mut c, client) { mut w => try put_dmabuf_formats(mut w, obj, version, formats) }
         }
         "ext_background_effect_manager_v1" => compositor_emit(mut c, client) { mut w =>
@@ -341,20 +340,19 @@ priv fn compositor_on_security(mut c: Compositor, mut poller: std.sys.Poller, at
 
 priv fn Compositor.on_security_context(mut c: Compositor, mut poller: std.sys.Poller, at: Target, q: bwl.proto.security_context_v1.WpSecurityContextV1Request)
     needs { std.sys.Poll, SocketIo } fails { Fault } {
-    let found = c.desktop.contexts.remove(at.tag)
     if q is .Destroy {
         // A committed one lives on in the server.
-        if found is .Some(draft) { close_draft(draft) }
+        if c.desktop.contexts.remove(at.tag) is .Some(draft) { close_draft(draft) }
         compositor_drop_object(mut c, at)
         return
     }
-    let .Some(draft) = found else {
+    if !c.desktop.contexts.contains(at.tag) {
         fail fault(at.object, bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_V1_ERROR_ALREADY_USED, "the security context was committed")
     }
-    let (info, listen_fd, close_fd) = (draft.info.clone(), draft.listen_fd, draft.close_fd)
     if q is .Commit {
+        let .Some(draft) = c.desktop.contexts.remove(at.tag) else { return }
         // Neither ID means anything without the engine that gave it.
-        if info.sandbox_engine.is_none() && (info.app_id.is_some() || info.instance_id.is_some()) {
+        if draft.info.sandbox_engine.is_none() && (draft.info.app_id.is_some() || draft.info.instance_id.is_some()) {
             close_draft(draft)
             fail fault(at.object, bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_V1_ERROR_INVALID_METADATA, "an ID needs a sandbox engine")
         }
@@ -362,12 +360,10 @@ priv fn Compositor.on_security_context(mut c: Compositor, mut poller: std.sys.Po
             close_draft(draft)
             return
         }
-        server_add_context(mut c.server, mut poller, world, listen_fd, close_fd, info, .Some(at.client)) catch { e => fail no_memory("the security context cannot be watched: $e") }
+        server_add_context(mut c.server, mut poller, world, draft.listen_fd, draft.close_fd, draft.info, .Some(at.client)) catch { e => fail no_memory("the security context cannot be watched: $e") }
         return
     }
-    let set = try set_metadata(mut info, at, q)
-    c.desktop.contexts.insert(at.tag, ContextDraft { info: move info, ..draft })
-    if set is .Err(e) { fail e }
+    let _ = c.desktop.contexts.modify(at.tag) { mut draft => set_metadata(mut draft.info, at, q)? }?
 }
 
 /// Takes one of the three texts, each of which is set at most once.

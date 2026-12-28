@@ -48,7 +48,7 @@ test "DmabufBackend.Linear reads all four formats, padded and upside down, as st
                 let spec = linear_spec(raw, format, 2, 2, 4, 12)
                 if inverted { spec.flags = DMABUF_FLAG_Y_INVERT }
                 let id = DmabufBackend.import_buffer(spec)?
-                let wanted = if inverted { bottom.clone() } else { top.clone() }
+                let wanted = if inverted { bottom } else { top.clone() }
                 wanted.append_copy(if inverted { top } else { bottom })
                 assert DmabufBackend.readback_rgba(id, 2, 2)? == wanted
                 assert (try DmabufBackend.readback_rgba(id, 2, 1)) is .Err(.ReadbackFailed(_))
@@ -69,13 +69,13 @@ test "DmabufBackend.Linear refuses what it cannot read, and a file cut short lat
         let bad_plane: Result<DmabufId, DmabufError> = .Err(.InvalidPlane)
         // NV12, and a tiled layout.
         assert (try DmabufBackend.import_buffer(DmabufSpec { format: 0x3231_564e, ..good.clone() })) == unsupported
-        let tiled = good.clone()
+        let tiled = good
         tiled.planes[0].modifier = 0x0100_0000_0000_0001
         assert (try DmabufBackend.import_buffer(tiled)) == unsupported
         // An unknown layout is never taken for a linear one.
         tiled.planes[0].modifier = DRM_FORMAT_MOD_INVALID
         assert (try DmabufBackend.import_buffer(tiled)) == unsupported
-        assert (try DmabufBackend.import_buffer(DmabufSpec { planes: [], ..good.clone() })) == bad_plane
+        assert (try DmabufBackend.import_buffer(DmabufSpec { planes: [], ..good })) == bad_plane
         let two = good.clone()
         two.planes.push(DmabufPlane { plane_idx: 1, ..good.planes[0] })
         assert (try DmabufBackend.import_buffer(two)) == bad_plane
@@ -159,7 +159,7 @@ test "PixelCanvas.blit_rgba_item places, crops, scales and blends as ShmStore.bl
         straight_row(source, mut straight, 2, 0)
         let store = ShmStore.new()
         defer ShmStore.close(move store)
-        let pool = store.create_pool_bytes(source.clone())?
+        let pool = store.create_pool_bytes(source)?
         let buffer = store.create_buffer(pool, 0, 4, 2, 16, 0)?
         let crop = ViewportState { has_source: true, src_x: Fixed.from_int(1), src_w: Fixed.from_int(2), src_h: Fixed.from_int(2) }
         let items = [

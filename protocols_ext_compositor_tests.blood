@@ -1134,7 +1134,7 @@ test "desktop: background effect advertises blur and snapshots, clears and repla
             }
         }?
         peer_turn(mut c, mut poller, mut seen)?
-        assert c.surface_blur_region(surface) == .Some(ops.clone())
+        assert c.surface_blur_region(surface) == .Some(ops)
         peer_commit(p, 20)?
         peer_turn(mut c, mut poller, mut seen)?
         assert c.surface_blur_region(surface).is_none()
@@ -1245,7 +1245,7 @@ test "desktop: background effect survives a commit blocker and role renewal with
         assert c.surface_blur_region(child).is_none()
         peer_commit(p, 20)?
         peer_turn(mut c, mut poller, mut seen)?
-        assert c.surface_blur_region(child) == .Some(ops.clone())
+        assert c.surface_blur_region(child) == .Some(ops)
         peer_blur(p, 52, .Some(41))?
         peer_commit(p, 50)?
         peer_blur(p, 52, .None)?
@@ -2158,7 +2158,7 @@ test "desktop: a scale is told whenever a surface is placed or its output change
         first.scale_x120 = 240
         c.apply_output_change(HUMAN, .Updated(first.clone()))?
         first.width = 1000
-        c.apply_output_change(HUMAN, .Updated(first.clone()))?
+        c.apply_output_change(HUMAN, .Updated(first))?
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut h)?
         for obj in [47u32, 42, 46] { assert peer_count(h, obj, preferred) == 2 && peer_arg(h, obj, preferred, 0)? == 240 }
@@ -3198,7 +3198,7 @@ test "desktop fuzz: no request to any desktop object, however wrong, ends more t
                             "zwlr_data_control_device_v1" => "zwlr_data_control_offer_v1"
                             _ => ""
                         }
-                        if e.opcode == 0 && offer != "" { f.objects.push((word, offer.clone())) }
+                        if e.opcode == 0 && offer != "" { f.objects.push((word, offer)) }
                     }
                 }
                 p.log.clear()
@@ -3441,7 +3441,7 @@ test "color management: bind, HDR10 commits, unset, destroy, and color-only dama
             }
         }?
         peer_turn(mut c, mut poller, mut seen)?
-        assert c.surface_color_desc(surface) == .Some(expected.clone())
+        assert c.surface_color_desc(surface) == .Some(expected)
         peer_commit(p, 20)?
         peer_turn(mut c, mut poller, mut seen)?
         assert c.surface_color_desc(surface).is_none() && still_open(mut p)?
@@ -3568,7 +3568,7 @@ test "color management: scRGB, held state, role renewal and cached subsurface me
         assert c.surface_color_desc(child).is_none()
         peer_commit(p, 20)?
         peer_turn(mut c, mut poller, mut seen)?
-        assert c.surface_color_desc(child) == .Some(expected.clone())
+        assert c.surface_color_desc(child) == .Some(expected)
         peer_send(p) { mut w => try bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_set_image_description(mut w, 52, 41, 0) }?
         peer_commit(p, 50)?
         peer_send(p) { mut w => try bwl.proto.color_management_v1.encode_wp_color_management_surface_v1_unset_image_description(mut w, 52) }?
@@ -4082,7 +4082,7 @@ test "desktop: a tag or description keeps at most 256 bytes and never half a cha
         // What differs only in the part cut off is no change.
         peer_tag(p, win.toplevel, "${full}y")?
         peer_turn(mut c, mut poller, mut seen)?
-        assert tag_events(mut seen).is_empty() && is_tagged(c, surface, .Some(full.clone()), .Some(odd.clone())) && still_open(mut p)?
+        assert tag_events(mut seen).is_empty() && is_tagged(c, surface, .Some(full), .Some(odd)) && still_open(mut p)?
     }
 }
 

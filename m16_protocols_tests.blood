@@ -181,7 +181,7 @@ test "workspaces: a pager is told what there is, then only what changes, and its
         p.log.clear()
         c.set_workspaces(HUMAN, [groups[0].clone()], [Workspace { name: "quiet", ..web.clone() }, mail.clone()])?
         peer_turn(mut c, mut poller, mut seen)?
-        c.set_workspaces(HUMAN, [groups[0].clone()], [Workspace { name: "quieter", ..web.clone() }, Workspace { stable_id: .Some("post"), ..mail.clone() }])?
+        c.set_workspaces(HUMAN, [groups[0].clone()], [Workspace { name: "quieter", ..web }, Workspace { stable_id: .Some("post"), ..mail }])?
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut p)?
         let again = peer_words(p, D_WORKSPACES, made)?
@@ -243,7 +243,7 @@ test "workspaces: what cannot be told to clients is refused and changes nothing,
             ([one.clone()], [a.clone(), Workspace { id: 2, stable_id: .None, ..a.clone() }]),
             ([one.clone()], [a.clone(), Workspace { id: 2, stable_id: .None, coordinates: [2, 2], ..a.clone() }]),
             ([one.clone()], [Workspace { name: "a\0b", ..a.clone() }]),
-            ([one.clone()], [Workspace { stable_id: .Some(""), ..a.clone() }]),
+            ([one], [Workspace { stable_id: .Some(""), ..a }]),
         ]
         for (groups, workspaces) in wrong { assert (try c.set_workspaces(HUMAN, groups, workspaces)) is .Err(.InvalidInput(_)) }
         assert (try c.set_workspaces(WorldId { raw: 99 }, [], [])) is .Err(.InvalidInput(_))
@@ -507,7 +507,7 @@ test "toplevel list: every window has one identifier for all lists while it has 
             assert peer_sequence(b, [handle]) == [(handle, identifier), (handle, title), (handle, app), (handle, done)] && peer_strings(b, handle, title)? == ["w"]
         }
         assert (peer_index(b, twin[0], done) ?? 999) < (peer_index(b, 251, 0) ?? 0)
-        let name = peer_strings(b, h[0], identifier)?[0].clone()
+        let name = peer_strings(b, h[0], identifier)?[0]
         assert name.len() == 32 && peer_strings(b, twin[0], identifier)? == [name.clone()] && peer_strings(q, peer_words(q, D_LIST, made)?[0], identifier)? == [name.clone()]
         // Only what changed. States and outputs are nothing to it.
         b.log.clear()
@@ -743,7 +743,7 @@ test "output manager: heads come from the outputs until the owner describes them
 
         // Only what changed, and all there is to a head that is turned on.
         p.log.clear()
-        let turned = OutputHead { enabled: true, current_mode: .Some(0), logical_x: 7, ..off.clone() }
+        let turned = OutputHead { enabled: true, current_mode: .Some(0), logical_x: 7, ..off }
         c.set_output_heads(HUMAN, [OutputHead { current_mode: .Some(1), transform: 0, ..monitor() }, turned])?
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut p)?
@@ -860,7 +860,7 @@ test "output manager: a configuration reaches the owner whole, its answer the cl
         let applied = c.take_desktop_events()
         let .OutputConfig { id: next, test_only: tests, heads: changes, .. } = applied[0] else { fail std.NotFound {} }
         assert !tests && changes[0] == OutputHeadConfig { id: 1, enabled: true, mode: .Some(OutputMode { width: 123, height: 45, refresh_mhz: 0 }), custom_mode: true }
-        c.set_output_heads(HUMAN, [OutputHead { logical_x: 99, ..monitor() }, off.clone()])?
+        c.set_output_heads(HUMAN, [OutputHead { logical_x: 99, ..monitor() }, off])?
         assert c.finish_output_config(next, .Succeeded)
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut p)?
@@ -1324,7 +1324,7 @@ test "xdg-foreign: a window becomes the child of another client's, for as long a
         }?
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut b)?
-        let back = peer_strings(b, 220, told)?[0].clone()
+        let back = peer_strings(b, 220, told)?[0]
         peer_send(a) { mut w =>
             try {
                 bwl.proto.xdg_foreign_v2.encode_zxdg_importer_v2_import_toplevel(mut w, D_IMPORTER, 230, back)?
@@ -1424,7 +1424,7 @@ test "xdg-foreign: a client that dies leaves no child and no parent behind" {
             }?
             peer_turn(mut c, mut poller, mut seen)?
             assert peer_read(mut a)? && peer_read(mut b)?
-            let handle = peer_strings(if importer_dies { b } else { a }, 200, bwl.proto.xdg_foreign_v2.ZXDG_EXPORTED_V2_EVT_HANDLE)?[0].clone()
+            let handle = peer_strings(if importer_dies { b } else { a }, 200, bwl.proto.xdg_foreign_v2.ZXDG_EXPORTED_V2_EVT_HANDLE)?[0]
             peer_send(importer) { mut w =>
                 try {
                     bwl.proto.xdg_foreign_v2.encode_zxdg_importer_v2_import_toplevel(mut w, D_IMPORTER, 210, handle)?
@@ -1482,7 +1482,7 @@ test "xdg-dialog: a toplevel is modal while its one dialog object says so" {
         }?
         peer_turn(mut c, mut poller, mut seen)?
         let (yes, no) = (DesktopEvent.WindowModalChanged { surface: window, modal: true }, DesktopEvent.WindowModalChanged { surface: window, modal: false })
-        assert !c.windows()[0].modal && c.take_desktop_events() == [no.clone(), yes.clone(), no.clone()]
+        assert !c.windows()[0].modal && c.take_desktop_events() == [no.clone(), yes.clone(), no]
         // Another object after the first is gone is fine. It is inert once the toplevel is.
         peer_send(p) { mut w =>
             try {
@@ -1497,7 +1497,7 @@ test "xdg-dialog: a toplevel is modal while its one dialog object says so" {
             }
         }?
         peer_turn(mut c, mut poller, mut seen)?
-        assert still_open(mut p)? && !c.windows()[0].modal && c.take_desktop_events() == [yes.clone()] && c.desktop.dialogs.len() == 1
+        assert still_open(mut p)? && !c.windows()[0].modal && c.take_desktop_events() == [yes] && c.desktop.dialogs.len() == 1
         peer_send(p) { mut w =>
             try {
                 bwl.proto.xdg_dialog_v1.encode_xdg_wm_dialog_v1_get_xdg_dialog(mut w, D_DIALOGS, 203, 23)?
@@ -1666,7 +1666,7 @@ test "m16 sandbox: a client of a security context gets dialogs, gestures and imp
         }?
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut h)? && peer_read(mut q)?
-        let handle = peer_strings(q, 200, bwl.proto.xdg_foreign_v2.ZXDG_EXPORTED_V2_EVT_HANDLE)?[0].clone()
+        let handle = peer_strings(q, 200, bwl.proto.xdg_foreign_v2.ZXDG_EXPORTED_V2_EVT_HANDLE)?[0]
         peer_send(h) { mut w =>
             try {
                 bwl.proto.xdg_foreign_v2.encode_zxdg_importer_v2_import_toplevel(mut w, D_IMPORTER, 300, handle)?
@@ -1949,7 +1949,7 @@ priv fn play_desk(mut c: Compositor, mut rng: std.rand.Rng, world: WorldId) -> u
     }
     if rng.below(8) == 0 {
         let head = OutputHead { enabled: rng.below(3) > 0, current_mode: if rng.below(2) == 0 { .Some(rng.below(3).to_u32()) } else { .None }, scale_x120: [1u32, 120, 7680][rng.below(3)], ..monitor() }
-        let heads: Vec<OutputHead> = [head.clone()]
+        let heads: Vec<OutputHead> = [head]
         if rng.below(2) == 0 { heads.push(OutputHead { id: 2, name: "x$world" }) }
         assert (try c.set_output_heads(world, heads)).is_ok()
     }
@@ -2603,7 +2603,7 @@ test "m16 regression: a window that loses its content or its role is no longer t
         peer_send(a) { mut w => try bwl.proto.xdg_foreign_v2.encode_zxdg_exporter_v2_export_toplevel(mut w, D_EXPORTER, 200, 20) }?
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut a)?
-        let handle = peer_strings(a, 200, bwl.proto.xdg_foreign_v2.ZXDG_EXPORTED_V2_EVT_HANDLE)?[0].clone()
+        let handle = peer_strings(a, 200, bwl.proto.xdg_foreign_v2.ZXDG_EXPORTED_V2_EVT_HANDLE)?[0]
         c.take_desktop_events()
         peer_send(b) { mut w =>
             try {
@@ -2674,7 +2674,7 @@ test "m16 regression: the name of a workspace a client asks for is cut to what a
             assert asked.len() == 1
             let .WorkspacesRequested { actions, .. } = asked[0] else { fail std.NotFound {} }
             let .Create { name: got, .. } = actions[0] else { fail std.NotFound {} }
-            assert got == (if name.len() > MAX_WORKSPACE_TEXT { name[..MAX_WORKSPACE_TEXT - 1].clone() } else { name.clone() })
+            assert got == (if name.len() > MAX_WORKSPACE_TEXT { name[..MAX_WORKSPACE_TEXT - 1].clone() } else { name })
             // The owner can take it as it is.
             c.set_workspaces(HUMAN, [WorkspaceGroup { id: 1, can_create: true }], [Workspace { id: 1, group: .Some(1), name: got.clone() }])?
         }
