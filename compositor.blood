@@ -129,6 +129,7 @@ priv struct WorldOutput {
     name: u32
     color_id: u32 = 1
     parametric_id: u32 = 1
+    powered: bool = true
     desc: OutputDescriptor
 }
 
@@ -166,6 +167,15 @@ priv struct WorldState {
     /// Whether the client that locks did so.
     lock_recovered: bool = false
     shortcuts: KeyboardShortcutsInhibitState = KeyboardShortcutsInhibitState {}
+    /// The touchpad gesture that has begun and not ended.
+    gesture: Option<RunningGesture> = .None
+    /// What the owner said of workspaces.
+    groups: Vec<WorkspaceGroup> = []
+    workspaces: Vec<Workspace> = []
+    /// The outputs as display settings see them, whether the owner described them, and which edition this is.
+    heads: Vec<OutputHead> = []
+    owns_heads: bool = false
+    heads_serial: u32 = 1
 }
 
 /// The oldest live binding carries the client's one outstanding ping.
@@ -325,6 +335,9 @@ priv enum Request {
     SurfaceExt(SurfaceExtRequest)
     SeatExt(SeatExtRequest)
     Security(SecurityRequest)
+    Toplevels(ToplevelRequest)
+    Workspaces(WorkspaceRequest)
+    Outputs(OutputRequest)
 }
 
 /// One request and what it takes out of the receive buffer.
@@ -809,6 +822,8 @@ pub fn Compositor.rehome_client(mut c: Compositor, client: ClientId, target: Wor
     for rec in c.recs.values() {
         if rec.client != client { continue }
         compositor_put_rec(mut c, SurfaceRec { visible, ..rec })
+        // The output it was put on stays behind.
+        c.desktop.window_outputs.remove(rec.surface.raw)
     }
     for rec in c.recs.values() {
         if rec.client != client { continue }
@@ -952,8 +967,11 @@ priv fn Compositor.turn(mut c: Compositor, mut poller: std.sys.Poller, timeout_n
     for surface in std.mem.replace(mut c.frame_queue, []) {
         c.fire_surface_frames(surface)
     }
+    // What the owner changed since goes out with this turn.
+    compositor_refresh_managers(mut c)
     let events = std.mem.replace(mut c.events, [])
-    let stepped = try c.server.step(mut poller, c.until_next_frame(timeout_ns), mut events)
+    let wait = c.until_next_frame(timeout_ns)
+    let stepped = provide { RearmedSocketIo } { try c.server.step(mut poller, wait, mut events) }
     for event in events {
         match event {
             .ClientConnected(client) => {
@@ -977,9 +995,17 @@ priv fn Compositor.turn(mut c: Compositor, mut poller: std.sys.Poller, timeout_n
     c.drain_ready_commits(mut poller, mut out)
     compositor_return_keymaps(mut c)
     compositor_tick_idle(mut c, .None)
+    compositor_refresh_managers(mut c)
     if stepped is .Err(e) {
         fail e
     }
+}
+
+/// Tells taskbars, pagers and display settings what became of the windows, workspaces and outputs they list.
+priv fn compositor_refresh_managers(mut c: Compositor) needs { SocketIo } {
+    compositor_refresh_toplevels(mut c)
+    compositor_refresh_workspaces(mut c)
+    compositor_refresh_outputs(mut c)
 }
 
 /// Disconnects every client, releases everything and removes the sockets.
@@ -1057,6 +1083,7 @@ pub fn Compositor.window_snapshot(c: Compositor, surface: SurfaceId) -> Option<W
         toplevel_description: tags.description.clone(),
         sandbox_engine: sandbox.sandbox_engine.clone(),
         sandbox_app_id: sandbox.app_id.clone(),
+        modal: compositor_is_modal(c, surface),
         parent: toplevel.parent,
         width,
         height,
@@ -1760,6 +1787,9 @@ priv fn decode_request(interface: str, version: u32, opcode: u16, mut r: WireRea
         _ => {
             if decode_surface_ext(interface, version, opcode, mut r, data, fds)? is .Some(q) { return .Some(Request.SurfaceExt(q)) }
             if decode_seat_ext(interface, version, opcode, mut r, data, fds)? is .Some(q) { return .Some(Request.SeatExt(q)) }
+            if decode_toplevels(interface, version, opcode, mut r, data, fds)? is .Some(q) { return .Some(Request.Toplevels(q)) }
+            if decode_workspaces(interface, version, opcode, mut r, data, fds)? is .Some(q) { return .Some(Request.Workspaces(q)) }
+            if decode_outputs(interface, version, opcode, mut r, data, fds)? is .Some(q) { return .Some(Request.Outputs(q)) }
             let found = decode_security(interface, version, opcode, mut r, data, fds)?
             found.map { move q => Request.Security(q) }
         }
@@ -1813,6 +1843,7 @@ priv fn Compositor.handle_message(mut c: Compositor, mut poller: std.sys.Poller,
         .Touch(.Release) => compositor_drop_object(mut c, at)
         .Output(.Release) => {
             c.outputs.retain({ o => o.client != client || o.obj != at.object })
+            compositor_forget_output_object(mut c, at)
             compositor_drop_object(mut c, at)
         }
         .DataManager(q) => c.on_data_manager(at, q)?
@@ -1855,6 +1886,9 @@ priv fn Compositor.handle_message(mut c: Compositor, mut poller: std.sys.Poller,
         .SurfaceExt(q) => compositor_on_surface_ext(mut c, at, q, mut out)?
         .SeatExt(q) => compositor_on_seat_ext(mut c, mut poller, at, q)?
         .Security(q) => compositor_on_security(mut c, mut poller, at, q)?
+        .Toplevels(q) => compositor_on_toplevels(mut c, at, q)?
+        .Workspaces(q) => compositor_on_workspaces(mut c, at, q)?
+        .Outputs(q) => compositor_on_outputs(mut c, at, q)?
     }
 }
 
@@ -2485,10 +2519,13 @@ priv fn compositor_after_commit(mut c: Compositor, surface: SurfaceId, move outc
         // Whatever its role: only windows are refocused below.
         c.lease_leave(surface)
         compositor_put_rec(mut c, SurfaceRec { announced: false, output: 0, ..rec })
+        c.desktop.window_outputs.remove(surface.raw)
+        c.desktop.mappings.remove(surface.raw)
         if rec.announced {
             out.push(.WindowUnmapped { surface, client: rec.client })
             c.refocus(rec)
         }
+        compositor_follow_imports(mut c, surface)
         // They go with the title and the app ID, but the surface may be mapped again.
         if c.desktop.toplevel_tags.remove(surface.raw).is_some() {
             out.push(.WindowTagChanged { surface, tag: .None, description: .None })
@@ -2506,6 +2543,8 @@ priv fn compositor_after_commit(mut c: Compositor, surface: SurfaceId, move outc
 /// Reports a window that got its first content, and gives it its client's focus.
 priv fn Compositor.announce_window(mut c: Compositor, rec: SurfaceRec, mut out: Vec<CompositorEvent>) needs { SocketIo } {
     compositor_put_rec(mut c, SurfaceRec { announced: true, ..rec })
+    let mapping = compositor_take_tag(mut c)
+    c.desktop.mappings.insert(rec.surface.raw, mapping)
     c.drawn.remove(rec.surface.raw)
     if c.surfaces.get_view(rec.surface) is .Some(state) {
         if state.toplevel is .Some(toplevel) {
@@ -2754,10 +2793,36 @@ priv fn Compositor.place_surface(mut c: Compositor, rec: SurfaceRec) -> SurfaceR
 /// was told a scale to draw its first at learns of another.
 priv fn Compositor.place_surfaces(mut c: Compositor, world: WorldId) needs { SocketIo } {
     for rec in c.recs.values() {
-        if c.homes.lookup(rec.client.raw) != .Some(world) { continue }
-        let shown = c.surfaces.get_view(rec.surface) is .Some(state) && state.committed_buffer.is_some() && state.role != .Unassigned
-        let told = compositor_objects_of(c, rec.slot)
-        if shown { c.place_surface(rec) } else if told.fractional != 0 || told.told_scale != 0 { c.send_scale(rec) }
+        if c.homes.lookup(rec.client.raw) == .Some(world) { c.replace_surface(rec) }
+    }
+}
+
+/// Puts a surface where it belongs now, or only tells it the scale there while it shows nothing.
+priv fn Compositor.replace_surface(mut c: Compositor, rec: SurfaceRec) needs { SocketIo } {
+    let shown = c.surfaces.get_view(rec.surface) is .Some(state) && state.committed_buffer.is_some() && state.role != .Unassigned
+    let told = compositor_objects_of(c, rec.slot)
+    if shown {
+        let _ = c.place_surface(rec)
+    } else if told.fractional != 0 || told.told_scale != 0 {
+        c.send_scale(rec)
+    }
+}
+
+/// Puts a window, with its popups and sub-surfaces, on the output `output` of its World. The client is told which output it
+/// entered and left and the scale to draw at, and taskbars learn of it with the next step.
+///
+/// Until this is called a window is on the World's first output, and it is again once the output goes, the window loses its
+/// content, or its client moves to another World. Fails for what is no window, and for an output its World does not have
+/// or keeps for captures.
+pub fn Compositor.set_window_output(mut c: Compositor, surface: SurfaceId, output: u32) needs { SocketIo } fails { CompositorError } {
+    let rec = compositor_toplevel_rec(c, surface)?
+    let .Some(at) = compositor_home(c, rec.client) else { fail .WindowNotFound { surface } }
+    let .Some(i) = c.worlds[at].outputs.find_index({ o => o.desc.id == output && !o.desc.capture_only }) else {
+        fail .InvalidInput { detail: "no output $output for windows" }
+    }
+    c.desktop.window_outputs.insert(surface.raw, c.worlds[at].outputs[i].name)
+    for part in c.recs.values() {
+        if part.client == rec.client && compositor_root_of(c, part.surface) == surface { c.replace_surface(part) }
     }
 }
 
@@ -2994,6 +3059,7 @@ priv fn Compositor.on_decoration(mut c: Compositor, at: Target, q: bwl.proto.xdg
 /// reports the change.
 priv fn compositor_retire_surface(mut c: Compositor, surface: SurfaceId, mut out: Vec<CompositorEvent>) needs { SocketIo, std.sys.Fs, DmabufBackend } {
     let .Some(rec) = c.recs.lookup(surface.raw) else { return }
+    compositor_forget_family(mut c, surface)
     let bereft = rec.role == .Layer && compositor_home(c, rec.client) is .Some(home) && c.unfocus_tree(home, surface, true)
     let callbacks: Vec<u32> = []
     let shown = false
@@ -3024,6 +3090,8 @@ priv fn compositor_retire_surface(mut c: Compositor, surface: SurfaceId, mut out
     c.frame_times.remove(surface.raw)
     c.drawn.remove(surface.raw)
     c.desktop.toplevel_tags.remove(surface.raw)
+    c.desktop.window_outputs.remove(surface.raw)
+    c.desktop.mappings.remove(surface.raw)
     c.drop_dead_grabs()
     c.release_buffers(released)
     compositor_release_points(mut c, surface, points)
@@ -3324,6 +3392,8 @@ priv fn Compositor.on_toplevel(mut c: Compositor, at: Target, q: bwl.proto.xdg_s
             if (try c.surfaces.toplevel_set_parent(surface, above)).is_err() {
                 fail fault(at.object, bwl.proto.xdg_shell.XDG_TOPLEVEL_ERROR_INVALID_PARENT, "invalid parent")
             }
+            // It is no imported window's any more.
+            if compositor_disown(mut c, surface) { compositor_tell(mut c, .ForeignParentChanged { surface, parent: above }) }
         }
         .SetTitle(title) => {
             let changed = match c.surfaces.get_view(surface) {
@@ -4056,6 +4126,10 @@ priv struct DesktopState {
     objects: Map<u64, SurfaceObjects>
     /// By `SurfaceId`. Only toplevels with a tag or a description are here.
     toplevel_tags: Map<u64, ToplevelTags>
+    /// The registry names of the outputs the owner put windows on, by `SurfaceId`. The others are on the first.
+    window_outputs: Map<u64, u32>
+    /// A number for each window with content, by `SurfaceId`, and another each time it gets some.
+    mappings: Map<u64, u64>
     layers: Vec<LayerRec>
     /// What layer surfaces left of each output, by registry name, as last reported.
     usable: Map<u32, Rect>
@@ -4079,13 +4153,21 @@ priv struct DesktopState {
     drags: Vec<DragRec>
     toplevel_drags: Vec<ToplevelDragRec>
     keyboards: Vec<VirtualKeyboardRec>
+    toplevel_managers: Vec<ToplevelManager> = []
+    workspace_managers: Vec<WorkspaceManager> = []
+    output_managers: Vec<OutputManager> = []
+    output_configs: Vec<OutputConfiguration> = []
+    output_powers: Vec<OutputPowerRec> = []
+    exports: Vec<ExportRec> = []
+    imports: Vec<ImportRec> = []
+    dialogs: Vec<DialogRec> = []
 }
 
 priv fn DesktopState.new() -> DesktopState {
     DesktopState {
         contexts: Map.new(), captures: Map.new(), sessions: Map.new(), cursor_sessions: Map.new(),
         events: [], clock_ms: 0, started: false, tokens: ActivationTokenStore {}, token_count: 0, token_objects: [],
-        timelines: [], next_timeline: 1, dead_timelines: [], syncs: Map.new(), objects: Map.new(), toplevel_tags: Map.new(), layers: [], usable: Map.new(),
+        timelines: [], next_timeline: 1, dead_timelines: [], syncs: Map.new(), objects: Map.new(), toplevel_tags: Map.new(), window_outputs: Map.new(), mappings: Map.new(), layers: [], usable: Map.new(),
         orphan_popups: Map.new(), locks: [], lock_surfaces: [], constraints: [], shortcuts: [],
         idle_inhibitors: [], idles: [], xdg_outputs: [], feedback: PresentationFeedbackQueue {}, asked: Map.new(),
         awaited: Map.new(), drags: [], toplevel_drags: [], keyboards: [],
@@ -4135,12 +4217,13 @@ priv fn compositor_output_desc(c: Compositor, client: ClientId, name: u32) -> Op
     .Some(c.worlds[at].outputs[i].desc.clone())
 }
 
-/// The registry name of the output a surface belongs on: the one its layer or lock surface asked for, else the
-/// first.
+/// The registry name of the output a surface belongs on: the one its layer or lock surface asked for or its window was
+/// put on, else the first.
 priv fn compositor_output_for(c: Compositor, rec: SurfaceRec) -> u32 {
     let root = c.recs.lookup(compositor_root_of(c, rec.surface).raw) ?? rec
     if c.desktop.layers.find_index({ l => l.slot == root.slot }) is .Some(i) { return c.desktop.layers[i].output }
     if c.desktop.lock_surfaces.find_index({ l => l.slot == root.slot }) is .Some(i) { return c.desktop.lock_surfaces[i].output }
+    if c.desktop.window_outputs.lookup(root.surface.raw) is .Some(name) && compositor_output_desc(c, root.client, name).is_some() { return name }
     match c.main_output(rec.client) {
         .Some(o) => o.name
         .None => 0
@@ -4199,7 +4282,8 @@ pub fn Compositor.set_window_states(mut c: Compositor, surface: SurfaceId, state
     let rec = compositor_toplevel_rec(c, surface)?
     let before = compositor_objects_of(c, rec.slot)
     c.desktop.objects.insert(rec.slot, SurfaceObjects { states, ..before })
-    if before.states != states { let _ = c.reconfigure(surface) }
+    // Whether it is minimized is nothing a configure could say.
+    if (WindowStates { minimized: states.minimized, ..before.states }) != states { let _ = c.reconfigure(surface) }
 }
 
 /// Gives `surface`, a window, a layer or a lock surface with content, the keyboard focus.
@@ -4839,7 +4923,7 @@ priv fn Compositor.on_lock_surface(mut c: Compositor, at: Target, q: bwl.proto.e
 // Activation.
 
 /// A new token that opens nothing by itself. The key it comes from is the server's secret.
-priv fn Compositor.fresh_token(mut c: Compositor) -> str {
+priv fn compositor_fresh_token(mut c: Compositor) -> str {
     c.desktop.token_count += 1
     let text: Vec<u8> = []
     for half in 0..2u64 {
@@ -4855,7 +4939,7 @@ priv fn Compositor.fresh_token(mut c: Compositor) -> str {
 /// `XDG_ACTIVATION_TOKEN` of a program the owner starts. Empty without such a World.
 pub fn Compositor.mint_activation_token(mut c: Compositor, world: WorldId) -> str {
     if compositor_world_at(c, world) is .None { return "" }
-    let token = c.fresh_token()
+    let token = compositor_fresh_token(mut c)
     let now = c.desktop.clock_ms
     c.desktop.tokens.expire(now)
     if c.desktop.tokens.grants.len() < MAX_TOKENS { c.desktop.tokens.mint(world, token, now, now + TOKEN_LIFE_MS) }
@@ -5302,6 +5386,7 @@ priv fn Compositor.on_toplevel_drag(mut c: Compositor, at: Target, q: bwl.proto.
 priv fn Compositor.leave_world(mut c: Compositor, client: ClientId, at: u64) needs { SocketIo } {
     if !c.config.desktop_protocols { return }
     compositor_leave_seat_ext(mut c, client, at)
+    compositor_part_imports(mut c, client)
     while c.desktop.drags.find_index({ d => d.state.client == client }) is .Some(i) { c.cancel_drag_at(i) }
     for i in 0..c.desktop.drags.len() {
         if c.desktop.drags[i].target is .Some(target) && target.client == client && c.desktop.drags[i].state.phase == .Dragging { c.leave_drag(i) }
@@ -5341,6 +5426,14 @@ priv fn Compositor.forget_desktop_client(mut c: Compositor, client: ClientId) ne
     c.desktop.colors.feedback.retain({ feedback => feedback.of.client != client })
     c.desktop.colors.outputs.retain({ output => output.client != client })
     c.desktop.token_objects.retain({ t => t.of.client != client })
+    c.desktop.toplevel_managers.retain({ m => m.of.client != client })
+    c.desktop.workspace_managers.retain({ m => m.of.client != client })
+    c.desktop.output_managers.retain({ m => m.of.client != client })
+    c.desktop.output_configs.retain({ g => g.of.client != client })
+    c.desktop.output_powers.retain({ p => p.of.client != client })
+    c.desktop.exports.retain({ e => e.of.client != client })
+    c.desktop.imports.retain({ i => i.of.client != client })
+    c.desktop.dialogs.retain({ d => d.of.client != client })
     c.desktop.locks.retain({ l => l.of.client != client })
     compositor_forget_seat_ext(mut c, client)
     compositor_forget_contexts(mut c, client)

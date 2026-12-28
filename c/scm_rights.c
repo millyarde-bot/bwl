@@ -27,6 +27,13 @@ enum {
     BWL_MFD_ALLOW_SEALING = 2,
     BWL_EFD_CLOEXEC = 02000000,
     BWL_EFD_NONBLOCK = 04000,
+    BWL_AF_UNIX = 1,
+    BWL_SOCK_STREAM = 1,
+    BWL_SO_TYPE = 3,
+    BWL_SO_ACCEPTCONN = 30,
+    BWL_SO_DOMAIN = 39,
+    BWL_F_GETFL = 3,
+    BWL_F_SETFL = 4,
     BWL_F_DUPFD_CLOEXEC = 1030,
     BWL_F_ADD_SEALS = 1033,
     BWL_F_SEAL_SEAL = 1,
@@ -121,6 +128,7 @@ extern ssize_t recvmsg(int fd, struct bwl_msghdr *msg, int flags);
 extern int memfd_create(const char *name, unsigned int flags);
 extern int eventfd(unsigned int initval, int flags);
 extern int fcntl(int fd, int cmd, ...);
+extern int getsockopt(int fd, int level, int name, void *value, uint32_t *len);
 extern ssize_t write(int fd, const void *buf, size_t count);
 extern int ftruncate(int fd, int64_t length);
 extern ssize_t pwrite(int fd, const void *buf, size_t count, int64_t offset);
@@ -551,4 +559,29 @@ int32_t bwl_scm_fd_size(int32_t fd, uint64_t *size_out) {
 
 int32_t bwl_scm_eventfd(void) {
     return eventfd(0, BWL_EFD_CLOEXEC | BWL_EFD_NONBLOCK);
+}
+
+/* Whether the socket option `name` of `fd` could be read. A descriptor that is no socket has none. */
+static bool bwl_socket_option(int fd, int name, int *value) {
+    uint32_t len = sizeof(*value);
+    return getsockopt(fd, BWL_SOL_SOCKET, name, value, &len) == 0 && len == sizeof(*value);
+}
+
+int32_t bwl_scm_adopt_listener(int32_t fd) {
+    int domain = 0;
+    int type = 0;
+    int listening = 0;
+    if (!bwl_socket_option(fd, BWL_SO_DOMAIN, &domain) || !bwl_socket_option(fd, BWL_SO_TYPE, &type) ||
+        !bwl_socket_option(fd, BWL_SO_ACCEPTCONN, &listening)) {
+        return -1;
+    }
+    if (domain != BWL_AF_UNIX || type != BWL_SOCK_STREAM || listening == 0) {
+        *__errno_location() = BWL_EINVAL;
+        return -1;
+    }
+    const int flags = fcntl(fd, BWL_F_GETFL);
+    if (flags < 0) {
+        return -1;
+    }
+    return fcntl(fd, BWL_F_SETFL, flags | BWL_O_NONBLOCK) < 0 ? -1 : 0;
 }

@@ -1,0 +1,360 @@
+/// Workspaces: ext-workspace-v1. The owner says with [[Compositor.set_workspaces]] what there is, and each manager is told
+/// the difference to what it knows, as in compositor_toplevels.blood.
+namespace bwl
+
+/// Most requests a client may make before it commits them.
+priv const MAX_WORKSPACE_ACTIONS: u64 = 1024
+
+/// Longest name or ID of a workspace, in bytes.
+priv const MAX_WORKSPACE_TEXT: u64 = 1024
+
+/// An ext_workspace_manager_v1 that was not stopped.
+priv struct WorkspaceManager {
+    of: ObjectRef
+    /// The World its handles are of.
+    world: WorldId
+    groups: Vec<GroupHandle> = []
+    workspaces: Vec<WorkspaceHandle> = []
+    /// Requests that wait for a commit.
+    asked: Vec<WorkspaceAction> = []
+}
+
+/// An ext_workspace_group_handle_v1. Like [[WorkspaceHandle]], its `obj` is `0` once the client destroyed it.
+priv struct GroupHandle {
+    obj: u32
+    id: u32
+    /// The client's wl_outputs it was said to be on.
+    outputs: Vec<u32> = []
+    /// Whether it was said to take new workspaces, once it was said.
+    can_create: Option<bool> = .None
+}
+
+/// An ext_workspace_handle_v1.
+priv struct WorkspaceHandle {
+    obj: u32
+    id: u64
+    told: Option<Workspace> = .None
+}
+
+/// Says which workspaces `world` has, all of them and in the order to list them, and in which groups. Its taskbars learn
+/// what changed with the next step, as one change.
+///
+/// Fails, and changes nothing, for an unknown World, when two groups or workspaces have the same ID, a workspace is in a
+/// group that is not there, or two in one group have the same coordinates or different numbers of them.
+pub fn Compositor.set_workspaces(mut c: Compositor, world: WorldId, groups: Vec<WorkspaceGroup>, workspaces: Vec<Workspace>) fails { CompositorError } {
+    let .Some(at) = compositor_world_at(c, world) else { fail .InvalidInput { detail: "no World ${world.raw}" } }
+    for i in 0..groups.len() {
+        if groups.view_of()[..i].any({ g => g.id == groups[i].id }) { fail .InvalidInput { detail: "group ${groups[i].id} is there twice" } }
+    }
+    for i in 0..workspaces.len() { check_workspace(workspaces[i], workspaces.view_of()[..i], groups)? }
+    c.worlds[at].groups = groups.clone()
+    c.worlds[at].workspaces = workspaces.clone()
+}
+
+/// Refuses a workspace that cannot be told to clients next to `others`.
+priv fn check_workspace(w: Workspace, others: [Workspace], groups: Vec<WorkspaceGroup>) fails { CompositorError } {
+    let texts = [w.name.clone(), w.stable_id.clone() ?? "-"]
+    if texts.any({ t => t.len() > MAX_WORKSPACE_TEXT || t.contains("\0") }) || w.stable_id == .Some("") {
+        fail .InvalidInput { detail: "invalid name or ID of workspace ${w.id}" }
+    }
+    if w.coordinates.len() > 16 { fail .InvalidInput { detail: "workspace ${w.id} has too many coordinates" } }
+    if w.group is .Some(id) && !groups.any({ g => g.id == id }) { fail .InvalidInput { detail: "workspace ${w.id} is in no group there is" } }
+    for other in others {
+        if other.id == w.id || (w.stable_id.is_some() && other.stable_id == w.stable_id) { fail .InvalidInput { detail: "workspace ${w.id} is there twice" } }
+        if w.group.is_none() || other.group != w.group || w.coordinates.is_empty() || other.coordinates.is_empty() { continue }
+        if other.coordinates == w.coordinates || other.coordinates.len() != w.coordinates.len() {
+            fail .InvalidInput { detail: "workspaces ${other.id} and ${w.id} cannot lie in one grid" }
+        }
+    }
+}
+
+priv fn compositor_add_workspace_manager(mut c: Compositor, of: ObjectRef, at: u64) needs { SocketIo } {
+    let m = WorkspaceManager { of, world: c.worlds[at].config.id }
+    // Even one that has nothing to tell says that this was all.
+    if !compositor_update_workspaces(mut c, mut m) { send_workspaces_done(mut c, of) }
+    c.desktop.workspace_managers.push(move m)
+}
+
+priv fn send_workspaces_done(mut c: Compositor, of: ObjectRef) needs { SocketIo } {
+    compositor_emit(mut c, of.client) { mut w => try bwl.proto.ext_workspace_v1.encode_ext_workspace_manager_v1_done(mut w, of.obj) }
+}
+
+/// Tells every manager what changed about the workspaces of its World.
+priv fn compositor_refresh_workspaces(mut c: Compositor) needs { SocketIo } {
+    let managers = std.mem.replace(mut c.desktop.workspace_managers, [])
+    for i in 0..managers.len() { let _ = compositor_update_workspaces(mut c, mut managers[i]) }
+    c.desktop.workspace_managers = move managers
+}
+
+/// Returns whether there was anything to tell.
+priv fn compositor_update_workspaces(mut c: Compositor, mut m: WorkspaceManager) -> bool needs { SocketIo } {
+    let .Some(at) = compositor_home(c, m.of.client) else { return false }
+    if c.worlds[at].suspended { return false }
+    let changed = false
+    if c.worlds[at].config.id != m.world {
+        changed = tell_workspaces(mut c, mut m, [], [])
+        m.world = c.worlds[at].config.id
+        m.asked.clear()
+    }
+    let (groups, workspaces) = (c.worlds[at].groups.clone(), c.worlds[at].workspaces.clone())
+    if tell_workspaces(mut c, mut m, groups, workspaces) { changed = true }
+    if changed { send_workspaces_done(mut c, m.of) }
+    changed
+}
+
+/// Brings the handles of a manager in line. A workspace is in no group when it goes, and a group holds none.
+priv fn tell_workspaces(mut c: Compositor, mut m: WorkspaceManager, groups: Vec<WorkspaceGroup>, workspaces: Vec<Workspace>) -> bool needs { SocketIo } {
+    let changed = false
+    for g in groups { if tell_group(mut c, mut m, g) { changed = true } }
+    for i in 0..m.workspaces.len() {
+        if stays(m.workspaces[i], workspaces) { continue }
+        changed = true
+        let (obj, group) = (m.workspaces[i].obj, group_told(m.workspaces[i]))
+        cross_group(mut c, m, obj, group, false)
+        if obj != 0 { compositor_emit(mut c, m.of.client) { mut w => try bwl.proto.ext_workspace_v1.encode_ext_workspace_handle_v1_removed(mut w, obj) } }
+    }
+    m.workspaces.retain({ h => stays(h, workspaces) })
+    for workspace in workspaces { if tell_workspace(mut c, mut m, workspace) { changed = true } }
+    for g in m.groups {
+        if groups.any({ now => now.id == g.id }) { continue }
+        changed = true
+        if g.obj != 0 { compositor_emit(mut c, m.of.client) { mut w => try bwl.proto.ext_workspace_v1.encode_ext_workspace_group_handle_v1_removed(mut w, g.obj) } }
+    }
+    m.groups.retain({ g => groups.any({ now => now.id == g.id }) })
+    changed
+}
+
+/// Whether the handle still stands for one of `workspaces`. The ID a client was told holds for as long as the handle.
+priv fn stays(h: WorkspaceHandle, workspaces: Vec<Workspace>) -> bool {
+    let .Some(i) = workspaces.find_index({ w => w.id == h.id }) else { return false }
+    let .Some(told) = h.told else { return true }
+    told.stable_id.is_none() || told.stable_id == workspaces[i].stable_id
+}
+
+priv fn group_told(h: WorkspaceHandle) -> Option<u32> {
+    match h.told {
+        .Some(told) => told.group
+        .None => .None
+    }
+}
+
+/// Says that a workspace entered or left a group, if the client has both handles.
+priv fn cross_group(mut c: Compositor, m: WorkspaceManager, workspace: u32, group: Option<u32>, enters: bool) needs { SocketIo } {
+    let .Some(id) = group else { return }
+    let .Some(i) = m.groups.find_index({ g => g.id == id }) else { return }
+    let obj = m.groups[i].obj
+    if obj == 0 || workspace == 0 { return }
+    compositor_emit(mut c, m.of.client) { mut w =>
+        try {
+            if enters {
+                bwl.proto.ext_workspace_v1.encode_ext_workspace_group_handle_v1_workspace_enter(mut w, obj, workspace)?
+            } else {
+                bwl.proto.ext_workspace_v1.encode_ext_workspace_group_handle_v1_workspace_leave(mut w, obj, workspace)?
+            }
+        }
+    }
+}
+
+/// Makes the server's end of a new handle, or returns `0` when the client can have none.
+priv fn add_workspace_object(mut c: Compositor, of: ObjectRef, interface: str) -> u32 {
+    let made = try c.server.alloc_object(of.client, ObjectEntry { interface: interface.clone(), version: compositor_object_version(c, of.client, of.obj), tag: 0 })
+    if made is .Ok(id) { id } else { 0 }
+}
+
+priv fn tell_group(mut c: Compositor, mut m: WorkspaceManager, now: WorkspaceGroup) -> bool needs { SocketIo } {
+    let of = m.of
+    let found = m.groups.find_index({ g => g.id == now.id })
+    let i = found ?? m.groups.len()
+    if found is .None {
+        let id = add_workspace_object(mut c, of, bwl.proto.ext_workspace_v1.EXT_WORKSPACE_GROUP_HANDLE_V1_INTERFACE)
+        if id != 0 { compositor_emit(mut c, of.client) { mut w => try bwl.proto.ext_workspace_v1.encode_ext_workspace_manager_v1_workspace_group(mut w, of.obj, id) } }
+        m.groups.push(GroupHandle { obj: id, id: now.id })
+    }
+    let obj = m.groups[i].obj
+    if obj == 0 { return false }
+    let outputs: Vec<u32> = []
+    if compositor_home(c, of.client) is .Some(at) {
+        let names = [o.name for o in c.worlds[at].outputs if now.outputs.contains(o.desc.id)]
+        for o in c.outputs { if o.client == of.client && names.contains(o.name) { outputs.push(o.obj) } }
+    }
+    let left = [o for o in m.groups[i].outputs if !outputs.contains(o)]
+    let entered = [o for o in outputs if !m.groups[i].outputs.contains(o)]
+    let able = m.groups[i].can_create != .Some(now.can_create)
+    m.groups[i].outputs = move outputs
+    m.groups[i].can_create = .Some(now.can_create)
+    if !able && left.is_empty() && entered.is_empty() { return false }
+    compositor_emit(mut c, of.client) { mut w =>
+        try {
+            if able {
+                let capabilities = if now.can_create { bwl.proto.ext_workspace_v1.EXT_WORKSPACE_GROUP_HANDLE_V1_GROUP_CAPABILITIES_CREATE_WORKSPACE } else { 0 }
+                bwl.proto.ext_workspace_v1.encode_ext_workspace_group_handle_v1_capabilities(mut w, obj, capabilities)?
+            }
+            for o in left { bwl.proto.ext_workspace_v1.encode_ext_workspace_group_handle_v1_output_leave(mut w, obj, o)? }
+            for o in entered { bwl.proto.ext_workspace_v1.encode_ext_workspace_group_handle_v1_output_enter(mut w, obj, o)? }
+        }
+    }
+    true
+}
+
+priv fn workspace_state(w: Workspace) -> u32 {
+    let state: u32 = 0
+    if w.active { state |= bwl.proto.ext_workspace_v1.EXT_WORKSPACE_HANDLE_V1_STATE_ACTIVE }
+    if w.urgent { state |= bwl.proto.ext_workspace_v1.EXT_WORKSPACE_HANDLE_V1_STATE_URGENT }
+    if w.hidden { state |= bwl.proto.ext_workspace_v1.EXT_WORKSPACE_HANDLE_V1_STATE_HIDDEN }
+    state
+}
+
+priv fn workspace_capabilities(w: Workspace) -> u32 {
+    let able: u32 = 0
+    if w.can_activate { able |= bwl.proto.ext_workspace_v1.EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_ACTIVATE }
+    if w.can_deactivate { able |= bwl.proto.ext_workspace_v1.EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_DEACTIVATE }
+    if w.can_remove { able |= bwl.proto.ext_workspace_v1.EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_REMOVE }
+    if w.can_assign { able |= bwl.proto.ext_workspace_v1.EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_ASSIGN }
+    able
+}
+
+priv fn tell_workspace(mut c: Compositor, mut m: WorkspaceManager, now: Workspace) -> bool needs { SocketIo } {
+    let of = m.of
+    let found = m.workspaces.find_index({ h => h.id == now.id })
+    let i = found ?? m.workspaces.len()
+    if found is .None {
+        let id = add_workspace_object(mut c, of, bwl.proto.ext_workspace_v1.EXT_WORKSPACE_HANDLE_V1_INTERFACE)
+        if id != 0 { compositor_emit(mut c, of.client) { mut w => try bwl.proto.ext_workspace_v1.encode_ext_workspace_manager_v1_workspace(mut w, of.obj, id) } }
+        m.workspaces.push(WorkspaceHandle { obj: id, id: now.id })
+    }
+    if m.workspaces[i].told == .Some(now.clone()) { return false }
+    let before = std.mem.replace(mut m.workspaces[i].told, .Some(now.clone()))
+    let obj = m.workspaces[i].obj
+    if obj == 0 { return false }
+    let fresh = before.is_none()
+    let old = move before ?? Workspace { id: now.id, name: "" }
+    compositor_emit(mut c, of.client) { mut w =>
+        try {
+            if now.stable_id is .Some(id) && old.stable_id.is_none() { bwl.proto.ext_workspace_v1.encode_ext_workspace_handle_v1_id(mut w, obj, id)? }
+            if fresh || old.name != now.name { bwl.proto.ext_workspace_v1.encode_ext_workspace_handle_v1_name(mut w, obj, now.name)? }
+            if old.coordinates != now.coordinates {
+                let place: Vec<u8> = []
+                for along in now.coordinates { place.push_u32_le(along) }
+                bwl.proto.ext_workspace_v1.encode_ext_workspace_handle_v1_coordinates(mut w, obj, place)?
+            }
+            if fresh || workspace_state(old) != workspace_state(now) { bwl.proto.ext_workspace_v1.encode_ext_workspace_handle_v1_state(mut w, obj, workspace_state(now))? }
+            if fresh || workspace_capabilities(old) != workspace_capabilities(now) {
+                bwl.proto.ext_workspace_v1.encode_ext_workspace_handle_v1_capabilities(mut w, obj, workspace_capabilities(now))?
+            }
+        }
+    }
+    if old.group != now.group {
+        cross_group(mut c, m, obj, old.group, false)
+        cross_group(mut c, m, obj, now.group, true)
+    }
+    true
+}
+
+/// A decoded request of ext-workspace-v1.
+priv enum WorkspaceRequest {
+    Manager(bwl.proto.ext_workspace_v1.ExtWorkspaceManagerV1Request)
+    Group(bwl.proto.ext_workspace_v1.ExtWorkspaceGroupHandleV1Request)
+    Handle(bwl.proto.ext_workspace_v1.ExtWorkspaceHandleV1Request)
+}
+
+priv fn decode_workspaces(interface: str, version: u32, opcode: u16, mut r: WireReader, data: [u8], fds: [i32]) -> Option<WorkspaceRequest> fails { WireError, RequestTooNew } {
+    match interface {
+        "ext_workspace_manager_v1" => {
+            check_since(version, bwl.proto.ext_workspace_v1.ext_workspace_manager_v1_request_since(opcode))?
+            let found = bwl.proto.ext_workspace_v1.decode_ext_workspace_manager_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => WorkspaceRequest.Manager(q) }
+        }
+        "ext_workspace_group_handle_v1" => {
+            check_since(version, bwl.proto.ext_workspace_v1.ext_workspace_group_handle_v1_request_since(opcode))?
+            let found = bwl.proto.ext_workspace_v1.decode_ext_workspace_group_handle_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => WorkspaceRequest.Group(q) }
+        }
+        "ext_workspace_handle_v1" => {
+            check_since(version, bwl.proto.ext_workspace_v1.ext_workspace_handle_v1_request_since(opcode))?
+            let found = bwl.proto.ext_workspace_v1.decode_ext_workspace_handle_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => WorkspaceRequest.Handle(q) }
+        }
+        _ => .None
+    }
+}
+
+priv fn compositor_on_workspaces(mut c: Compositor, at: Target, request: WorkspaceRequest) needs { SocketIo } fails { Fault } {
+    match request {
+        .Manager(.Stop) => {
+            compositor_emit(mut c, at.client) { mut w => try bwl.proto.ext_workspace_v1.encode_ext_workspace_manager_v1_finished(mut w, at.object) }
+            c.desktop.workspace_managers.retain({ m => !is_target(m.of, at) })
+            compositor_drop_object(mut c, at)
+        }
+        .Manager(.Commit) => {
+            let .Some(i) = c.desktop.workspace_managers.find_index({ m => is_target(m.of, at) }) else { return }
+            let asked = std.mem.replace(mut c.desktop.workspace_managers[i].asked, [])
+            let world = c.desktop.workspace_managers[i].world
+            let .Some(home) = compositor_world_at(c, world) else { return }
+            let actions = [a.clone() for a in asked if is_offered(c.worlds[home], a)]
+            if !actions.is_empty() { compositor_tell(mut c, .WorkspacesRequested { world, client: at.client, actions: move actions }) }
+        }
+        .Group(.Destroy) => {
+            for m in mut c.desktop.workspace_managers {
+                if m.of.client != at.client { continue }
+                for g in mut m.groups { if g.obj == at.object { g.obj = 0 } }
+            }
+            compositor_drop_object(mut c, at)
+        }
+        .Group(.CreateWorkspace { workspace }) => {
+            for k in 0..c.desktop.workspace_managers.len() {
+                if c.desktop.workspace_managers[k].of.client != at.client { continue }
+                let .Some(i) = c.desktop.workspace_managers[k].groups.find_index({ g => g.obj == at.object }) else { continue }
+                let group = c.desktop.workspace_managers[k].groups[i].id
+                ask_workspace(mut c.desktop.workspace_managers[k], .Create { group, name: workspace.clone() })?
+            }
+        }
+        .Handle(.Destroy) => {
+            for m in mut c.desktop.workspace_managers {
+                if m.of.client != at.client { continue }
+                for h in mut m.workspaces { if h.obj == at.object { h.obj = 0 } }
+            }
+            compositor_drop_object(mut c, at)
+        }
+        .Handle(q) => {
+            if q is .Assign { workspace_group } {
+                compositor_tag_of(c, at.client, workspace_group, bwl.proto.ext_workspace_v1.EXT_WORKSPACE_GROUP_HANDLE_V1_INTERFACE)?
+            }
+            for k in 0..c.desktop.workspace_managers.len() {
+                if c.desktop.workspace_managers[k].of.client != at.client { continue }
+                let .Some(i) = c.desktop.workspace_managers[k].workspaces.find_index({ h => h.obj == at.object }) else { continue }
+                let action = workspace_action(c.desktop.workspace_managers[k], c.desktop.workspace_managers[k].workspaces[i].id, q)
+                if move action is .Some(asked) { ask_workspace(mut c.desktop.workspace_managers[k], asked.clone())? }
+            }
+        }
+    }
+}
+
+/// What a request to the handle of `workspace` asks for, or nothing if it names a group that is gone.
+priv fn workspace_action(m: WorkspaceManager, workspace: u64, q: bwl.proto.ext_workspace_v1.ExtWorkspaceHandleV1Request) -> Option<WorkspaceAction> {
+    match q {
+        .Activate => .Some(.Activate { workspace })
+        .Deactivate => .Some(.Deactivate { workspace })
+        .Remove => .Some(.Remove { workspace })
+        .Assign { workspace_group } => {
+            let .Some(i) = m.groups.find_index({ g => g.obj == workspace_group }) else { return .None }
+            .Some(.Assign { workspace, group: m.groups[i].id })
+        }
+        .Destroy => .None
+    }
+}
+
+priv fn ask_workspace(mut m: WorkspaceManager, move action: WorkspaceAction) fails { Fault } {
+    if m.asked.len() >= MAX_WORKSPACE_ACTIONS { fail no_memory("too many workspace requests without a commit") }
+    m.asked.push(move action)
+}
+
+/// Whether the workspace or group is still there and said to allow this. Anything else is ignored, as the protocol has it.
+priv fn is_offered(w: WorldState, action: WorkspaceAction) -> bool {
+    match action {
+        .Activate { workspace: id } => w.workspaces.any({ s => s.id == id && s.can_activate })
+        .Deactivate { workspace: id } => w.workspaces.any({ s => s.id == id && s.can_deactivate })
+        .Remove { workspace: id } => w.workspaces.any({ s => s.id == id && s.can_remove })
+        .Assign { workspace: id, group } => w.workspaces.any({ s => s.id == id && s.can_assign }) && w.groups.any({ g => g.id == group })
+        .Create { group, .. } => w.groups.any({ g => g.id == group && g.can_create })
+    }
+}

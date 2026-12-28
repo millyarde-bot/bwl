@@ -32,6 +32,14 @@ priv enum SeatExtRequest {
     RelativePointer(bwl.proto.relative_pointer_v1.ZwpRelativePointerV1Request)
     VirtualKeyboardManager(bwl.proto.virtual_keyboard_v1.ZwpVirtualKeyboardManagerV1Request)
     VirtualKeyboard(bwl.proto.virtual_keyboard_v1.ZwpVirtualKeyboardV1Request)
+    WlrControlManager(bwl.proto.wlr_data_control_v1.ZwlrDataControlManagerV1Request)
+    WlrControlDevice(bwl.proto.wlr_data_control_v1.ZwlrDataControlDeviceV1Request)
+    WlrControlSource(bwl.proto.wlr_data_control_v1.ZwlrDataControlSourceV1Request)
+    WlrControlOffer(bwl.proto.wlr_data_control_v1.ZwlrDataControlOfferV1Request)
+    Gestures(bwl.proto.pointer_gestures_v1.ZwpPointerGesturesV1Request)
+    SwipeGesture(bwl.proto.pointer_gestures_v1.ZwpPointerGestureSwipeV1Request)
+    PinchGesture(bwl.proto.pointer_gestures_v1.ZwpPointerGesturePinchV1Request)
+    HoldGesture(bwl.proto.pointer_gestures_v1.ZwpPointerGestureHoldV1Request)
 }
 
 priv fn decode_seat_ext(interface: str, version: u32, opcode: u16, mut r: WireReader, data: [u8], fds: [i32]) -> Option<SeatExtRequest> fails { WireError, RequestTooNew } {
@@ -161,6 +169,46 @@ priv fn decode_seat_ext(interface: str, version: u32, opcode: u16, mut r: WireRe
             let found = bwl.proto.virtual_keyboard_v1.decode_zwp_virtual_keyboard_v1_request(opcode, mut r, data, fds)?
             found.map { move q => SeatExtRequest.VirtualKeyboard(q) }
         }
+        "zwlr_data_control_manager_v1" => {
+            check_since(version, bwl.proto.wlr_data_control_v1.zwlr_data_control_manager_v1_request_since(opcode))?
+            let found = bwl.proto.wlr_data_control_v1.decode_zwlr_data_control_manager_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SeatExtRequest.WlrControlManager(q) }
+        }
+        "zwlr_data_control_device_v1" => {
+            check_since(version, bwl.proto.wlr_data_control_v1.zwlr_data_control_device_v1_request_since(opcode))?
+            let found = bwl.proto.wlr_data_control_v1.decode_zwlr_data_control_device_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SeatExtRequest.WlrControlDevice(q) }
+        }
+        "zwlr_data_control_source_v1" => {
+            check_since(version, bwl.proto.wlr_data_control_v1.zwlr_data_control_source_v1_request_since(opcode))?
+            let found = bwl.proto.wlr_data_control_v1.decode_zwlr_data_control_source_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SeatExtRequest.WlrControlSource(q) }
+        }
+        "zwlr_data_control_offer_v1" => {
+            check_since(version, bwl.proto.wlr_data_control_v1.zwlr_data_control_offer_v1_request_since(opcode))?
+            let found = bwl.proto.wlr_data_control_v1.decode_zwlr_data_control_offer_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SeatExtRequest.WlrControlOffer(q) }
+        }
+        "zwp_pointer_gestures_v1" => {
+            check_since(version, bwl.proto.pointer_gestures_v1.zwp_pointer_gestures_v1_request_since(opcode))?
+            let found = bwl.proto.pointer_gestures_v1.decode_zwp_pointer_gestures_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SeatExtRequest.Gestures(q) }
+        }
+        "zwp_pointer_gesture_swipe_v1" => {
+            check_since(version, bwl.proto.pointer_gestures_v1.zwp_pointer_gesture_swipe_v1_request_since(opcode))?
+            let found = bwl.proto.pointer_gestures_v1.decode_zwp_pointer_gesture_swipe_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SeatExtRequest.SwipeGesture(q) }
+        }
+        "zwp_pointer_gesture_pinch_v1" => {
+            check_since(version, bwl.proto.pointer_gestures_v1.zwp_pointer_gesture_pinch_v1_request_since(opcode))?
+            let found = bwl.proto.pointer_gestures_v1.decode_zwp_pointer_gesture_pinch_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SeatExtRequest.PinchGesture(q) }
+        }
+        "zwp_pointer_gesture_hold_v1" => {
+            check_since(version, bwl.proto.pointer_gestures_v1.zwp_pointer_gesture_hold_v1_request_since(opcode))?
+            let found = bwl.proto.pointer_gestures_v1.decode_zwp_pointer_gesture_hold_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SeatExtRequest.HoldGesture(q) }
+        }
         _ => .None
     }
 }
@@ -175,8 +223,19 @@ priv fn compositor_on_seat_ext(mut c: Compositor, mut poller: std.sys.Poller, at
         .ControlManager(q) => compositor_on_control_manager(mut c, at, q)?
         .ControlDevice(q) => compositor_on_control_device(mut c, at, q)?
         .ControlSource(q) => compositor_on_control_source(mut c, at, q)?
-        .ControlOffer(.Receive { mime_type, fd }) | .PrimaryOffer(.Receive { mime_type, fd }) => compositor_paste(mut c, mut poller, at, mime_type, fd)
-        .ControlOffer(.Destroy) | .PrimaryOffer(.Destroy) => compositor_drop_object(mut c, at)
+        // wlr-data-control is what ext-data-control was before it had that name, request for request.
+        .WlrControlManager(.Destroy) => compositor_on_control_manager(mut c, at, .Destroy)?
+        .WlrControlManager(.CreateDataSource { id }) => compositor_on_control_manager(mut c, at, .CreateDataSource { id })?
+        .WlrControlManager(.GetDataDevice { id, seat }) => compositor_on_control_manager(mut c, at, .GetDataDevice { id, seat })?
+        .WlrControlDevice(.Destroy) => compositor_on_control_device(mut c, at, .Destroy)?
+        .WlrControlDevice(.SetSelection { source }) => compositor_on_control_device(mut c, at, .SetSelection { source })?
+        .WlrControlDevice(.SetPrimarySelection { source }) => compositor_on_control_device(mut c, at, .SetPrimarySelection { source })?
+        .WlrControlSource(.Offer { mime_type }) => compositor_on_control_source(mut c, at, .Offer { mime_type: mime_type.clone() })?
+        .WlrControlSource(.Destroy) => compositor_on_control_source(mut c, at, .Destroy)?
+        .ControlOffer(.Receive { mime_type, fd }) | .PrimaryOffer(.Receive { mime_type, fd }) | .WlrControlOffer(.Receive { mime_type, fd }) =>
+            compositor_paste(mut c, mut poller, at, mime_type, fd)
+        .ControlOffer(.Destroy) | .PrimaryOffer(.Destroy) | .WlrControlOffer(.Destroy) => compositor_drop_object(mut c, at)
+        .Gestures(q) => compositor_on_gestures(mut c, at, q)?
         .IdleNotifier(q) => compositor_on_idle_notifier(mut c, at, q)?
         .IdleNotification(.Destroy) => {
             c.desktop.idles.retain({ i => !is_target(i.of, at) })
@@ -196,7 +255,7 @@ priv fn compositor_on_seat_ext(mut c: Compositor, mut poller: std.sys.Poller, at
         .PrimaryDevice(q) => compositor_on_primary_device(mut c, at, q)?
         .PrimarySource(q) => compositor_on_primary_source(mut c, at, q)
         .RelativeManager(q) => compositor_on_relative_manager(mut c, at, q)?
-        .RelativePointer(.Destroy) => {
+        .RelativePointer(.Destroy) | .SwipeGesture(.Destroy) | .PinchGesture(.Destroy) | .HoldGesture(.Destroy) => {
             seat_ext_detach(mut c.desktop.seat_ext, at)
             compositor_drop_object(mut c, at)
         }
@@ -210,7 +269,11 @@ priv fn compositor_on_seat_ext(mut c: Compositor, mut poller: std.sys.Poller, at
 priv enum SeatExtKind {
     RelativePointer
     PrimaryDevice
+    /// Of ext-data-control or wlr-data-control: the object's interface tells.
     ControlDevice
+    Swipe
+    Pinch
+    Hold
 }
 
 /// The live objects of every [[SeatExtKind]], in the order they came.
@@ -641,6 +704,7 @@ priv struct VirtualKeyboardRec {
 priv fn compositor_settle(mut c: Compositor, at: u64) needs { SocketIo } {
     if !c.config.desktop_protocols { return }
     c.settle_constraints(at)
+    c.settle_gesture(at)
     c.settle_shortcuts(at)
     compositor_settle_selections(mut c, at)
 }
@@ -1182,6 +1246,134 @@ priv fn Compositor.return_keymap(mut c: Compositor, i: u64) needs { SocketIo, Sc
     compositor_with_seat(mut c, client) { mut seat, mut out => seat.repeat_modifiers(client.raw, mut out) }
 }
 
+// Touchpad gestures.
+
+/// A gesture between its begin and its end.
+priv struct RunningGesture {
+    kind: SeatExtKind
+    client: ClientId
+    /// The surface that had the pointer when it began.
+    surface: u64
+    /// The objects that were told of the begin. Others hear nothing of it.
+    objects: Vec<u32>
+}
+
+priv fn compositor_on_gestures(mut c: Compositor, at: Target, q: bwl.proto.pointer_gestures_v1.ZwpPointerGesturesV1Request) fails { Fault } {
+    let (id, pointer, kind, interface): (u32, u32, SeatExtKind, str) = match q {
+        .Release => {
+            compositor_drop_object(mut c, at)
+            return
+        }
+        .GetSwipeGesture { id, pointer } => (id, pointer, .Swipe, bwl.proto.pointer_gestures_v1.ZWP_POINTER_GESTURE_SWIPE_V1_INTERFACE.clone())
+        .GetPinchGesture { id, pointer } => (id, pointer, .Pinch, bwl.proto.pointer_gestures_v1.ZWP_POINTER_GESTURE_PINCH_V1_INTERFACE.clone())
+        .GetHoldGesture { id, pointer } => (id, pointer, .Hold, bwl.proto.pointer_gestures_v1.ZWP_POINTER_GESTURE_HOLD_V1_INTERFACE.clone())
+    }
+    compositor_tag_of(c, at.client, pointer, bwl.proto.wayland.WL_POINTER_INTERFACE)?
+    compositor_add_object(mut c, at.client, id, interface, at.version, 0)?
+    seat_ext_attach(mut c.desktop.seat_ext, kind, ref_of(at, id))
+}
+
+/// Passes a touchpad gesture on to the client of `surface`, for the surface of it the pointer is over: move the pointer
+/// there first. Returns whether anyone listens, so that the owner can make something of the gesture itself if not.
+///
+/// A begin ends the gesture that ran before, as cancelled. So does the pointer when it leaves the surface, and what comes
+/// after of that gesture goes nowhere.
+pub fn Compositor.inject_pointer_gesture(mut c: Compositor, surface: SurfaceId, time_ms: u32, gesture: PointerGesture) -> bool
+    needs { SocketIo } fails { CompositorError } {
+    let (raw, _) = compositor_input_target(c, surface)?
+    let client = ClientId { raw }
+    let .Some(at) = compositor_home(c, client) else { return false }
+    let world = c.worlds[at].config.id
+    compositor_note_activity(mut c, raw)
+    if c.desktop.drags.any({ d => d.world == world && d.state.phase == .Dragging }) { return false }
+    match gesture {
+        .SwipeBegin { fingers } => c.begin_gesture(at, client, .Swipe, time_ms, fingers)
+        .PinchBegin { fingers } => c.begin_gesture(at, client, .Pinch, time_ms, fingers)
+        .HoldBegin { fingers } => c.begin_gesture(at, client, .Hold, time_ms, fingers)
+        .SwipeUpdate { dx, dy } => {
+            let objects = c.gesture_objects(at, client, .Swipe)
+            compositor_emit(mut c, client) { mut w =>
+                try { for o in objects { bwl.proto.pointer_gestures_v1.encode_zwp_pointer_gesture_swipe_v1_update(mut w, o, time_ms, dx, dy)? } }
+            }
+            !objects.is_empty()
+        }
+        .PinchUpdate { dx, dy, scale, rotation } => {
+            let objects = c.gesture_objects(at, client, .Pinch)
+            compositor_emit(mut c, client) { mut w =>
+                try { for o in objects { bwl.proto.pointer_gestures_v1.encode_zwp_pointer_gesture_pinch_v1_update(mut w, o, time_ms, dx, dy, scale, rotation)? } }
+            }
+            !objects.is_empty()
+        }
+        .SwipeEnd { cancelled } => c.finish_gesture(at, client, .Swipe, time_ms, cancelled)
+        .PinchEnd { cancelled } => c.finish_gesture(at, client, .Pinch, time_ms, cancelled)
+        .HoldEnd { cancelled } => c.finish_gesture(at, client, .Hold, time_ms, cancelled)
+    }
+}
+
+priv fn Compositor.begin_gesture(mut c: Compositor, at: u64, client: ClientId, kind: SeatExtKind, time_ms: u32, fingers: u32) -> bool needs { SocketIo } {
+    compositor_end_gesture(mut c, at, time_ms, true)
+    let .Some(i) = c.worlds[at].seat.pointer_focus.find_index({ f => f.client_id == client.raw }) else { return false }
+    let (surface, surface_obj) = (c.worlds[at].seat.pointer_focus[i].surface_id, c.worlds[at].seat.pointer_focus[i].surface_obj)
+    let objects = [o.obj for o in seat_ext_of(c.desktop.seat_ext, kind, .Some(client))]
+    if objects.is_empty() { return false }
+    let serial = compositor_next_serial(mut c, client)
+    compositor_emit(mut c, client) { mut w =>
+        try {
+            for o in objects {
+                match kind {
+                    .Swipe => bwl.proto.pointer_gestures_v1.encode_zwp_pointer_gesture_swipe_v1_begin(mut w, o, serial, time_ms, surface_obj, fingers)?
+                    .Pinch => bwl.proto.pointer_gestures_v1.encode_zwp_pointer_gesture_pinch_v1_begin(mut w, o, serial, time_ms, surface_obj, fingers)?
+                    _ => bwl.proto.pointer_gestures_v1.encode_zwp_pointer_gesture_hold_v1_begin(mut w, o, serial, time_ms, surface_obj, fingers)?
+                }
+            }
+        }
+    }
+    c.worlds[at].gesture = .Some(RunningGesture { kind, client, surface, objects: move objects })
+    true
+}
+
+/// The objects of `client` that follow the running gesture, if it is one of `kind`.
+priv fn Compositor.gesture_objects(c: Compositor, at: u64, client: ClientId, kind: SeatExtKind) -> Vec<u32> {
+    let .Some(g) = c.worlds[at].gesture else { return [] }
+    if g.client != client || g.kind != kind { return [] }
+    [o.obj for o in seat_ext_of(c.desktop.seat_ext, kind, .Some(client)) if g.objects.contains(o.obj)]
+}
+
+priv fn Compositor.finish_gesture(mut c: Compositor, at: u64, client: ClientId, kind: SeatExtKind, time_ms: u32, cancelled: bool) -> bool needs { SocketIo } {
+    let heard = !c.gesture_objects(at, client, kind).is_empty()
+    if c.worlds[at].gesture is .Some(g) && g.client == client && g.kind == kind { compositor_end_gesture(mut c, at, time_ms, cancelled) }
+    heard
+}
+
+/// Ends the gesture that runs in the World at `at`, if one does.
+priv fn compositor_end_gesture(mut c: Compositor, at: u64, time_ms: u32, cancelled: bool) needs { SocketIo } {
+    let .Some(g) = std.mem.replace(mut c.worlds[at].gesture, .None) else { return }
+    let live = [o.obj for o in seat_ext_of(c.desktop.seat_ext, g.kind, .Some(g.client)) if g.objects.contains(o.obj)]
+    if live.is_empty() { return }
+    let serial = compositor_next_serial(mut c, g.client)
+    let flag: i32 = if cancelled { 1 } else { 0 }
+    compositor_emit(mut c, g.client) { mut w =>
+        try {
+            for o in live {
+                match g.kind {
+                    .Swipe => bwl.proto.pointer_gestures_v1.encode_zwp_pointer_gesture_swipe_v1_end(mut w, o, serial, time_ms, flag)?
+                    .Pinch => bwl.proto.pointer_gestures_v1.encode_zwp_pointer_gesture_pinch_v1_end(mut w, o, serial, time_ms, flag)?
+                    _ => bwl.proto.pointer_gestures_v1.encode_zwp_pointer_gesture_hold_v1_end(mut w, o, serial, time_ms, flag)?
+                }
+            }
+        }
+    }
+}
+
+/// Cancels a gesture whose surface lost the pointer. A frozen client learns of it later.
+priv fn Compositor.settle_gesture(mut c: Compositor, at: u64) needs { SocketIo } {
+    let .Some(g) = c.worlds[at].gesture else { return }
+    if c.worlds[at].suspended { return }
+    let (client, surface) = (g.client, g.surface)
+    if c.worlds[at].seat.pointer_focus.any({ f => f.client_id == client.raw && f.surface_id == surface }) { return }
+    compositor_end_gesture(mut c, at, c.now_ms, true)
+}
+
 // Selections: the primary one, and data control for both.
 
 /// What an offer to a selection's or data control's device is made with.
@@ -1209,6 +1401,7 @@ priv fn compositor_ask_source(mut c: Compositor, source: SelectionSource, mime: 
             match kind {
                 "zwp_primary_selection_source_v1" => bwl.proto.primary_selection_v1.encode_zwp_primary_selection_source_v1_send(mut w, obj, mime, fd)?
                 "ext_data_control_source_v1" => bwl.proto.ext_data_control_v1.encode_ext_data_control_source_v1_send(mut w, obj, mime, fd)?
+                "zwlr_data_control_source_v1" => bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_source_v1_send(mut w, obj, mime, fd)?
                 _ => bwl.proto.wayland.encode_wl_data_source_send(mut w, obj, mime, fd)?
             }
         }
@@ -1222,6 +1415,7 @@ priv fn compositor_cancel_source(mut c: Compositor, client: ClientId, obj: u32) 
             match kind {
                 "zwp_primary_selection_source_v1" => bwl.proto.primary_selection_v1.encode_zwp_primary_selection_source_v1_cancelled(mut w, obj)?
                 "ext_data_control_source_v1" => bwl.proto.ext_data_control_v1.encode_ext_data_control_source_v1_cancelled(mut w, obj)?
+                "zwlr_data_control_source_v1" => bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_source_v1_cancelled(mut w, obj)?
                 _ => bwl.proto.wayland.encode_wl_data_source_cancelled(mut w, obj)?
             }
         }
@@ -1257,22 +1451,46 @@ pub fn Compositor.world_primary_mimes(c: Compositor, world: WorldId) -> Vec<str>
     }
 }
 
+/// The interfaces that go with an object of data control: those of the wlr protocol, or of the ext one.
+priv fn control_interfaces(c: Compositor, client: ClientId, obj: u32) -> ControlInterfaces {
+    if compositor_interface_of(c, client, obj).starts_with("zwlr_") {
+        return ControlInterfaces {
+            wlr: true, source: bwl.proto.wlr_data_control_v1.ZWLR_DATA_CONTROL_SOURCE_V1_INTERFACE.clone(),
+            device: bwl.proto.wlr_data_control_v1.ZWLR_DATA_CONTROL_DEVICE_V1_INTERFACE.clone(),
+            offer: bwl.proto.wlr_data_control_v1.ZWLR_DATA_CONTROL_OFFER_V1_INTERFACE.clone(),
+        }
+    }
+    ControlInterfaces {
+        wlr: false, source: bwl.proto.ext_data_control_v1.EXT_DATA_CONTROL_SOURCE_V1_INTERFACE.clone(),
+        device: bwl.proto.ext_data_control_v1.EXT_DATA_CONTROL_DEVICE_V1_INTERFACE.clone(),
+        offer: bwl.proto.ext_data_control_v1.EXT_DATA_CONTROL_OFFER_V1_INTERFACE.clone(),
+    }
+}
+
+priv struct ControlInterfaces {
+    wlr: bool
+    source: str
+    device: str
+    offer: str
+}
+
 priv fn compositor_send_selection(mut c: Compositor, to: ObjectRef, kind: OfferKind, mimes: Vec<str>, tag: u64) needs { SocketIo } {
     let offer: Option<u32> = .None
     let primary = kind == .Primary
+    let names = control_interfaces(c, to.client, to.obj)
+    // Version 1 of the wlr protocol knows the clipboard only.
+    if names.wlr && kind == .ControlPrimary && compositor_object_version(c, to.client, to.obj) < 2 { return }
     if !mimes.is_empty() {
-        let interface = if primary {
-            bwl.proto.primary_selection_v1.ZWP_PRIMARY_SELECTION_OFFER_V1_INTERFACE
-        } else {
-            bwl.proto.ext_data_control_v1.EXT_DATA_CONTROL_OFFER_V1_INTERFACE
-        }
-        let made = try c.server.alloc_object(to.client, ObjectEntry { interface: interface.clone(), version: compositor_object_version(c, to.client, to.obj), tag })
+        let interface = if primary { bwl.proto.primary_selection_v1.ZWP_PRIMARY_SELECTION_OFFER_V1_INTERFACE.clone() } else { names.offer.clone() }
+        let made = try c.server.alloc_object(to.client, ObjectEntry { interface: move interface, version: compositor_object_version(c, to.client, to.obj), tag })
         let .Ok(id) = made else { return }
         offer = .Some(id)
         compositor_emit(mut c, to.client) { mut w =>
             try {
                 if primary {
                     bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_data_offer(mut w, to.obj, id)?
+                } else if names.wlr {
+                    bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_device_v1_data_offer(mut w, to.obj, id)?
                 } else {
                     bwl.proto.ext_data_control_v1.encode_ext_data_control_device_v1_data_offer(mut w, to.obj, id)?
                 }
@@ -1283,6 +1501,8 @@ priv fn compositor_send_selection(mut c: Compositor, to: ObjectRef, kind: OfferK
                 try {
                     if primary {
                         bwl.proto.primary_selection_v1.encode_zwp_primary_selection_offer_v1_offer(mut w, id, mime)?
+                    } else if names.wlr {
+                        bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_offer_v1_offer(mut w, id, mime)?
                     } else {
                         bwl.proto.ext_data_control_v1.encode_ext_data_control_offer_v1_offer(mut w, id, mime)?
                     }
@@ -1294,6 +1514,8 @@ priv fn compositor_send_selection(mut c: Compositor, to: ObjectRef, kind: OfferK
         try {
             match kind {
                 .Primary => bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_selection(mut w, to.obj, offer)?
+                .Control if names.wlr => bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_device_v1_selection(mut w, to.obj, offer)?
+                .ControlPrimary if names.wlr => bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_device_v1_primary_selection(mut w, to.obj, offer)?
                 .Control => bwl.proto.ext_data_control_v1.encode_ext_data_control_device_v1_selection(mut w, to.obj, offer)?
                 .ControlPrimary => bwl.proto.ext_data_control_v1.encode_ext_data_control_device_v1_primary_selection(mut w, to.obj, offer)?
             }
@@ -1426,10 +1648,11 @@ priv fn compositor_on_control_manager(mut c: Compositor, at: Target, q: bwl.prot
     needs { SocketIo } fails { Fault } {
     match q {
         .Destroy => compositor_drop_object(mut c, at)
-        .CreateDataSource { id } => c.add_source(at, id, bwl.proto.ext_data_control_v1.EXT_DATA_CONTROL_SOURCE_V1_INTERFACE)?
+        .CreateDataSource { id } => c.add_source(at, id, control_interfaces(c, at.client, at.object).source)?
         .GetDataDevice { id, seat } => {
             compositor_tag_of(c, at.client, seat, bwl.proto.wayland.WL_SEAT_INTERFACE)?
-            compositor_add_object(mut c, at.client, id, bwl.proto.ext_data_control_v1.EXT_DATA_CONTROL_DEVICE_V1_INTERFACE, at.version, 0)?
+            let names = control_interfaces(c, at.client, at.object)
+            compositor_add_object(mut c, at.client, id, names.device, at.version, 0)?
             seat_ext_attach(mut c.desktop.seat_ext, .ControlDevice, ref_of(at, id))
             compositor_introduce_selections(mut c, ref_of(at, id))
         }
@@ -1454,11 +1677,12 @@ priv fn compositor_on_control_device(mut c: Compositor, at: Target, q: bwl.proto
         .SetSelection { source } => (source, false)
         .SetPrimarySelection { source } => (source, true)
     }
-    let interface = bwl.proto.ext_data_control_v1.EXT_DATA_CONTROL_SOURCE_V1_INTERFACE
+    let interface = control_interfaces(c, at.client, at.object).source
     let source: Option<SelectionSource> = .None
     if named is .Some(id) {
         let tag = compositor_tag_of(c, at.client, id, interface)?
         if c.sources.get_view(tag) is .Some(rec) && rec.used {
+            // The errors have the same numbers in the wlr protocol.
             fail fault(at.object, bwl.proto.ext_data_control_v1.EXT_DATA_CONTROL_DEVICE_V1_ERROR_USED_SOURCE, "the source was used")
         }
         source = .Some(c.source_arg(at.client, id, interface)?)
@@ -1504,6 +1728,7 @@ priv fn compositor_leave_seat_ext(mut c: Compositor, client: ClientId, at: u64) 
     for i in 0..c.desktop.shortcuts.len() {
         if c.desktop.shortcuts[i].of.client == client { c.desktop.shortcuts[i].active = .None }
     }
+    if c.worlds[at].gesture is .Some(g) && g.client == client { compositor_end_gesture(mut c, at, c.now_ms, true) }
     if c.worlds[at].typing == .Some(client.raw) { c.worlds[at].typing = .None }
     let world = c.worlds[at].config.id
     if c.worlds[at].primary.selection(world) is .Some(s) && s.client_id == client.raw { compositor_replace_primary(mut c, at, .None) }

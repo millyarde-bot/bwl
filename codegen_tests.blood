@@ -287,6 +287,7 @@ test "every module of a protocol the pinned packages have matches a fresh genera
         ("security-context/security-context-v1", "security_context_v1"), ("single-pixel-buffer/single-pixel-buffer-v1", "single_pixel_buffer_v1"),
         ("tearing-control/tearing-control-v1", "tearing_control_v1"), ("xdg-activation/xdg-activation-v1", "xdg_activation_v1"),
         ("xdg-toplevel-drag/xdg-toplevel-drag-v1", "xdg_toplevel_drag_v1"), ("xdg-toplevel-tag/xdg-toplevel-tag-v1", "xdg_toplevel_tag_v1"),
+        ("ext-workspace/ext-workspace-v1", "ext_workspace_v1"), ("xdg-dialog/xdg-dialog-v1", "xdg_dialog_v1"),
     ]
     let settled: Vec<(str, str)> = [
         ("/stable/linux-dmabuf/linux-dmabuf-v1", "linux_dmabuf_v1"), ("/stable/presentation-time/presentation-time", "presentation_time"),
@@ -296,6 +297,7 @@ test "every module of a protocol the pinned packages have matches a fresh genera
         ("/unstable/primary-selection/primary-selection-unstable-v1", "primary_selection_v1"),
         ("/unstable/relative-pointer/relative-pointer-unstable-v1", "relative_pointer_v1"),
         ("/unstable/xdg-decoration/xdg-decoration-unstable-v1", "xdg_decoration_v1"), ("/unstable/xdg-output/xdg-output-unstable-v1", "xdg_output_v1"),
+        ("/unstable/xdg-foreign/xdg-foreign-unstable-v2", "xdg_foreign_v2"), ("/unstable/pointer-gestures/pointer-gestures-unstable-v1", "pointer_gestures_v1"),
     ]
     for s in staging { settled.push(("/staging/${s.0}", s.1.clone())) }
     provide { std.sys.Host } {
@@ -303,8 +305,11 @@ test "every module of a protocol the pinned packages have matches a fresh genera
             let spec = load_spec(pinned("BWL_WAYLAND_PROTOCOLS_DIR", "$path.xml")?)?
             assert codegen_protocol(spec, "bwl.proto.$module") == std.sys.Fs.read_text("proto/$module.blood")?
         }
-        let layers = load_spec(pinned("BWL_WLR_PROTOCOLS_DIR", "/unstable/wlr-layer-shell-unstable-v1.xml")?)?
-        assert codegen_protocol(layers, "bwl.proto.wlr_layer_shell_v1") == std.sys.Fs.read_text("proto/wlr_layer_shell_v1.blood")?
+        for name in ["layer-shell", "foreign-toplevel-management", "output-management", "output-power-management", "data-control"] {
+            let spec = load_spec(pinned("BWL_WLR_PROTOCOLS_DIR", "/unstable/wlr-$name-unstable-v1.xml")?)?
+            let module = "wlr_${name.replace("-", "_")}_v1"
+            assert codegen_protocol(spec, "bwl.proto.$module") == std.sys.Fs.read_text("proto/$module.blood")?
+        }
     }
 }
 

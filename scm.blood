@@ -31,6 +31,8 @@ pub shareable extern service ScmSys {
     priv fn fd_size(fd: i32, mut size: u64) -> i32 fails { std.os.Errno } = "bwl_scm_fd_size"
     @target(os: "linux")
     priv fn eventfd() -> i32 fails { std.os.Errno } = "bwl_scm_eventfd"
+    @target(os: "linux")
+    priv fn adopt_listener(fd: i32) -> i32 fails { std.os.Errno } = "bwl_scm_adopt_listener"
 }
 
 /// Result of one `recv_with_fds` call on a non-blocking Unix domain socket.
@@ -158,4 +160,14 @@ pub fn scm_eventfd() -> std.os.Fd needs { ScmSys } fails { std.os.Errno } {
     }
     let raw: i32 = ScmSys.eventfd()?
     std.os.from_raw(raw)
+}
+
+/// Makes sure that `fd` is a Unix stream socket that listens, in whatever network namespace it was made, and has it
+/// never block: `accept(2)` answers `EAGAIN` once nobody waits. The flag is the socket's, so everyone who holds it sees
+/// it. Fails with `EINVAL` for a socket of another kind and `ENOTSOCK` for what is none.
+pub fn scm_adopt_listener(fd: i32) needs { ScmSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let _ = ScmSys.adopt_listener(fd)?
 }

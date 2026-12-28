@@ -1,0 +1,570 @@
+/// Display settings: zwlr-output-manager-v1 and zwlr-output-power-management-v1.
+///
+/// A World's heads come from its outputs until the owner describes them with [[Compositor.set_output_heads]]. Every change
+/// gives them another serial, and a client that asks for a change on the strength of an older one is refused here. Managers
+/// are told differences, as in compositor_toplevels.blood.
+namespace bwl
+
+/// A zwlr_output_manager_v1.
+priv struct OutputManager {
+    of: ObjectRef
+    /// The World its heads are of.
+    world: WorldId
+    /// Whether it wants to hear nothing more. Its heads still name what they did.
+    stopped: bool = false
+    /// The last serial it was sent.
+    serial: Option<u32> = .None
+    heads: Vec<HeadHandle> = []
+}
+
+/// A zwlr_output_head_v1 and its zwlr_output_mode_v1s. An object is `0` once the client released it.
+priv struct HeadHandle {
+    obj: u32
+    told: OutputHead
+    modes: Vec<(u32, OutputMode)> = []
+}
+
+/// A zwlr_output_configuration_v1.
+priv struct OutputConfiguration {
+    of: ObjectRef
+    world: WorldId
+    serial: u32
+    heads: Vec<HeadChange> = []
+    /// Whether it names something that is gone, so that no serial can save it.
+    stale: bool = false
+    /// Whether it was applied or tested.
+    used: bool = false
+    /// The question the owner has not answered, and whether it was a test.
+    asked: Option<(OutputConfigId, bool)> = .None
+}
+
+/// One head of a configuration.
+priv struct HeadChange {
+    head_obj: u32
+    /// The zwlr_output_configuration_head_v1, or `0` for a head to be turned off.
+    obj: u32
+    /// The head's ID, unless it is gone.
+    id: Option<u32>
+    config: OutputHeadConfig
+}
+
+/// A zwlr_output_power_v1.
+@derive(Copy)
+priv struct OutputPowerRec {
+    of: ObjectRef
+    /// The registry name of its output.
+    name: u32
+    told: Option<bool> = .None
+    /// Whether the output went, which ends it.
+    failed: bool = false
+}
+
+/// Describes the outputs of `world` to display settings, those that are off too. Until the first call its outputs speak for
+/// themselves, each with the one mode it has.
+///
+/// Fails, and changes nothing, for an unknown World, heads that share an ID or a name, and what cannot be told to clients.
+pub fn Compositor.set_output_heads(mut c: Compositor, world: WorldId, heads: Vec<OutputHead>) fails { CompositorError } {
+    let .Some(at) = compositor_world_at(c, world) else { fail .InvalidInput { detail: "no World ${world.raw}" } }
+    for i in 0..heads.len() { check_head(heads[i], heads.view_of()[..i])? }
+    c.worlds[at].owns_heads = true
+    if c.worlds[at].heads == heads { return }
+    c.worlds[at].heads = heads.clone()
+    c.worlds[at].heads_serial = c.worlds[at].heads_serial.wrapping_add(1)
+}
+
+/// The heads of `world` as clients see them.
+pub fn Compositor.output_heads(c: Compositor, world: WorldId) -> Vec<OutputHead> {
+    let .Some(at) = compositor_world_at(c, world) else { return [] }
+    if c.worlds[at].owns_heads { c.worlds[at].heads.clone() } else { heads_of_outputs(c.worlds[at].outputs) }
+}
+
+priv fn check_head(head: OutputHead, others: [OutputHead]) fails { CompositorError } {
+    let limit = std.i32.MAX.to_u32()
+    for text in [head.name.clone(), head.description.clone(), head.make.clone(), head.model.clone(), head.serial_number.clone()] {
+        if text.len() > 1024 || text.contains("\0") { fail .InvalidInput { detail: "invalid text of head ${head.id}" } }
+    }
+    for i in 0..head.modes.len() {
+        let mode = head.modes[i]
+        if mode.width == 0 || mode.height == 0 || mode.width > limit || mode.height > limit || mode.refresh_mhz > limit {
+            fail .InvalidInput { detail: "invalid mode of head ${head.id}" }
+        }
+        if head.modes.view_of()[..i].any({ m => m.width == mode.width && m.height == mode.height && m.refresh_mhz == mode.refresh_mhz }) {
+            fail .InvalidInput { detail: "head ${head.id} has a mode twice" }
+        }
+    }
+    let placed = head.transform <= 7 && head.scale_x120 > 0 && head.scale_x120 <= MAX_SCALE_X120 && head.physical_w_mm <= limit && head.physical_h_mm <= limit
+    if head.name.is_empty() || !placed || (head.current_mode is .Some(i) && i.to_u64() >= head.modes.len()) {
+        fail .InvalidInput { detail: "invalid head ${head.id}" }
+    }
+    if others.any({ o => o.id == head.id || o.name == head.name }) { fail .InvalidInput { detail: "head ${head.id} (${head.name}) is there twice" } }
+}
+
+priv fn heads_of_outputs(outputs: Vec<WorldOutput>) -> Vec<OutputHead> {
+    let heads: Vec<OutputHead> = []
+    for o in outputs {
+        if o.desc.capture_only { continue }
+        let d = o.desc.clone()
+        heads.push(OutputHead {
+            id: d.id, name: d.name.clone(), description: d.name.clone(), physical_w_mm: d.physical_w_mm, physical_h_mm: d.physical_h_mm,
+            modes: [OutputMode { width: d.width, height: d.height, refresh_mhz: d.refresh_mhz, preferred: true }], current_mode: .Some(0),
+            logical_x: d.logical_x, logical_y: d.logical_y, scale_x120: d.scale_x120,
+        })
+    }
+    heads
+}
+
+/// Takes up what became of the outputs of the World at `at`, unless its owner speaks for them.
+priv fn compositor_settle_heads(mut c: Compositor, at: u64) {
+    if c.worlds[at].owns_heads { return }
+    let heads = heads_of_outputs(c.worlds[at].outputs)
+    if heads == c.worlds[at].heads { return }
+    c.worlds[at].heads = move heads
+    c.worlds[at].heads_serial = c.worlds[at].heads_serial.wrapping_add(1)
+}
+
+/// Says whether an output has power, which is on until said otherwise. Clients learn of it with the next step.
+pub fn Compositor.set_output_power(mut c: Compositor, world: WorldId, output: u32, on: bool) fails { CompositorError } {
+    let .Some(at) = compositor_world_at(c, world) else { fail .InvalidInput { detail: "no World ${world.raw}" } }
+    let .Some(i) = c.worlds[at].outputs.find_index({ o => o.desc.id == output }) else { fail .InvalidInput { detail: "no output $output" } }
+    c.worlds[at].outputs[i].powered = on
+}
+
+/// Answers [[DesktopEvent]]'s `OutputConfig`. Returns whether the client still waited for it.
+///
+/// For one that was applied, first change the outputs with [[Compositor.apply_output_change]] and
+/// [[Compositor.set_output_heads]]. Clients then have to look at the outputs again before they ask for more.
+pub fn Compositor.finish_output_config(mut c: Compositor, id: OutputConfigId, outcome: OutputConfigOutcome) -> bool needs { SocketIo } {
+    let found = c.desktop.output_configs.find_index({ q => q.asked is .Some(asked) && asked.0 == id })
+    let .Some(i) = found else { return false }
+    let (of, world) = (c.desktop.output_configs[i].of, c.desktop.output_configs[i].world)
+    let test_only = c.desktop.output_configs[i].asked is .Some(asked) && asked.1
+    c.desktop.output_configs[i].asked = .None
+    send_outcome(mut c, of, outcome)
+    if outcome == .Succeeded && !test_only && compositor_world_at(c, world) is .Some(at) {
+        c.worlds[at].heads_serial = c.worlds[at].heads_serial.wrapping_add(1)
+    }
+    true
+}
+
+priv fn send_outcome(mut c: Compositor, of: ObjectRef, outcome: OutputConfigOutcome) needs { SocketIo } {
+    compositor_emit(mut c, of.client) { mut w =>
+        try {
+            match outcome {
+                .Succeeded => bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_succeeded(mut w, of.obj)?
+                .Failed => bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_failed(mut w, of.obj)?
+                .Cancelled => bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_cancelled(mut w, of.obj)?
+            }
+        }
+    }
+}
+
+priv fn compositor_add_output_manager(mut c: Compositor, of: ObjectRef, at: u64) needs { SocketIo } {
+    let m = OutputManager { of, world: c.worlds[at].config.id }
+    compositor_update_heads(mut c, mut m)
+    c.desktop.output_managers.push(move m)
+}
+
+/// Tells display settings what changed about the outputs of their World.
+priv fn compositor_refresh_outputs(mut c: Compositor) needs { SocketIo } {
+    let managers = std.mem.replace(mut c.desktop.output_managers, [])
+    for i in 0..managers.len() { compositor_update_heads(mut c, mut managers[i]) }
+    c.desktop.output_managers = move managers
+    for i in 0..c.desktop.output_configs.len() {
+        let of = c.desktop.output_configs[i].of
+        if c.homes.lookup(of.client.raw) == .Some(c.desktop.output_configs[i].world) { continue }
+        // The client moved away from the outputs it speaks of.
+        c.desktop.output_configs[i].stale = true
+        if std.mem.replace(mut c.desktop.output_configs[i].asked, .None).is_some() { send_outcome(mut c, of, .Cancelled) }
+    }
+    for i in 0..c.desktop.output_powers.len() { compositor_update_power(mut c, i) }
+}
+
+priv fn compositor_update_heads(mut c: Compositor, mut m: OutputManager) needs { SocketIo } {
+    let .Some(at) = compositor_home(c, m.of.client) else { return }
+    if m.stopped || c.worlds[at].suspended { return }
+    if c.worlds[at].config.id != m.world {
+        for h in m.heads { finish_head(mut c, m.of.client, h) }
+        m.heads.clear()
+        m.world = c.worlds[at].config.id
+        m.serial = .None
+    }
+    compositor_settle_heads(mut c, at)
+    let serial = c.worlds[at].heads_serial
+    if m.serial == .Some(serial) { return }
+    m.serial = .Some(serial)
+    let heads = c.worlds[at].heads.clone()
+    for h in m.heads { if !heads.any({ now => is_same_head(h.told, now) }) { finish_head(mut c, m.of.client, h) } }
+    m.heads.retain({ h => heads.any({ now => is_same_head(h.told, now) }) })
+    for head in heads { tell_head(mut c, mut m, head) }
+    let of = m.of
+    compositor_emit(mut c, of.client) { mut w => try bwl.proto.wlr_output_management_v1.encode_zwlr_output_manager_v1_done(mut w, of.obj, serial) }
+}
+
+/// Whether a head can go on as the other: nothing changed that is told only once.
+priv fn is_same_head(a: OutputHead, b: OutputHead) -> bool {
+    a.id == b.id && a.name == b.name && a.description == b.description && a.make == b.make && a.model == b.model &&
+    a.serial_number == b.serial_number && a.physical_w_mm == b.physical_w_mm && a.physical_h_mm == b.physical_h_mm
+}
+
+priv fn finish_head(mut c: Compositor, client: ClientId, h: HeadHandle) needs { SocketIo } {
+    compositor_emit(mut c, client) { mut w =>
+        try {
+            for m in h.modes { if m.0 != 0 { bwl.proto.wlr_output_management_v1.encode_zwlr_output_mode_v1_finished(mut w, m.0)? } }
+            if h.obj != 0 { bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_finished(mut w, h.obj)? }
+        }
+    }
+}
+
+/// Makes the server's end of a new head or mode, or returns `0` when the client can have none.
+priv fn add_output_object(mut c: Compositor, of: ObjectRef, interface: str) -> u32 {
+    let made = try c.server.alloc_object(of.client, ObjectEntry { interface: interface.clone(), version: compositor_object_version(c, of.client, of.obj), tag: 0 })
+    if made is .Ok(id) { id } else { 0 }
+}
+
+/// Tells a manager of a new head, or what changed about one it has.
+priv fn tell_head(mut c: Compositor, mut m: OutputManager, now: OutputHead) needs { SocketIo } {
+    let of = m.of
+    let found = m.heads.find_index({ h => h.told.id == now.id })
+    let i = found ?? m.heads.len()
+    if found is .None {
+        let id = add_output_object(mut c, of, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_HEAD_V1_INTERFACE)
+        if id != 0 { compositor_emit(mut c, of.client) { mut w => try bwl.proto.wlr_output_management_v1.encode_zwlr_output_manager_v1_head(mut w, of.obj, id) } }
+        m.heads.push(HeadHandle { obj: id, told: now.clone() })
+    }
+    let fresh = found.is_none()
+    let before = std.mem.replace(mut m.heads[i].told, now.clone())
+    let obj = m.heads[i].obj
+    // A head the client let go of has no more to say, and neither have its modes.
+    if obj == 0 || (!fresh && before == now) { return }
+    let version = compositor_object_version(c, of.client, of.obj)
+    if fresh { compositor_emit(mut c, of.client) { mut w => try put_head(mut w, obj, version, now) } }
+    let gone = tell_modes(mut c, of, mut m.heads[i], now.modes)
+    let current: u32 = if now.current_mode is .Some(k) { m.heads[i].modes[k.to_u64()].0 } else { 0 }
+    // While it was off it had no place or mode, so all of it is news once it is on.
+    let whole = now.enabled && (fresh || !before.enabled)
+    let switched = now.enabled && (whole || mode_in_use(before) != mode_in_use(now))
+    compositor_emit(mut c, of.client) { mut w =>
+        try {
+            if fresh || before.enabled != now.enabled {
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_enabled(mut w, obj, if now.enabled { 1 } else { 0 })?
+            }
+            if switched && current != 0 { bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_current_mode(mut w, obj, current)? }
+            if whole || (now.enabled && (before.logical_x != now.logical_x || before.logical_y != now.logical_y)) {
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_position(mut w, obj, now.logical_x, now.logical_y)?
+            }
+            if whole || (now.enabled && before.transform != now.transform) {
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_transform(mut w, obj, now.transform.to_i32())?
+            }
+            if whole || (now.enabled && before.scale_x120 != now.scale_x120) {
+                let scale = Fixed { raw: ((now.scale_x120.to_u64() * 256 + 60) / 120).to_i32() }
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_scale(mut w, obj, scale)?
+            }
+            if version >= 4 && (fresh || before.adaptive_sync != now.adaptive_sync) {
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_adaptive_sync(mut w, obj, if now.adaptive_sync { 1 } else { 0 })?
+            }
+            for mode in gone { bwl.proto.wlr_output_management_v1.encode_zwlr_output_mode_v1_finished(mut w, mode)? }
+        }
+    }
+}
+
+priv fn mode_in_use(head: OutputHead) -> Option<OutputMode> {
+    if head.current_mode is .Some(i) { .Some(head.modes[i.to_u64()]) } else { .None }
+}
+
+/// What is told of a head once.
+priv fn put_head(mut w: WireWriter, obj: u32, version: u32, head: OutputHead) fails { WireError } {
+    let description = if head.description.is_empty() { head.name.clone() } else { head.description.clone() }
+    bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_name(mut w, obj, head.name)?
+    bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_description(mut w, obj, description)?
+    if head.physical_w_mm > 0 && head.physical_h_mm > 0 {
+        bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_physical_size(mut w, obj, head.physical_w_mm.to_i32(), head.physical_h_mm.to_i32())?
+    }
+    if version < 2 { return }
+    if !head.make.is_empty() { bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_make(mut w, obj, head.make)? }
+    if !head.model.is_empty() { bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_model(mut w, obj, head.model)? }
+    if !head.serial_number.is_empty() { bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_serial_number(mut w, obj, head.serial_number)? }
+}
+
+/// Introduces the modes a head did not have and gives it `now`, in that order. Returns the objects of those it has no more.
+priv fn tell_modes(mut c: Compositor, of: ObjectRef, mut h: HeadHandle, now: Vec<OutputMode>) -> Vec<u32> needs { SocketIo } {
+    let old = std.mem.replace(mut h.modes, [])
+    for mode in now {
+        if old.find_index({ m => m.1 == mode }) is .Some(i) {
+            h.modes.push(old[i])
+            continue
+        }
+        let id = add_output_object(mut c, of, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_MODE_V1_INTERFACE)
+        let head = h.obj
+        if id != 0 {
+            compositor_emit(mut c, of.client) { mut w =>
+                try {
+                    bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_mode(mut w, head, id)?
+                    bwl.proto.wlr_output_management_v1.encode_zwlr_output_mode_v1_size(mut w, id, mode.width.to_i32(), mode.height.to_i32())?
+                    if mode.refresh_mhz > 0 { bwl.proto.wlr_output_management_v1.encode_zwlr_output_mode_v1_refresh(mut w, id, mode.refresh_mhz.to_i32())? }
+                    if mode.preferred { bwl.proto.wlr_output_management_v1.encode_zwlr_output_mode_v1_preferred(mut w, id)? }
+                }
+            }
+        }
+        h.modes.push((id, mode))
+    }
+    [m.0 for m in old if m.0 != 0 && !now.contains(m.1)]
+}
+
+/// Tells the power control at `i` what its output has, or that there is none any more.
+priv fn compositor_update_power(mut c: Compositor, i: u64) needs { SocketIo } {
+    let rec = c.desktop.output_powers[i]
+    let .Some(at) = compositor_home(c, rec.of.client) else { return }
+    if rec.failed || c.worlds[at].suspended { return }
+    let .Some(k) = c.worlds[at].outputs.find_index({ o => o.name == rec.name && !o.desc.capture_only }) else {
+        c.desktop.output_powers[i].failed = true
+        compositor_emit(mut c, rec.of.client) { mut w => try bwl.proto.wlr_output_power_management_v1.encode_zwlr_output_power_v1_failed(mut w, rec.of.obj) }
+        return
+    }
+    let on = c.worlds[at].outputs[k].powered
+    if rec.told == .Some(on) { return }
+    c.desktop.output_powers[i].told = .Some(on)
+    compositor_emit(mut c, rec.of.client) { mut w => try bwl.proto.wlr_output_power_management_v1.encode_zwlr_output_power_v1_mode(mut w, rec.of.obj, if on { 1 } else { 0 }) }
+}
+
+/// A decoded request of either protocol.
+@derive(Copy)
+priv enum OutputRequest {
+    Manager(bwl.proto.wlr_output_management_v1.ZwlrOutputManagerV1Request)
+    Head(bwl.proto.wlr_output_management_v1.ZwlrOutputHeadV1Request)
+    Mode(bwl.proto.wlr_output_management_v1.ZwlrOutputModeV1Request)
+    Config(bwl.proto.wlr_output_management_v1.ZwlrOutputConfigurationV1Request)
+    ConfigHead(bwl.proto.wlr_output_management_v1.ZwlrOutputConfigurationHeadV1Request)
+    PowerManager(bwl.proto.wlr_output_power_management_v1.ZwlrOutputPowerManagerV1Request)
+    Power(bwl.proto.wlr_output_power_management_v1.ZwlrOutputPowerV1Request)
+}
+
+priv fn decode_outputs(interface: str, version: u32, opcode: u16, mut r: WireReader, data: [u8], fds: [i32]) -> Option<OutputRequest> fails { WireError, RequestTooNew } {
+    match interface {
+        "zwlr_output_manager_v1" => {
+            check_since(version, bwl.proto.wlr_output_management_v1.zwlr_output_manager_v1_request_since(opcode))?
+            let found = bwl.proto.wlr_output_management_v1.decode_zwlr_output_manager_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => OutputRequest.Manager(q) }
+        }
+        "zwlr_output_head_v1" => {
+            check_since(version, bwl.proto.wlr_output_management_v1.zwlr_output_head_v1_request_since(opcode))?
+            let found = bwl.proto.wlr_output_management_v1.decode_zwlr_output_head_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => OutputRequest.Head(q) }
+        }
+        "zwlr_output_mode_v1" => {
+            check_since(version, bwl.proto.wlr_output_management_v1.zwlr_output_mode_v1_request_since(opcode))?
+            let found = bwl.proto.wlr_output_management_v1.decode_zwlr_output_mode_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => OutputRequest.Mode(q) }
+        }
+        "zwlr_output_configuration_v1" => {
+            check_since(version, bwl.proto.wlr_output_management_v1.zwlr_output_configuration_v1_request_since(opcode))?
+            let found = bwl.proto.wlr_output_management_v1.decode_zwlr_output_configuration_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => OutputRequest.Config(q) }
+        }
+        "zwlr_output_configuration_head_v1" => {
+            check_since(version, bwl.proto.wlr_output_management_v1.zwlr_output_configuration_head_v1_request_since(opcode))?
+            let found = bwl.proto.wlr_output_management_v1.decode_zwlr_output_configuration_head_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => OutputRequest.ConfigHead(q) }
+        }
+        "zwlr_output_power_manager_v1" => {
+            check_since(version, bwl.proto.wlr_output_power_management_v1.zwlr_output_power_manager_v1_request_since(opcode))?
+            let found = bwl.proto.wlr_output_power_management_v1.decode_zwlr_output_power_manager_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => OutputRequest.PowerManager(q) }
+        }
+        "zwlr_output_power_v1" => {
+            check_since(version, bwl.proto.wlr_output_power_management_v1.zwlr_output_power_v1_request_since(opcode))?
+            let found = bwl.proto.wlr_output_power_management_v1.decode_zwlr_output_power_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => OutputRequest.Power(q) }
+        }
+        _ => .None
+    }
+}
+
+priv fn compositor_on_outputs(mut c: Compositor, at: Target, request: OutputRequest) needs { SocketIo } fails { Fault } {
+    match request {
+        .Manager(.Stop) => {
+            for m in mut c.desktop.output_managers { if is_target(m.of, at) { m.stopped = true } }
+            compositor_emit(mut c, at.client) { mut w => try bwl.proto.wlr_output_management_v1.encode_zwlr_output_manager_v1_finished(mut w, at.object) }
+            compositor_drop_object(mut c, at)
+        }
+        .Manager(.CreateConfiguration { id, serial }) => {
+            let .Some(world) = c.homes.lookup(at.client.raw) else { return }
+            compositor_add_object(mut c, at.client, id, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_CONFIGURATION_V1_INTERFACE, at.version, 0)?
+            c.desktop.output_configs.push(OutputConfiguration { of: ref_of(at, id), world, serial })
+        }
+        .Head(.Release) => {
+            for m in mut c.desktop.output_managers {
+                if m.of.client != at.client { continue }
+                for h in mut m.heads { if h.obj == at.object { h.obj = 0 } }
+            }
+            compositor_drop_object(mut c, at)
+        }
+        .Mode(.Release) => {
+            for m in mut c.desktop.output_managers {
+                if m.of.client != at.client { continue }
+                for h in mut m.heads { for mode in mut h.modes { if mode.0 == at.object { mode.0 = 0 } } }
+            }
+            compositor_drop_object(mut c, at)
+        }
+        .Config(q) => on_output_config(mut c, at, q)?
+        .ConfigHead(q) => on_config_head(mut c, at, q)?
+        .PowerManager(.Destroy) => compositor_drop_object(mut c, at)
+        .PowerManager(.GetOutputPower { id, output }) => {
+            let name = compositor_output_arg(c, at.client, output)?
+            compositor_add_object(mut c, at.client, id, bwl.proto.wlr_output_power_management_v1.ZWLR_OUTPUT_POWER_V1_INTERFACE, at.version, 0)?
+            c.desktop.output_powers.push(OutputPowerRec { of: ref_of(at, id), name })
+            compositor_update_power(mut c, c.desktop.output_powers.len() - 1)
+        }
+        .Power(.Destroy) => {
+            c.desktop.output_powers.retain({ p => !is_target(p.of, at) })
+            compositor_drop_object(mut c, at)
+        }
+        .Power(.SetMode { mode }) => {
+            if mode > bwl.proto.wlr_output_power_management_v1.ZWLR_OUTPUT_POWER_V1_MODE_ON {
+                fail fault(at.object, bwl.proto.wlr_output_power_management_v1.ZWLR_OUTPUT_POWER_V1_ERROR_INVALID_MODE, "no power mode $mode")
+            }
+            let .Some(i) = c.desktop.output_powers.find_index({ p => is_target(p.of, at) }) else { return }
+            let .Some(desc) = compositor_output_desc(c, at.client, c.desktop.output_powers[i].name) else { return }
+            let .Some(world) = c.homes.lookup(at.client.raw) else { return }
+            if desc.capture_only { return }
+            compositor_tell(mut c, .OutputPower { world, client: at.client, output: desc.id, on: mode == bwl.proto.wlr_output_power_management_v1.ZWLR_OUTPUT_POWER_V1_MODE_ON })
+        }
+    }
+}
+
+/// The ID behind a client's zwlr_output_head_v1, unless the head is gone.
+priv fn head_of(c: Compositor, client: ClientId, obj: u32) -> Option<u32> {
+    for m in c.desktop.output_managers {
+        if m.of.client != client { continue }
+        if m.heads.find_index({ h => h.obj == obj }) is .Some(i) { return .Some(m.heads[i].told.id) }
+    }
+    .None
+}
+
+/// The head a client's zwlr_output_mode_v1 is of and the mode, unless either is gone.
+priv fn mode_of(c: Compositor, client: ClientId, obj: u32) -> Option<(u32, OutputMode)> {
+    for m in c.desktop.output_managers {
+        if m.of.client != client { continue }
+        for h in m.heads {
+            if h.modes.find_index({ mode => mode.0 == obj }) is .Some(i) { return .Some((h.told.id, h.modes[i].1)) }
+        }
+    }
+    .None
+}
+
+priv fn on_output_config(mut c: Compositor, at: Target, q: bwl.proto.wlr_output_management_v1.ZwlrOutputConfigurationV1Request) needs { SocketIo } fails { Fault } {
+    let .Some(i) = c.desktop.output_configs.find_index({ g => is_target(g.of, at) }) else { fail bad_object(at.object) }
+    if q is .Destroy {
+        let .Some(gone) = c.desktop.output_configs.try_remove(i) else { return }
+        for h in gone.heads { if h.obj != 0 { compositor_forget_object(mut c, at.client, h.obj) } }
+        compositor_drop_object(mut c, at)
+        return
+    }
+    if c.desktop.output_configs[i].used { fail config_used(at.object) }
+    match q {
+        .EnableHead { id, head } => {
+            add_head_change(mut c, at, i, head, id)?
+            compositor_add_object(mut c, at.client, id, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_INTERFACE, at.version, 0)?
+        }
+        .DisableHead { head } => add_head_change(mut c, at, i, head, 0)?
+        .Apply => submit_config(mut c, at, i, false)?
+        .Test => submit_config(mut c, at, i, true)?
+        .Destroy => ()
+    }
+}
+
+priv fn config_used(obj: u32) -> Fault {
+    fault(obj, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_ALREADY_USED, "the configuration was applied or tested")
+}
+
+/// Adds a head to the configuration at `i`: to be turned on and changed through `obj`, or off if that is `0`.
+priv fn add_head_change(mut c: Compositor, at: Target, i: u64, head_obj: u32, obj: u32) fails { Fault } {
+    compositor_tag_of(c, at.client, head_obj, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_HEAD_V1_INTERFACE)?
+    let id = head_of(c, at.client, head_obj)
+    if c.desktop.output_configs[i].heads.any({ h => h.head_obj == head_obj || (id.is_some() && h.id == id) }) {
+        fail fault(at.object, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_ALREADY_CONFIGURED_HEAD, "the head was configured before")
+    }
+    if id is .None { c.desktop.output_configs[i].stale = true }
+    c.desktop.output_configs[i].heads.push(HeadChange { head_obj, obj, id, config: OutputHeadConfig { id: id ?? 0, enabled: obj != 0 } })
+}
+
+/// Puts a configuration to the owner, or refuses it when the outputs are not what the client thinks.
+priv fn submit_config(mut c: Compositor, at: Target, i: u64, test_only: bool) needs { SocketIo } fails { Fault } {
+    let .Some(home) = compositor_home(c, at.client) else { return }
+    compositor_settle_heads(mut c, home)
+    c.desktop.output_configs[i].used = true
+    let world = c.worlds[home].config.id
+    let known = c.desktop.output_configs[i].serial == c.worlds[home].heads_serial && c.desktop.output_configs[i].world == world
+    if c.desktop.output_configs[i].stale || !known {
+        send_outcome(mut c, ref_of(at, at.object), .Cancelled)
+        return
+    }
+    for head in c.worlds[home].heads {
+        if !c.desktop.output_configs[i].heads.any({ h => h.id == .Some(head.id) }) {
+            fail fault(at.object, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_UNCONFIGURED_HEAD, "head ${head.name} was left out")
+        }
+    }
+    let id = OutputConfigId { raw: compositor_take_tag(mut c) }
+    c.desktop.output_configs[i].asked = .Some((id, test_only))
+    let heads = [h.config for h in c.desktop.output_configs[i].heads]
+    compositor_tell(mut c, .OutputConfig { id, world, client: at.client, test_only, heads: move heads })
+}
+
+priv fn on_config_head(mut c: Compositor, at: Target, q: bwl.proto.wlr_output_management_v1.ZwlrOutputConfigurationHeadV1Request) fails { Fault } {
+    let found = c.desktop.output_configs.find_index({ g => g.of.client == at.client && g.heads.any({ h => h.obj == at.object }) })
+    let .Some(i) = found else { fail bad_object(at.object) }
+    let .Some(k) = c.desktop.output_configs[i].heads.find_index({ h => h.obj == at.object }) else { fail bad_object(at.object) }
+    if c.desktop.output_configs[i].used { fail config_used(c.desktop.output_configs[i].of.obj) }
+    if q is .SetMode { mode } {
+        compositor_tag_of(c, at.client, mode, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_MODE_V1_INTERFACE)?
+        // A mode that is gone is no mistake: the client could not know.
+        if mode_of(c, at.client, mode) is .None { c.desktop.output_configs[i].stale = true }
+    }
+    let chosen: Option<(u32, OutputMode)> = if q is .SetMode { mode } { mode_of(c, at.client, mode) } else { .None }
+    if chosen is .Some(m) && c.desktop.output_configs[i].heads[k].id is .Some(id) && m.0 != id {
+        fail fault(at.object, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_MODE, "the mode is another head's")
+    }
+    c.desktop.output_configs[i].heads[k].config = change_head(at, c.desktop.output_configs[i].heads[k].config, q, chosen)?
+}
+
+/// `config` with one more property, each of which is set at most once.
+priv fn change_head(at: Target, config: OutputHeadConfig, q: bwl.proto.wlr_output_management_v1.ZwlrOutputConfigurationHeadV1Request, chosen: Option<(u32, OutputMode)>) -> OutputHeadConfig fails { Fault } {
+    let known = match q {
+        .SetMode { .. } | .SetCustomMode { .. } => config.mode.is_some()
+        .SetPosition { .. } => config.position.is_some()
+        .SetTransform { .. } => config.transform.is_some()
+        .SetScale { .. } => config.scale_x120.is_some()
+        .SetAdaptiveSync { .. } => config.adaptive_sync.is_some()
+    }
+    if known { fail fault(at.object, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_ALREADY_SET, "that was set before") }
+    match q {
+        .SetMode { .. } => {
+            let .Some(mode) = chosen else { return config }
+            OutputHeadConfig { mode: .Some(mode.1), ..config }
+        }
+        .SetCustomMode { width, height, refresh } => {
+            if width <= 0 || height <= 0 || refresh < 0 {
+                fail fault(at.object, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_CUSTOM_MODE, "invalid mode ${width}x${height}")
+            }
+            let mode = OutputMode { width: width.to_u32(), height: height.to_u32(), refresh_mhz: refresh.to_u32() }
+            OutputHeadConfig { mode: .Some(mode), custom_mode: true, ..config }
+        }
+        .SetPosition { x, y } => OutputHeadConfig { position: .Some((x, y)), ..config }
+        .SetTransform { transform } => {
+            if transform < 0 || transform > 7 {
+                fail fault(at.object, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_TRANSFORM, "no transform $transform")
+            }
+            OutputHeadConfig { transform: .Some(transform.to_u32()), ..config }
+        }
+        .SetScale { scale } => {
+            if scale.raw <= 0 { fail fault(at.object, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_SCALE, "a scale is above 0") }
+            let parts = (scale.raw.to_u64() * 120 + 128) / 256
+            OutputHeadConfig { scale_x120: .Some(std.num.max(parts, 1).to_u32()), ..config }
+        }
+        .SetAdaptiveSync { state } => {
+            if state > 1 {
+                fail fault(at.object, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_ADAPTIVE_SYNC_STATE, "no state $state")
+            }
+            OutputHeadConfig { adaptive_sync: .Some(state == 1), ..config }
+        }
+    }
+}

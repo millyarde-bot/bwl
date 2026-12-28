@@ -120,7 +120,7 @@ test "desktop: each World has the globals its policy allows, and a forged bind e
             let .Some(g) = desktop_global_at(name) else { fail std.NotFound {} }
             assert all.contains((name, g.0.clone(), g.1))
             let allowed = GlobalScopePolicy.agent().allows(g.2) && g.0 != "wp_color_manager_v1"
-            assert some.any({ s => s.0 == name }) == allowed && allowed == (!(g.2 is .LayerShell | .SessionLock | .SecurityContext) && g.0 != "wp_color_manager_v1")
+            assert some.any({ s => s.0 == name }) == allowed && allowed == (!(g.2 is .LayerShell | .SessionLock | .SecurityContext | .ForeignToplevel | .OutputControl) && g.0 != "wp_color_manager_v1")
             if allowed { continue }
             let forger = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
             defer peer_close(mut forger)
@@ -2944,7 +2944,7 @@ priv fn DesktopFuzzer.pick(mut f: DesktopFuzzer, kind: str) -> Option<u32> {
 }
 
 /// Appends the request `line` describes, if there are objects for it.
-priv fn DesktopFuzzer.write(mut f: DesktopFuzzer, line: str, mut out: WireWriter) fails { std.Malformed, std.Overflow, WireError } {
+priv fn write_desktop_request(mut f: DesktopFuzzer, line: str, mut out: WireWriter) fails { std.Malformed, std.Overflow, WireError } {
     let parts = line.split(" ")
     if parts[1].contains("?") && f.rng.below(25) != 0 { return }
     let .Some(target) = f.pick(parts[0]) else { return }
@@ -3009,6 +3009,10 @@ priv fn DesktopFuzzer.write(mut f: DesktopFuzzer, line: str, mut out: WireWriter
         "xdg_activation_token_v1" => parts[1] == "4"
         "zwp_virtual_keyboard_v1" => parts[1] == "3"
         "zwlr_layer_surface_v1" => parts[1] == "7"
+        "ext_workspace_manager_v1" | "ext_workspace_group_handle_v1" | "ext_foreign_toplevel_list_v1" => parts[1].starts_with("1")
+        "ext_workspace_handle_v1" | "xdg_dialog_v1" => parts[1].starts_with("0")
+        "zwlr_foreign_toplevel_handle_v1" => parts[1].starts_with("7")
+        "zwlr_output_configuration_v1" => parts[1].starts_with("4")
         _ => parts.len() == 3 && parts[2] == "-" && !parts[0].starts_with("xdg_toplevel")
     }
     if ends { f.objects.retain({ o => o.0 != target }) }
@@ -3165,7 +3169,7 @@ test "desktop fuzz: no request to any desktop object, however wrong, ends more t
             for step in 0..80u64 {
                 if world != AGENT_A && f.rng.below(12) == 0 { f.show(mut c, mut poller, mut p, mut seen)? }
                 let w = WireWriter.new()
-                for _ in 0..f.rng.below(16) + 1 { f.write(lines[f.rng.below(lines.len())], mut w)? }
+                for _ in 0..f.rng.below(16) + 1 { write_desktop_request(mut f, lines[f.rng.below(lines.len())], mut w)? }
                 if f.rng.below(150) == 0 {
                     // An opcode nobody has, or arguments that are none, for one of its objects.
                     let target = f.objects[f.rng.below(f.objects.len())].0
@@ -3191,6 +3195,7 @@ test "desktop fuzz: no request to any desktop object, however wrong, ends more t
                             "wl_data_device" => "wl_data_offer"
                             "zwp_primary_selection_device_v1" => "zwp_primary_selection_offer_v1"
                             "ext_data_control_device_v1" => "ext_data_control_offer_v1"
+                            "zwlr_data_control_device_v1" => "zwlr_data_control_offer_v1"
                             _ => ""
                         }
                         if e.opcode == 0 && offer != "" { f.objects.push((word, offer.clone())) }
@@ -3211,7 +3216,7 @@ test "desktop fuzz: no request to any desktop object, however wrong, ends more t
             let d = c.desktop
             assert c.server.client_count() == 1 && c.recs.is_empty() && c.slots.is_empty() && c.buffers.is_empty() && c.sources.is_empty() && c.held.is_empty()
             assert c.commits.pending.is_empty() && c.regions.is_empty() && c.cursors.is_empty() && c.popup_grabs.is_empty() && c.grabs.is_empty()
-            assert d.token_objects.is_empty() && d.timelines.is_empty() && d.dead_timelines.is_empty() && d.syncs.is_empty() && d.objects.is_empty() && d.toplevel_tags.is_empty() && c.sync_watches.is_empty()
+            assert d.token_objects.is_empty() && d.timelines.is_empty() && d.dead_timelines.is_empty() && d.syncs.is_empty() && d.objects.is_empty() && d.toplevel_tags.is_empty() && d.window_outputs.is_empty() && d.mappings.is_empty() && c.sync_watches.is_empty()
             // What is left is the witness's.
             assert !c.outputs.any({ o => o.client.raw != 1 }) && !c.pools.values_view().any({ owner => owner.raw != 1 })
             assert c.params.is_empty() && c.positioners.is_empty() && c.zombies.is_empty()

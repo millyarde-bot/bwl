@@ -55,6 +55,8 @@ pub struct WindowSnapshot {
     pub toplevel_tag: Option<str> = .None
     /// The same for people to read, translated.
     pub toplevel_description: Option<str> = .None
+    /// Whether the client says with `xdg-dialog-v1` that it is a dialog to be done with before its parent is used again.
+    pub modal: bool = false
     /// The sandbox its client runs in, such as "org.flatpak", and the application there, as the engine that brought the
     /// client named them. [[Compositor.client_security_context]] has the instance too.
     pub sandbox_engine: Option<str> = .None
@@ -190,6 +192,160 @@ pub enum DesktopEvent {
     /// `toplevel` follows the pointer, held at the offset.
     DragToplevelAttached { world: WorldId, toplevel: DraggedToplevel }
     DragEnded { world: WorldId, dropped: bool }
+    /// What a client asks of the workspaces of `world`, all at once. Answer with [[Compositor.set_workspaces]].
+    WorkspacesRequested { world: WorldId, client: ClientId, actions: Vec<WorkspaceAction> }
+    /// A taskbar, which is `client`, asks for something to be done to the window `surface` of any client of its World.
+    ForeignToplevelAction { surface: SurfaceId, client: ClientId, action: ToplevelAction }
+    /// A client asks for its World's outputs to be as `heads` says, each head once, or with `test_only` whether they could
+    /// be. Do all of it or nothing, then call [[Compositor.finish_output_config]].
+    OutputConfig { id: OutputConfigId, world: WorldId, client: ClientId, test_only: bool, heads: Vec<OutputHeadConfig> }
+    /// A client asks to power `output` up or down. Answer with [[Compositor.set_output_power]].
+    OutputPower { world: WorldId, client: ClientId, output: u32, on: bool }
+    /// The window belongs to one that another client exported with `xdg-foreign`, or no longer does. What a client sets
+    /// for its own windows is not told of.
+    ForeignParentChanged { surface: SurfaceId, parent: Option<SurfaceId> }
+    WindowModalChanged { surface: SurfaceId, modal: bool }
+}
+
+/// Workspaces that share outputs, for [[Compositor.set_workspaces]].
+@derive(std.Eq, std.Show)
+pub struct WorkspaceGroup {
+    /// The owner's own, for as long as the group is there.
+    pub id: u32
+    /// The IDs of its outputs.
+    pub outputs: Vec<u32> = []
+    /// Whether clients may ask for more workspaces in it.
+    pub can_create: bool = false
+}
+
+/// A workspace, for [[Compositor.set_workspaces]].
+@derive(std.Eq, std.Show)
+pub struct Workspace {
+    /// The owner's own, for as long as the workspace is there. Clients never see it.
+    pub id: u64
+    /// The [[WorkspaceGroup]] it is in, if any.
+    pub group: Option<u32> = .None
+    /// What clients may remember it by from one session to the next. A temporary workspace has none.
+    pub stable_id: Option<str> = .None
+    pub name: str
+    /// Its place in the grid of its group: X, Y, Z and so on, or just its number.
+    pub coordinates: Vec<u32> = []
+    pub active: bool = false
+    pub urgent: bool = false
+    /// Not to be shown in lists.
+    pub hidden: bool = false
+    pub can_activate: bool = true
+    pub can_deactivate: bool = false
+    pub can_remove: bool = false
+    /// Whether it can go to another group.
+    pub can_assign: bool = false
+}
+
+/// One request of `ext-workspace-v1`. Only what the workspace or group is said to allow gets here.
+@derive(std.Eq, std.Show)
+pub enum WorkspaceAction {
+    Activate { workspace: u64 }
+    Deactivate { workspace: u64 }
+    Assign { workspace: u64, group: u32 }
+    Remove { workspace: u64 }
+    Create { group: u32, name: str }
+}
+
+/// What `wlr-foreign-toplevel-management` lets a taskbar do to a window.
+@derive(Copy, std.Eq, std.Show)
+pub enum ToplevelAction {
+    Maximize { enabled: bool }
+    Minimize { enabled: bool }
+    /// `output` is the ID of the output asked for, if one was.
+    Fullscreen { enabled: bool, output: Option<u32> }
+    Activate
+    /// [[Compositor.close_window]] passes it on.
+    Close
+    /// The window is drawn at `rect` of the taskbar's own `surface`, for it to shrink into, or no longer.
+    SetRectangle { surface: SurfaceId, rect: Option<Rect> }
+}
+
+/// A size and rate an output can show.
+@derive(Copy, std.Eq, std.Show)
+pub struct OutputMode {
+    /// In pixels, before scale and transform.
+    pub width: u32
+    pub height: u32
+    /// `0` where it is not fixed.
+    pub refresh_mhz: u32
+    pub preferred: bool = false
+}
+
+/// An output as display settings see it, also while it is off: for [[Compositor.set_output_heads]].
+@derive(std.Eq, std.Show)
+pub struct OutputHead {
+    /// The ID its [[OutputDescriptor]] has while it is on.
+    pub id: u32
+    pub name: str
+    pub description: str = ""
+    /// Empty where unknown, like the two after it.
+    pub make: str = ""
+    pub model: str = ""
+    pub serial_number: str = ""
+    /// `0` where it has no size, as a projector.
+    pub physical_w_mm: u32 = 0
+    pub physical_h_mm: u32 = 0
+    pub modes: Vec<OutputMode> = []
+    /// The position in `modes` of the one in use.
+    pub current_mode: Option<u32> = .None
+    pub enabled: bool = true
+    pub logical_x: i32 = 0
+    pub logical_y: i32 = 0
+    /// As `wl_output.transform` has it.
+    pub transform: u32 = 0
+    pub scale_x120: u32 = 120
+    pub adaptive_sync: bool = false
+}
+
+/// Server-issued and never reused.
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct OutputConfigId {
+    pub raw: u64
+}
+
+/// What a client wants of one output. What is absent is to stay as it is, or is the owner's to choose.
+@derive(Copy, std.Eq, std.Show)
+pub struct OutputHeadConfig {
+    pub id: u32
+    pub enabled: bool
+    pub mode: Option<OutputMode> = .None
+    /// Whether the client made `mode` up, instead of choosing one of the head's.
+    pub custom_mode: bool = false
+    pub position: Option<(i32, i32)> = .None
+    pub transform: Option<u32> = .None
+    pub scale_x120: Option<u32> = .None
+    pub adaptive_sync: Option<bool> = .None
+}
+
+/// How [[DesktopEvent]]'s `OutputConfig` ended.
+@derive(Copy, std.Eq, std.Show)
+pub enum OutputConfigOutcome {
+    /// Everything was applied, or would be.
+    Succeeded
+    /// Nothing changed.
+    Failed
+    /// The outputs changed meanwhile. The client may ask again.
+    Cancelled
+}
+
+/// A touchpad gesture, for [[Compositor.inject_pointer_gesture]]. Each begins, may go on, and ends.
+@derive(Copy, std.Eq, std.Show)
+pub enum PointerGesture {
+    SwipeBegin { fingers: u32 }
+    /// How far the middle of the fingers moved since the event before.
+    SwipeUpdate { dx: Fixed, dy: Fixed }
+    SwipeEnd { cancelled: bool }
+    PinchBegin { fingers: u32 }
+    /// `scale` is relative to the beginning. `rotation` is in degrees clockwise since the event before.
+    PinchUpdate { dx: Fixed, dy: Fixed, scale: Fixed, rotation: Fixed }
+    PinchEnd { cancelled: bool }
+    HoldBegin { fingers: u32 }
+    HoldEnd { cancelled: bool }
 }
 
 /// What the next configure of a window says about it.
@@ -199,6 +355,8 @@ pub struct WindowStates {
     pub maximized: bool = false
     pub fullscreen: bool = false
     pub resizing: bool = false
+    /// Told to taskbars alone: xdg-shell has no such state, so the client hears nothing of it.
+    pub minimized: bool = false
 }
 
 /// A mapped layer surface and where [[arrange_layers]] puts it.

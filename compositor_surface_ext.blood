@@ -31,6 +31,12 @@ priv enum SurfaceExtRequest {
     TearingManager(bwl.proto.tearing_control_v1.WpTearingControlManagerV1Request)
     TearingControl(bwl.proto.tearing_control_v1.WpTearingControlV1Request)
     ToplevelTagManager(bwl.proto.xdg_toplevel_tag_v1.XdgToplevelTagManagerV1Request)
+    Exporter(bwl.proto.xdg_foreign_v2.ZxdgExporterV2Request)
+    Importer(bwl.proto.xdg_foreign_v2.ZxdgImporterV2Request)
+    Exported(bwl.proto.xdg_foreign_v2.ZxdgExportedV2Request)
+    Imported(bwl.proto.xdg_foreign_v2.ZxdgImportedV2Request)
+    DialogManager(bwl.proto.xdg_dialog_v1.XdgWmDialogV1Request)
+    Dialog(bwl.proto.xdg_dialog_v1.XdgDialogV1Request)
 }
 
 priv fn decode_surface_ext(interface: str, version: u32, opcode: u16, mut r: WireReader, data: [u8], fds: [i32]) -> Option<SurfaceExtRequest> fails { WireError, RequestTooNew } {
@@ -150,6 +156,36 @@ priv fn decode_surface_ext(interface: str, version: u32, opcode: u16, mut r: Wir
             let found = bwl.proto.xdg_toplevel_tag_v1.decode_xdg_toplevel_tag_manager_v1_request(opcode, mut r, data, fds)?
             found.map { move q => SurfaceExtRequest.ToplevelTagManager(q) }
         }
+        "zxdg_exporter_v2" => {
+            check_since(version, bwl.proto.xdg_foreign_v2.zxdg_exporter_v2_request_since(opcode))?
+            let found = bwl.proto.xdg_foreign_v2.decode_zxdg_exporter_v2_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.Exporter(q) }
+        }
+        "zxdg_importer_v2" => {
+            check_since(version, bwl.proto.xdg_foreign_v2.zxdg_importer_v2_request_since(opcode))?
+            let found = bwl.proto.xdg_foreign_v2.decode_zxdg_importer_v2_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.Importer(q) }
+        }
+        "zxdg_exported_v2" => {
+            check_since(version, bwl.proto.xdg_foreign_v2.zxdg_exported_v2_request_since(opcode))?
+            let found = bwl.proto.xdg_foreign_v2.decode_zxdg_exported_v2_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.Exported(q) }
+        }
+        "zxdg_imported_v2" => {
+            check_since(version, bwl.proto.xdg_foreign_v2.zxdg_imported_v2_request_since(opcode))?
+            let found = bwl.proto.xdg_foreign_v2.decode_zxdg_imported_v2_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.Imported(q) }
+        }
+        "xdg_wm_dialog_v1" => {
+            check_since(version, bwl.proto.xdg_dialog_v1.xdg_wm_dialog_v1_request_since(opcode))?
+            let found = bwl.proto.xdg_dialog_v1.decode_xdg_wm_dialog_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.DialogManager(q) }
+        }
+        "xdg_dialog_v1" => {
+            check_since(version, bwl.proto.xdg_dialog_v1.xdg_dialog_v1_request_since(opcode))?
+            let found = bwl.proto.xdg_dialog_v1.decode_xdg_dialog_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => SurfaceExtRequest.Dialog(q) }
+        }
         _ => .None
     }
 }
@@ -186,6 +222,16 @@ priv fn compositor_on_surface_ext(mut c: Compositor, at: Target, request: Surfac
         .TearingManager(q) => compositor_on_tearing_manager(mut c, at, q)?
         .TearingControl(q) => compositor_on_tearing_control(mut c, at, q)?
         .ToplevelTagManager(q) => compositor_on_toplevel_tag_manager(mut c, at, q, mut out)?
+        .Exporter(q) => compositor_on_exporter(mut c, at, q)?
+        .Importer(q) => compositor_on_importer(mut c, at, q)?
+        .Exported(.Destroy) => {
+            compositor_revoke_export(mut c, ref_of(at, at.object))
+            c.desktop.exports.retain({ e => !is_target(e.of, at) })
+            compositor_drop_object(mut c, at)
+        }
+        .Imported(q) => compositor_on_imported(mut c, at, q)?
+        .DialogManager(q) => compositor_on_dialog_manager(mut c, at, q)?
+        .Dialog(q) => compositor_on_dialog(mut c, at, q)
     }
 }
 
@@ -1019,6 +1065,178 @@ priv fn Compositor.set_toplevel_tags(mut c: Compositor, surface: SurfaceId, move
 priv fn toplevel_text(text: str) -> Option<str> {
     if text.is_empty() { return .None }
     .Some(text[..text.floor_char_boundary(MAX_TOPLEVEL_TAG_BYTES)].clone())
+}
+
+// Windows that belong to those of other clients, and dialogs.
+
+/// A zxdg_exported_v2 whose window is there.
+priv struct ExportRec {
+    of: ObjectRef
+    handle: str
+    surface: SurfaceId
+}
+
+/// A zxdg_imported_v2. `export` is absent once what it imported is gone, or if there never was such a thing.
+priv struct ImportRec {
+    of: ObjectRef
+    export: Option<ObjectRef>
+    /// The windows it made children of the imported one.
+    children: Vec<SurfaceId> = []
+}
+
+/// An xdg_dialog_v1 whose toplevel is there.
+@derive(Copy)
+priv struct DialogRec {
+    of: ObjectRef
+    surface: SurfaceId
+    modal: bool = false
+}
+
+priv fn is_toplevel(c: Compositor, surface: SurfaceId) -> bool { c.surfaces.get_view(surface) is .Some(state) && state.toplevel.is_some() }
+
+priv fn compositor_on_exporter(mut c: Compositor, at: Target, q: bwl.proto.xdg_foreign_v2.ZxdgExporterV2Request) needs { SocketIo } fails { Fault } {
+    match q {
+        .Destroy => compositor_drop_object(mut c, at)
+        .ExportToplevel { id, surface } => {
+            let rec = compositor_surface_arg(c, at.client, surface)?
+            if !is_toplevel(c, rec.surface) { fail fault(at.object, bwl.proto.xdg_foreign_v2.ZXDG_EXPORTER_V2_ERROR_INVALID_SURFACE, "only an xdg_toplevel can be exported") }
+            compositor_add_object(mut c, at.client, id, bwl.proto.xdg_foreign_v2.ZXDG_EXPORTED_V2_INTERFACE, at.version, 0)?
+            // As hard to guess as an activation token, and never one.
+            let handle = compositor_fresh_token(mut c)
+            compositor_emit(mut c, at.client) { mut w => try bwl.proto.xdg_foreign_v2.encode_zxdg_exported_v2_handle(mut w, id, handle) }
+            c.desktop.exports.push(ExportRec { of: ref_of(at, id), handle: move handle, surface: rec.surface })
+        }
+    }
+}
+
+priv fn compositor_on_importer(mut c: Compositor, at: Target, q: bwl.proto.xdg_foreign_v2.ZxdgImporterV2Request) needs { SocketIo } fails { Fault } {
+    match q {
+        .Destroy => compositor_drop_object(mut c, at)
+        .ImportToplevel { id, handle } => {
+            compositor_add_object(mut c, at.client, id, bwl.proto.xdg_foreign_v2.ZXDG_IMPORTED_V2_INTERFACE, at.version, 0)?
+            // A handle from another World is as good as none, and nothing tells the client which it was.
+            let world = c.homes.lookup(at.client.raw)
+            let export: Option<ObjectRef> = match c.desktop.exports.find_index({ e => e.handle == handle && c.homes.lookup(e.of.client.raw) == world }) {
+                .Some(i) => .Some(c.desktop.exports[i].of)
+                .None => .None
+            }
+            if export is .None { compositor_emit(mut c, at.client) { mut w => try bwl.proto.xdg_foreign_v2.encode_zxdg_imported_v2_destroyed(mut w, id) } }
+            c.desktop.imports.push(ImportRec { of: ref_of(at, id), export })
+        }
+    }
+}
+
+priv fn compositor_on_imported(mut c: Compositor, at: Target, q: bwl.proto.xdg_foreign_v2.ZxdgImportedV2Request) fails { Fault } {
+    let .Some(i) = c.desktop.imports.find_index({ m => is_target(m.of, at) }) else { fail bad_object(at.object) }
+    match q {
+        .Destroy => {
+            compositor_end_import(mut c, i)
+            c.desktop.imports.try_remove(i)
+            compositor_drop_object(mut c, at)
+        }
+        .SetParentOf { surface } => {
+            let child = compositor_surface_arg(c, at.client, surface)?.surface
+            if !is_toplevel(c, child) { fail fault(at.object, bwl.proto.xdg_foreign_v2.ZXDG_IMPORTED_V2_ERROR_INVALID_SURFACE, "only an xdg_toplevel has a parent") }
+            let .Some(parent) = c.imported_window(i) else { return }
+            // Two windows that would own each other stay as they are.
+            if (try c.surfaces.toplevel_set_parent(child, .Some(parent))).is_err() { return }
+            compositor_disown(mut c, child)
+            c.desktop.imports[i].children.push(child)
+            compositor_tell(mut c, .ForeignParentChanged { surface: child, parent: .Some(parent) })
+        }
+    }
+}
+
+/// The window the import at `i` stands for.
+priv fn Compositor.imported_window(c: Compositor, i: u64) -> Option<SurfaceId> {
+    let .Some(export) = c.desktop.imports[i].export else { return .None }
+    let .Some(k) = c.desktop.exports.find_index({ e => e.of == export }) else { return .None }
+    .Some(c.desktop.exports[k].surface)
+}
+
+/// Takes `child` from the import that gave it its parent. Returns whether there was one.
+priv fn compositor_disown(mut c: Compositor, child: SurfaceId) -> bool {
+    let owned = c.desktop.imports.any({ m => m.children.contains(child) })
+    if owned { for m in mut c.desktop.imports { m.children.retain({ s => s != child }) } }
+    owned
+}
+
+/// Ends what the import at `i` set up: its children have no parent any more.
+priv fn compositor_end_import(mut c: Compositor, i: u64) {
+    for child in std.mem.replace(mut c.desktop.imports[i].children, []) {
+        if (try c.surfaces.toplevel_set_parent(child, .None)).is_ok() { compositor_tell(mut c, .ForeignParentChanged { surface: child, parent: .None }) }
+    }
+}
+
+/// Tells whoever imported this that it is gone.
+priv fn compositor_revoke_export(mut c: Compositor, export: ObjectRef) needs { SocketIo } {
+    for i in 0..c.desktop.imports.len() {
+        if c.desktop.imports[i].export == .Some(export) { compositor_revoke_import(mut c, i) }
+    }
+}
+
+priv fn compositor_revoke_import(mut c: Compositor, i: u64) needs { SocketIo } {
+    let of = c.desktop.imports[i].of
+    compositor_end_import(mut c, i)
+    c.desktop.imports[i].export = .None
+    compositor_emit(mut c, of.client) { mut w => try bwl.proto.xdg_foreign_v2.encode_zxdg_imported_v2_destroyed(mut w, of.obj) }
+}
+
+/// Forgets the relations of a toplevel that ends, while its children still know it.
+priv fn compositor_forget_family(mut c: Compositor, surface: SurfaceId) needs { SocketIo } {
+    compositor_disown(mut c, surface)
+    for e in [e.of for e in c.desktop.exports if e.surface == surface] { compositor_revoke_export(mut c, e) }
+    c.desktop.exports.retain({ e => e.surface != surface })
+    c.desktop.dialogs.retain({ d => d.surface != surface })
+}
+
+/// Says who the children of an exported window belong to after it was unmapped, which left them to its own parent.
+priv fn compositor_follow_imports(mut c: Compositor, surface: SurfaceId) {
+    for i in 0..c.desktop.imports.len() {
+        if c.imported_window(i) != .Some(surface) { continue }
+        for child in std.mem.replace(mut c.desktop.imports[i].children, []) {
+            let .Some(state) = c.surfaces.get_view(child) else { continue }
+            let .Some(top) = state.toplevel else { continue }
+            let parent = top.parent
+            compositor_tell(mut c, .ForeignParentChanged { surface: child, parent })
+        }
+    }
+}
+
+/// Ends the imports between a client that leaves its World and those that stay.
+priv fn compositor_part_imports(mut c: Compositor, client: ClientId) needs { SocketIo } {
+    for i in 0..c.desktop.imports.len() {
+        let .Some(export) = c.desktop.imports[i].export else { continue }
+        if (export.client == client) != (c.desktop.imports[i].of.client == client) { compositor_revoke_import(mut c, i) }
+    }
+}
+
+priv fn compositor_is_modal(c: Compositor, surface: SurfaceId) -> bool { c.desktop.dialogs.any({ d => d.surface == surface && d.modal }) }
+
+priv fn compositor_on_dialog_manager(mut c: Compositor, at: Target, q: bwl.proto.xdg_dialog_v1.XdgWmDialogV1Request) fails { Fault } {
+    match q {
+        .Destroy => compositor_drop_object(mut c, at)
+        .GetXdgDialog { id, toplevel } => {
+            let surface = compositor_toplevel_arg(c, at.client, toplevel)?
+            if c.desktop.dialogs.any({ d => d.surface == surface }) {
+                fail fault(at.object, bwl.proto.xdg_dialog_v1.XDG_WM_DIALOG_V1_ERROR_ALREADY_USED, "the toplevel has a dialog object")
+            }
+            compositor_add_object(mut c, at.client, id, bwl.proto.xdg_dialog_v1.XDG_DIALOG_V1_INTERFACE, at.version, 0)?
+            c.desktop.dialogs.push(DialogRec { of: ref_of(at, id), surface })
+        }
+    }
+}
+
+/// Handles a request to a dialog, which does nothing once its toplevel is gone.
+priv fn compositor_on_dialog(mut c: Compositor, at: Target, q: bwl.proto.xdg_dialog_v1.XdgDialogV1Request) {
+    let modal = q is .SetModal
+    if c.desktop.dialogs.find_index({ d => is_target(d.of, at) }) is .Some(i) {
+        let before = c.desktop.dialogs[i]
+        c.desktop.dialogs[i].modal = modal
+        if before.modal != modal { compositor_tell(mut c, .WindowModalChanged { surface: before.surface, modal }) }
+        if q is .Destroy { c.desktop.dialogs.try_remove(i) }
+    }
+    if q is .Destroy { compositor_drop_object(mut c, at) }
 }
 
 // What extends one wl_surface.

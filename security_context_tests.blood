@@ -87,7 +87,7 @@ test "security context: a sandboxed client joins the World without its privilege
                 .Some(found) => found.2
                 .None => .Core
             }
-            let privileged = class is .Screencopy | .ImageCopyCapture | .DataControl | .VirtualKeyboard | .SessionLock | .LayerShell | .SecurityContext
+            let privileged = class is .Screencopy | .ImageCopyCapture | .DataControl | .VirtualKeyboard | .SessionLock | .LayerShell | .SecurityContext | .ForeignToplevel | .OutputControl
             assert some.contains(g) == !privileged
             if !privileged { continue }
             refused.push(g.1.clone())
@@ -97,7 +97,7 @@ test "security context: a sandboxed client joins the World without its privilege
             peer_turn(mut c, mut poller, mut seen)?
             assert_ended(mut forger, PEER_REGISTRY, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_OBJECT)?
         }
-        assert refused.len() == 8 && refused.contains("wp_security_context_manager_v1") && some.len() == all.len() - 8
+        assert refused.len() == 14 && refused.contains("wp_security_context_manager_v1") && some.len() == all.len() - 14
         // The sandbox changes nothing for anybody else, and agents have no part in it.
         assert still_open(mut h)? && still_open(mut q)? && still_open(mut a)?
         assert live_globals(a)? == before && !before.any({ g => g.1 == "wp_security_context_manager_v1" })
@@ -383,17 +383,87 @@ test "security context fuzz: random requests and descriptors end at most their c
     }
 }
 
-test "security context: the kernel's table tells a listening stream socket from every other" {
-    let table = """
-        Num       RefCount Protocol Flags    Type St Inode Path
-        0000000000000000: 00000002 00000000 00010000 0001 01 41234 /run/user/1000/box
-        0000000000000000: 00000003 00000000 00000000 0001 03    77
-        0000000000000000: 00000002 00000000 00010000 0005 01 88 @seqpacket 99
-        """
-    assert lists_unix_listener(table, "socket:[41234]")
-    // One that is connected, one of whole packets, a word of a path, part of a number, and what is no socket.
-    for link in ["socket:[77]", "socket:[88]", "socket:[99]", "socket:[4123]", "socket:[]", "socket:[", "pipe:[41234]", "/run/user/1000/box", ""] {
-        assert !lists_unix_listener(table, link)
+/// Whether the socket or file behind `fd` does not block, by the flags the kernel shows.
+priv fn never_blocks(fd: i32) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for line in std.sys.Fs.read_text("/proc/self/fdinfo/$fd")?.lines() {
+        // Octal: O_NONBLOCK is 04000.
+        if line.starts_with("flags:") { return line.byte(line.len() - 4) & 4 == 4 }
+    }
+    false
+}
+
+test "security context: adopting a listening stream socket keeps it from blocking, and every other descriptor is refused as it is" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live } {
+        let dir = short_dir_open("sa")?
+        defer short_dir_close(move dir)
+        let listener = std.sys.Unix.listen_with_mode(short_dir_join(dir, "box"), 8, 0o600u32)?
+        defer std.sys.Net.close_quiet(move listener)
+        let raw = listener.borrow().raw_fd()
+        assert !never_blocks(raw)?
+        scm_adopt_listener(raw)?
+        assert never_blocks(raw)?
+        // This would wait for ever on the socket as it was made.
+        assert SocketIo.accept(raw)?.is_none()
+        let guest = std.sys.Unix.connect(short_dir_join(dir, "box"))?
+        defer std.sys.Net.close_quiet(move guest)
+        let .Some(host) = SocketIo.accept(raw)? else { fail std.NotFound {} }
+        // Neither end of a connection listens, nor does what listens for the network, a file or nothing at all.
+        let tcp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move tcp)
+        let memfd = memfd_from_bytes(c"bwl-context", [1], false)?
+        defer std.sys.Net.close_quiet(move memfd)
+        let refused: Vec<(i32, i32)> = [(guest.borrow().raw_fd(), 22), (host, 22), (tcp.borrow().raw_fd(), 22), (memfd.borrow().raw_fd(), 88), (-1, 9)]
+        for (fd, code) in refused {
+            let before = if fd < 0 { false } else { never_blocks(fd)? }
+            let done = try scm_adopt_listener(fd)
+            assert done is .Err(e) && e.code == code
+            assert fd < 0 || never_blocks(fd)? == before
+        }
+        SocketIo.close_fd(host)
+    }
+}
+
+@timeout(ms: 60000)
+test "security context: a creator that clears the flag on its copy of the socket cannot have the compositor wait on it" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("sn")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let path = short_dir_join(dir, "box")
+        let listener = std.sys.Unix.listen_with_mode(path, 8, 0o600u32)?
+        defer std.sys.Net.close_quiet(move listener)
+        let (ended, hold) = scm_pipe_nonblock()?
+        defer {
+            std.sys.Net.close_quiet(move ended)
+            std.sys.Net.close_quiet(move hold)
+        }
+        let (listen_fd, close_fd) = (listener.borrow().raw_fd(), ended.borrow().raw_fd())
+        // The operation by itself: nobody waits, and without the flag it would wait for somebody.
+        std.sys.Net.set_nonblocking(listener, false)?
+        provide { RearmedSocketIo } { assert SocketIo.accept(listen_fd)?.is_none() }
+        assert never_blocks(listen_fd)?
+        let h = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut h)
+        peer_send(h) { mut w => try bwl.proto.security_context_v1.encode_wp_security_context_manager_v1_create_listener(mut w, D_CONTEXTS, CONTEXT, listen_fd, close_fd) }?
+        commit_context(h)?
+        peer_turn(mut c, mut poller, mut seen)?
+        for _ in 0..3 {
+            // The copy clears the flag whenever it likes. The server accepts all the same, and sets it again.
+            std.sys.Net.set_nonblocking(listener, false)?
+            assert !never_blocks(listen_fd)?
+            let q = join_desktop(mut c, mut poller, path, mut seen)?
+            assert never_blocks(listen_fd)? && still_open(mut q)?
+            peer_close(mut q)
+        }
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.server.context_count() == 1 && c.server.client_count() == 1 && still_open(mut h)?
     }
 }
 

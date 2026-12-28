@@ -243,6 +243,22 @@ priv fn Server.end_listener(mut s: Server, mut poller: std.sys.Poller, at: u64) 
     if l.context is .Some(context) { close_watched(mut poller, context.close_fd) }
 }
 
+/// Another SocketIo that has every listener not block right before it accepts from it.
+///
+/// Who made the socket of a security context may hold a copy, and the flag is the socket's own: cleared there, it is
+/// cleared here. A copy can also take the connection the poller saw, and then accept would wait for the next one.
+priv layer RearmedSocketIo: SocketIo needs { SocketIo, ScmSys } {
+    fn listen(path: str, backlog: i32) -> i32 fails { std.sys.IoError } { SocketIo.listen(path, backlog)? }
+    fn accept(listener: i32) -> Option<i32> fails { std.sys.IoError } {
+        scm_adopt_listener(listener) catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+        SocketIo.accept(listener)?
+    }
+    fn recv_scm(fd: i32, mut buf: [u8], mut fds: [i32]) -> ScmRecvStep fails { std.sys.IoError } { SocketIo.recv_scm(fd, mut buf, mut fds)? }
+    fn send_scm(fd: i32, data: [u8], fds: [i32]) -> ScmSendStep fails { std.sys.IoError } { SocketIo.send_scm(fd, data, fds)? }
+    fn peer_pid(fd: i32) -> i32 { SocketIo.peer_pid(fd) }
+    fn close_fd(fd: i32) { SocketIo.close_fd(fd) }
+}
+
 priv fn close_watched(mut poller: std.sys.Poller, fd: i32) needs { std.sys.Poll, SocketIo } {
     std.sys.Poll.deregister(mut poller, fd) ?? ()
     SocketIo.close_fd(fd)

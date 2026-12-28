@@ -1,0 +1,395 @@
+/// Taskbars: zwlr-foreign-toplevel-manager-v1, and ext-foreign-toplevel-list-v1, which only lists. Each manager or list has a
+/// handle for every window with content in its client's World, whoever's it is.
+///
+/// A manager remembers what it told, and [[compositor_refresh_toplevels]] tells it the difference to what is. Nothing
+/// that changes a window has to know of taskbars, and a client that moves to another World needs no care of its own.
+namespace bwl
+
+/// The states of zwlr_foreign_toplevel_handle_v1, which are positions of bits here.
+priv const TOPLEVEL_MAXIMIZED: u32 = 1
+priv const TOPLEVEL_MINIMIZED: u32 = 2
+priv const TOPLEVEL_ACTIVATED: u32 = 4
+priv const TOPLEVEL_FULLSCREEN: u32 = 8
+
+/// A zwlr_foreign_toplevel_manager_v1 that was not stopped, or an ext_foreign_toplevel_list_v1.
+priv struct ToplevelManager {
+    /// Its `obj` is `0` once a list was destroyed whose handles live on.
+    of: ObjectRef
+    /// Whether it is an ext_foreign_toplevel_list_v1.
+    lists_only: bool
+    /// Whether it wants no new handles. Those it has are still told of their windows.
+    stopped: bool = false
+    /// The World its handles are of.
+    world: WorldId
+    handles: Vec<ToplevelHandle> = []
+}
+
+/// A zwlr_foreign_toplevel_handle_v1 or ext_foreign_toplevel_handle_v1 of a window that is there.
+priv struct ToplevelHandle {
+    /// `0` once the client destroyed it: it does not want to hear of the window again.
+    obj: u32
+    surface: SurfaceId
+    /// Which time the window had content: another time takes another handle.
+    mapping: u64
+    /// What it was told last, if anything.
+    told: Option<ToplevelFacts> = .None
+    /// The client's wl_outputs it was said to be on.
+    outputs: Vec<u32> = []
+}
+
+/// What a taskbar shows of a window.
+@derive(std.Eq)
+priv struct ToplevelFacts {
+    title: str
+    app_id: str
+    states: u32
+    /// Only a window that has a handle too.
+    parent: Option<SurfaceId>
+}
+
+/// A window of a World as its taskbars are to see it.
+priv struct TaskbarWindow {
+    surface: SurfaceId
+    mapping: u64
+    /// The registry name of its output, or `0`.
+    output: u32
+    facts: ToplevelFacts
+}
+
+/// The windows of `world` with content, oldest first.
+priv fn taskbar_windows(c: Compositor, world: WorldId) -> Vec<TaskbarWindow> {
+    let found: Vec<TaskbarWindow> = []
+    for rec in c.recs.values_view() {
+        if !rec.announced || c.homes.lookup(rec.client.raw) != .Some(world) { continue }
+        let .Some(state) = c.surfaces.get_view(rec.surface) else { continue }
+        let .Some(top) = state.toplevel else { continue }
+        let shown_as = compositor_objects_of(c, rec.slot).states
+        let states: u32 = 0
+        if shown_as.maximized { states |= TOPLEVEL_MAXIMIZED }
+        if shown_as.minimized { states |= TOPLEVEL_MINIMIZED }
+        if shown_as.activated && top.activated { states |= TOPLEVEL_ACTIVATED }
+        if shown_as.fullscreen { states |= TOPLEVEL_FULLSCREEN }
+        let facts = ToplevelFacts { title: top.title.clone(), app_id: top.app_id.clone(), states, parent: top.parent }
+        found.push(TaskbarWindow { surface: rec.surface, mapping: c.desktop.mappings.lookup(rec.surface.raw) ?? 0, output: rec.output, facts: move facts })
+    }
+    found.sort_by({ a, b => a.surface.raw.cmp(b.surface.raw) })
+    let listed = [w.surface for w in found]
+    for i in 0..found.len() {
+        if found[i].facts.parent is .Some(parent) && !listed.contains(parent) { found[i].facts.parent = .None }
+    }
+    found
+}
+
+priv fn compositor_add_toplevel_manager(mut c: Compositor, of: ObjectRef, lists_only: bool, at: u64) needs { SocketIo } {
+    let m = ToplevelManager { of, lists_only, world: c.worlds[at].config.id }
+    compositor_update_toplevels(mut c, mut m)
+    c.desktop.toplevel_managers.push(move m)
+}
+
+/// Tells every taskbar what changed about the windows of its World.
+priv fn compositor_refresh_toplevels(mut c: Compositor) needs { SocketIo } {
+    let managers = std.mem.replace(mut c.desktop.toplevel_managers, [])
+    for i in 0..managers.len() { compositor_update_toplevels(mut c, mut managers[i]) }
+    c.desktop.toplevel_managers = move managers
+    drop_empty_lists(mut c)
+}
+
+priv fn compositor_update_toplevels(mut c: Compositor, mut m: ToplevelManager) needs { SocketIo } {
+    let .Some(home) = c.homes.lookup(m.of.client.raw) else { return }
+    if c.world_suspended(home) { return }
+    if home != m.world {
+        tell_toplevels(mut c, mut m, [])
+        m.world = home
+    }
+    let windows = taskbar_windows(c, home)
+    tell_toplevels(mut c, mut m, windows)
+}
+
+/// Brings the handles of a manager in line with `windows`.
+priv fn tell_toplevels(mut c: Compositor, mut m: ToplevelManager, windows: Vec<TaskbarWindow>) needs { SocketIo } {
+    let client = m.of.client
+    for h in m.handles {
+        if h.obj == 0 || windows.any({ w => w.mapping == h.mapping }) { continue }
+        let lists_only = m.lists_only
+        compositor_emit(mut c, client) { mut w =>
+            try {
+                if lists_only {
+                    bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_handle_v1_closed(mut w, h.obj)?
+                } else {
+                    bwl.proto.wlr_foreign_toplevel_management_v1.encode_zwlr_foreign_toplevel_handle_v1_closed(mut w, h.obj)?
+                }
+            }
+        }
+    }
+    m.handles.retain({ h => windows.any({ w => w.mapping == h.mapping }) })
+    if m.lists_only {
+        for window in windows { list_toplevel(mut c, mut m, window) }
+        return
+    }
+    // A parent can be younger than its child, so parents are named once every window has its handle.
+    let changed: Vec<(u64, bool)> = []
+    for window in windows {
+        let found = m.handles.find_index({ h => h.mapping == window.mapping })
+        let i = found ?? m.handles.len()
+        if found is .None {
+            m.handles.push(ToplevelHandle { obj: compositor_add_toplevel_handle(mut c, m.of), surface: window.surface, mapping: window.mapping })
+        }
+        if m.handles[i].obj == 0 { continue }
+        let outputs = [o.obj for o in c.outputs if o.client == client && o.name == window.output]
+        let (described, adopted) = tell_toplevel(mut c, m.of, m.handles[i], window.facts, outputs)
+        m.handles[i].outputs = move outputs
+        m.handles[i].told = .Some(window.facts.clone())
+        if described || adopted { changed.push((i, adopted)) }
+    }
+    for (i, adopted) in changed {
+        let obj = m.handles[i].obj
+        let parent: Option<u32> = match m.handles[i].told {
+            .Some(facts) => toplevel_handle_of(m, facts.parent)
+            .None => .None
+        }
+        if adopted && compositor_object_version(c, client, obj) >= 3 {
+            compositor_emit(mut c, client) { mut w => try bwl.proto.wlr_foreign_toplevel_management_v1.encode_zwlr_foreign_toplevel_handle_v1_parent(mut w, obj, parent) }
+        }
+        compositor_emit(mut c, client) { mut w => try bwl.proto.wlr_foreign_toplevel_management_v1.encode_zwlr_foreign_toplevel_handle_v1_done(mut w, obj) }
+    }
+}
+
+/// Tells an ext_foreign_toplevel_list_v1 of a new window, or what changed about one it has.
+priv fn list_toplevel(mut c: Compositor, mut m: ToplevelManager, window: TaskbarWindow) needs { SocketIo } {
+    let of = m.of
+    let found = m.handles.find_index({ h => h.mapping == window.mapping })
+    if found is .None && m.stopped { return }
+    let i = found ?? m.handles.len()
+    if found is .None {
+        let interface = bwl.proto.ext_foreign_toplevel_list_v1.EXT_FOREIGN_TOPLEVEL_HANDLE_V1_INTERFACE.clone()
+        let made = try c.server.alloc_object(of.client, ObjectEntry { interface: move interface, version: compositor_object_version(c, of.client, of.obj), tag: 0 })
+        let id: u32 = if made is .Ok(new) { new } else { 0 }
+        m.handles.push(ToplevelHandle { obj: id, surface: window.surface, mapping: window.mapping })
+        let identifier = toplevel_identifier(c, window.mapping)
+        if id != 0 {
+            compositor_emit(mut c, of.client) { mut w =>
+                try {
+                    bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_list_v1_toplevel(mut w, of.obj, id)?
+                    bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_handle_v1_identifier(mut w, id, identifier)?
+                }
+            }
+        }
+    }
+    let obj = m.handles[i].obj
+    if obj == 0 { return }
+    let (new_title, new_app_id) = match m.handles[i].told {
+        .Some(told) => (told.title != window.facts.title, told.app_id != window.facts.app_id)
+        .None => (true, true)
+    }
+    if !new_title && !new_app_id { return }
+    m.handles[i].told = .Some(window.facts.clone())
+    // One at a time: a text that cannot be sent back does not cost the other.
+    if new_title { compositor_emit(mut c, of.client) { mut w => try bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_handle_v1_title(mut w, obj, window.facts.title) } }
+    if new_app_id { compositor_emit(mut c, of.client) { mut w => try bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_handle_v1_app_id(mut w, obj, window.facts.app_id) } }
+    compositor_emit(mut c, of.client) { mut w => try bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_handle_v1_done(mut w, obj) }
+}
+
+/// What every client may call a window by while it has content: 32 digits that no other window gets, nor this one the next
+/// time. The key they come from is the server's secret, so another run has others.
+priv fn toplevel_identifier(c: Compositor, mapping: u64) -> str {
+    let text: Vec<u8> = []
+    for half in 0..2u64 {
+        let seed = std.bytes.of_str("ext-foreign-toplevel")
+        seed.push_u64_le(mapping)
+        seed.push_u64_le(half)
+        text.push_hex(c.server.object_key.hash24(seed), 16, .Lower)
+    }
+    text.to_str() ?? ""
+}
+
+/// The live handle of a window, if the client kept it.
+priv fn toplevel_handle_of(m: ToplevelManager, window: Option<SurfaceId>) -> Option<u32> {
+    let .Some(surface) = window else { return .None }
+    let .Some(i) = m.handles.find_index({ h => h.surface == surface && h.obj != 0 }) else { return .None }
+    .Some(m.handles[i].obj)
+}
+
+/// Announces a new handle, or returns `0` when the client can have none.
+priv fn compositor_add_toplevel_handle(mut c: Compositor, manager: ObjectRef) -> u32 needs { SocketIo } {
+    let entry = ObjectEntry {
+        interface: bwl.proto.wlr_foreign_toplevel_management_v1.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_INTERFACE.clone(),
+        version: compositor_object_version(c, manager.client, manager.obj), tag: 0,
+    }
+    let made = try c.server.alloc_object(manager.client, move entry)
+    let .Ok(id) = made else { return 0 }
+    compositor_emit(mut c, manager.client) { mut w => try bwl.proto.wlr_foreign_toplevel_management_v1.encode_zwlr_foreign_toplevel_manager_v1_toplevel(mut w, manager.obj, id) }
+    id
+}
+
+/// Tells a handle all that changed but the parent. Returns whether anything did, and whether the parent did.
+priv fn tell_toplevel(mut c: Compositor, manager: ObjectRef, h: ToplevelHandle, now: ToplevelFacts, outputs: Vec<u32>) -> (bool, bool) needs { SocketIo } {
+    let (client, obj) = (manager.client, h.obj)
+    let fresh = h.told.is_none()
+    let before = h.told.clone() ?? ToplevelFacts { title: "", app_id: "", states: 0, parent: .None }
+    let changed = fresh
+    if fresh || before.title != now.title {
+        changed = true
+        compositor_emit(mut c, client) { mut w => try bwl.proto.wlr_foreign_toplevel_management_v1.encode_zwlr_foreign_toplevel_handle_v1_title(mut w, obj, now.title) }
+    }
+    if fresh || before.app_id != now.app_id {
+        changed = true
+        compositor_emit(mut c, client) { mut w => try bwl.proto.wlr_foreign_toplevel_management_v1.encode_zwlr_foreign_toplevel_handle_v1_app_id(mut w, obj, now.app_id) }
+    }
+    let (left, entered) = ([o for o in h.outputs if !outputs.contains(o)], [o for o in outputs if !h.outputs.contains(o)])
+    if !left.is_empty() || !entered.is_empty() {
+        changed = true
+        compositor_emit(mut c, client) { mut w =>
+            try {
+                for o in left { bwl.proto.wlr_foreign_toplevel_management_v1.encode_zwlr_foreign_toplevel_handle_v1_output_leave(mut w, obj, o)? }
+                for o in entered { bwl.proto.wlr_foreign_toplevel_management_v1.encode_zwlr_foreign_toplevel_handle_v1_output_enter(mut w, obj, o)? }
+            }
+        }
+    }
+    if fresh || before.states != now.states {
+        changed = true
+        let states: Vec<u8> = []
+        // Fullscreen came with version 2.
+        let known: u32 = if compositor_object_version(c, client, obj) >= 2 { 4 } else { 3 }
+        for state in 0..known { if now.states >> state & 1 == 1 { states.push_u32_le(state) } }
+        compositor_emit(mut c, client) { mut w => try bwl.proto.wlr_foreign_toplevel_management_v1.encode_zwlr_foreign_toplevel_handle_v1_state(mut w, obj, states) }
+    }
+    (changed, before.parent != now.parent)
+}
+
+/// A decoded request of either protocol.
+@derive(Copy)
+priv enum ToplevelRequest {
+    Manager(bwl.proto.wlr_foreign_toplevel_management_v1.ZwlrForeignToplevelManagerV1Request)
+    Handle(bwl.proto.wlr_foreign_toplevel_management_v1.ZwlrForeignToplevelHandleV1Request)
+    List(bwl.proto.ext_foreign_toplevel_list_v1.ExtForeignToplevelListV1Request)
+    Listed(bwl.proto.ext_foreign_toplevel_list_v1.ExtForeignToplevelHandleV1Request)
+}
+
+priv fn decode_toplevels(interface: str, version: u32, opcode: u16, mut r: WireReader, data: [u8], fds: [i32]) -> Option<ToplevelRequest> fails { WireError, RequestTooNew } {
+    match interface {
+        "zwlr_foreign_toplevel_manager_v1" => {
+            check_since(version, bwl.proto.wlr_foreign_toplevel_management_v1.zwlr_foreign_toplevel_manager_v1_request_since(opcode))?
+            let found = bwl.proto.wlr_foreign_toplevel_management_v1.decode_zwlr_foreign_toplevel_manager_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => ToplevelRequest.Manager(q) }
+        }
+        "zwlr_foreign_toplevel_handle_v1" => {
+            check_since(version, bwl.proto.wlr_foreign_toplevel_management_v1.zwlr_foreign_toplevel_handle_v1_request_since(opcode))?
+            let found = bwl.proto.wlr_foreign_toplevel_management_v1.decode_zwlr_foreign_toplevel_handle_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => ToplevelRequest.Handle(q) }
+        }
+        "ext_foreign_toplevel_list_v1" => {
+            check_since(version, bwl.proto.ext_foreign_toplevel_list_v1.ext_foreign_toplevel_list_v1_request_since(opcode))?
+            let found = bwl.proto.ext_foreign_toplevel_list_v1.decode_ext_foreign_toplevel_list_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => ToplevelRequest.List(q) }
+        }
+        "ext_foreign_toplevel_handle_v1" => {
+            check_since(version, bwl.proto.ext_foreign_toplevel_list_v1.ext_foreign_toplevel_handle_v1_request_since(opcode))?
+            let found = bwl.proto.ext_foreign_toplevel_list_v1.decode_ext_foreign_toplevel_handle_v1_request(opcode, mut r, data, fds)?
+            found.map { move q => ToplevelRequest.Listed(q) }
+        }
+        _ => .None
+    }
+}
+
+priv fn compositor_on_toplevels(mut c: Compositor, at: Target, request: ToplevelRequest) needs { SocketIo } fails { Fault } {
+    match request {
+        .Manager(.Stop) => {
+            compositor_emit(mut c, at.client) { mut w => try bwl.proto.wlr_foreign_toplevel_management_v1.encode_zwlr_foreign_toplevel_manager_v1_finished(mut w, at.object) }
+            c.desktop.toplevel_managers.retain({ m => !is_target(m.of, at) })
+            compositor_drop_object(mut c, at)
+        }
+        .List(.Stop) => {
+            let .Some(i) = c.desktop.toplevel_managers.find_index({ m => is_target(m.of, at) }) else { return }
+            if !c.desktop.toplevel_managers[i].stopped {
+                c.desktop.toplevel_managers[i].stopped = true
+                compositor_emit(mut c, at.client) { mut w => try bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_list_v1_finished(mut w, at.object) }
+            }
+        }
+        .List(.Destroy) => {
+            for m in mut c.desktop.toplevel_managers {
+                if !is_target(m.of, at) { continue }
+                m.stopped = true
+                m.of.obj = 0
+            }
+            drop_empty_lists(mut c)
+            compositor_drop_object(mut c, at)
+        }
+        .Handle(.Destroy) | .Listed(.Destroy) => {
+            for m in mut c.desktop.toplevel_managers {
+                if m.of.client != at.client { continue }
+                for h in mut m.handles { if h.obj == at.object { h.obj = 0 } }
+            }
+            drop_empty_lists(mut c)
+            compositor_drop_object(mut c, at)
+        }
+        .Handle(q) => {
+            let action = toplevel_action(c, at, q)?
+            // The window may be gone, or the manager stopped: such a handle does nothing.
+            let .Some(surface) = window_of_handle(c, at) else { return }
+            if c.recs.lookup(surface.raw) is .Some(rec) && rec.announced { compositor_tell(mut c, .ForeignToplevelAction { surface, client: at.client, action }) }
+        }
+    }
+}
+
+/// Forgets the lists that are gone and have no live handle left.
+priv fn drop_empty_lists(mut c: Compositor) {
+    c.desktop.toplevel_managers.retain({ m => m.of.obj != 0 || m.handles.any({ h => h.obj != 0 }) })
+}
+
+priv fn window_of_handle(c: Compositor, at: Target) -> Option<SurfaceId> {
+    for m in c.desktop.toplevel_managers {
+        if m.of.client != at.client { continue }
+        if m.handles.find_index({ h => h.obj == at.object }) is .Some(i) { return .Some(m.handles[i].surface) }
+    }
+    .None
+}
+
+/// What a request asks for, once its arguments are found to be right.
+priv fn toplevel_action(c: Compositor, at: Target, q: bwl.proto.wlr_foreign_toplevel_management_v1.ZwlrForeignToplevelHandleV1Request) -> ToplevelAction fails { Fault } {
+    match q {
+        .SetMaximized => .Maximize { enabled: true }
+        .UnsetMaximized => .Maximize { enabled: false }
+        .SetMinimized => .Minimize { enabled: true }
+        .UnsetMinimized => .Minimize { enabled: false }
+        .SetFullscreen { output } => {
+            let wanted: Option<u32> = match output {
+                .Some(id) => {
+                    let name = compositor_output_arg(c, at.client, id)?
+                    match compositor_output_desc(c, at.client, name) {
+                        .Some(desc) => .Some(desc.id)
+                        .None => .None
+                    }
+                }
+                .None => .None
+            }
+            .Fullscreen { enabled: true, output: wanted }
+        }
+        .UnsetFullscreen => .Fullscreen { enabled: false, output: .None }
+        .Activate { seat } => {
+            compositor_tag_of(c, at.client, seat, bwl.proto.wayland.WL_SEAT_INTERFACE)?
+            .Activate
+        }
+        .Close => .Close
+        .SetRectangle { surface, x, y, width, height } => {
+            let rec = compositor_surface_arg(c, at.client, surface)?
+            if width < 0 || height < 0 {
+                fail fault(at.object, bwl.proto.wlr_foreign_toplevel_management_v1.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_ERROR_INVALID_RECTANGLE, "a rectangle of ${width}x${height}")
+            }
+            let rect: Option<Rect> = if width == 0 && height == 0 { .None } else { .Some(Rect { x, y, width, height }) }
+            .SetRectangle { surface: rec.surface, rect }
+        }
+        .Destroy => fail bad_object(at.object)
+    }
+}
+
+/// Forgets a wl_output a client released, before its ID names something else.
+priv fn compositor_forget_output_object(mut c: Compositor, at: Target) {
+    for m in mut c.desktop.toplevel_managers {
+        if m.of.client != at.client { continue }
+        for h in mut m.handles { h.outputs.retain({ o => o != at.object }) }
+    }
+    for m in mut c.desktop.workspace_managers {
+        if m.of.client != at.client { continue }
+        for g in mut m.groups { g.outputs.retain({ o => o != at.object }) }
+    }
+}

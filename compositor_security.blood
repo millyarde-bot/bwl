@@ -15,7 +15,7 @@ priv const GLOBAL_COUNT: u32 = 11
 priv const FIRST_OUTPUT_GLOBAL: u32 = 7
 
 /// Names of [[Compositor]]'s `extensions` start here.
-priv const EXTENSION_GLOBAL_BASE: u32 = 64
+priv const EXTENSION_GLOBAL_BASE: u32 = 128
 
 /// Names of later outputs start here. None is used twice, so a late bind cannot reach another output.
 priv const NEXT_OUTPUT_GLOBAL: u32 = 256
@@ -191,6 +191,10 @@ priv fn compositor_bind_global(mut c: Compositor, at: Target, name: u32, id: Unt
             )
         }
         "wp_color_manager_v1" => compositor_emit(mut c, client) { mut w => try put_color_caps(mut w, obj) }
+        "ext_workspace_manager_v1" => compositor_add_workspace_manager(mut c, ObjectRef { client, obj }, home)
+        "zwlr_foreign_toplevel_manager_v1" => compositor_add_toplevel_manager(mut c, ObjectRef { client, obj }, false, home)
+        "ext_foreign_toplevel_list_v1" => compositor_add_toplevel_manager(mut c, ObjectRef { client, obj }, true, home)
+        "zwlr_output_manager_v1" => compositor_add_output_manager(mut c, ObjectRef { client, obj }, home)
         "wp_presentation" => compositor_emit(mut c, client) { mut w => try bwl.proto.presentation_time.encode_wp_presentation_clock_id(mut w, obj, CLOCK_MONOTONIC) }
         _ => ()
     }
@@ -198,7 +202,7 @@ priv fn compositor_bind_global(mut c: Compositor, at: Target, name: u32, id: Unt
 
 // The desktop protocols of `CompositorConfig.desktop_protocols`.
 
-priv const DESKTOP_GLOBAL_COUNT: u32 = 27
+priv const DESKTOP_GLOBAL_COUNT: u32 = 37
 
 /// `CLOCK_MONOTONIC`, the clock of the timestamps clients get.
 priv const CLOCK_MONOTONIC: u32 = 1
@@ -234,6 +238,16 @@ priv fn desktop_global_at(name: u32) -> Option<(str, u32, GlobalClass)> {
         23 => .Some((bwl.proto.ext_background_effect_v1.EXT_BACKGROUND_EFFECT_MANAGER_V1_INTERFACE, 1, .Core))
         25 => .Some((bwl.proto.xdg_toplevel_tag_v1.XDG_TOPLEVEL_TAG_MANAGER_V1_INTERFACE, 1, .XdgShell))
         26 => .Some((bwl.proto.security_context_v1.WP_SECURITY_CONTEXT_MANAGER_V1_INTERFACE, 1, .SecurityContext))
+        27 => .Some((bwl.proto.ext_workspace_v1.EXT_WORKSPACE_MANAGER_V1_INTERFACE, 1, .ForeignToplevel))
+        28 => .Some((bwl.proto.wlr_foreign_toplevel_management_v1.ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1_INTERFACE, 3, .ForeignToplevel))
+        29 => .Some((bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_MANAGER_V1_INTERFACE, 4, .OutputControl))
+        30 => .Some((bwl.proto.wlr_output_power_management_v1.ZWLR_OUTPUT_POWER_MANAGER_V1_INTERFACE, 1, .OutputControl))
+        31 => .Some((bwl.proto.wlr_data_control_v1.ZWLR_DATA_CONTROL_MANAGER_V1_INTERFACE, 2, .DataControl))
+        32 => .Some((bwl.proto.xdg_foreign_v2.ZXDG_EXPORTER_V2_INTERFACE, 1, .XdgShell))
+        33 => .Some((bwl.proto.xdg_foreign_v2.ZXDG_IMPORTER_V2_INTERFACE, 1, .XdgShell))
+        34 => .Some((bwl.proto.xdg_dialog_v1.XDG_WM_DIALOG_V1_INTERFACE, 1, .XdgShell))
+        35 => .Some((bwl.proto.pointer_gestures_v1.ZWP_POINTER_GESTURES_V1_INTERFACE, 3, .Core))
+        36 => .Some((bwl.proto.ext_foreign_toplevel_list_v1.EXT_FOREIGN_TOPLEVEL_LIST_V1_INTERFACE, 1, .ForeignToplevel))
         _ => .None
     }
 }
@@ -295,7 +309,7 @@ pub fn Compositor.client_security_context(c: Compositor, client: ClientId) -> Op
 }
 
 priv fn compositor_on_security(mut c: Compositor, mut poller: std.sys.Poller, at: Target, request: SecurityRequest)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs } fails { Fault } {
+    needs { std.sys.Poll, SocketIo, ScmSys } fails { Fault } {
     match request {
         .Manager(.Destroy) => compositor_drop_object(mut c, at)
         .Manager(.CreateListener { id, listen_fd, close_fd }) => {
@@ -364,13 +378,11 @@ priv fn set_metadata(mut info: SecurityContext, at: Target, q: bwl.proto.securit
     }
 }
 
-/// Whether listen_fd is a Unix stream socket that listens, and close_fd something the poller can watch.
-priv fn is_context_socket(listen_fd: i32, close_fd: i32) -> bool needs { std.sys.Poll, std.sys.Fs } {
+/// Whether listen_fd is a Unix stream socket that listens, which it then does without blocking, and close_fd something
+/// the poller can watch.
+priv fn is_context_socket(listen_fd: i32, close_fd: i32) -> bool needs { std.sys.Poll, ScmSys } {
+    if (try scm_adopt_listener(listen_fd)).is_err() { return false }
     try {
-        let link = std.sys.Fs.read_link("/proc/self/fd/$listen_fd")?
-        // Paths in it need not be text.
-        let table = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/net/unix")?)
-        if !lists_unix_listener(table, link) { return false }
         let probe = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut probe) ?? () }
         std.sys.Poll.register(mut probe, close_fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
@@ -378,18 +390,6 @@ priv fn is_context_socket(listen_fd: i32, close_fd: i32) -> bool needs { std.sys
     } catch {
         std.sys.IoError { .. } => false,
     }
-}
-
-/// Whether the kernel's table of Unix sockets has the one a descriptor links to, as "socket:[inode]", listening for streams.
-priv fn lists_unix_listener(table: str, link: str) -> bool {
-    if !link.starts_with("socket:[") || !link.ends_with("]") { return false }
-    let inode = link[8..link.len() - 1]
-    for line in table.lines() {
-        // Num RefCount Protocol Flags Type St Inode Path. A path may hold anything, but comes last.
-        let fields = [word.clone() for word in line.split(" ") if !word.is_empty()]
-        if fields.len() >= 7 && fields[6] == inode { return fields[3] == "00010000" && fields[4] == "0001" }
-    }
-    false
 }
 
 priv fn close_draft(draft: ContextDraft) needs { SocketIo } {
