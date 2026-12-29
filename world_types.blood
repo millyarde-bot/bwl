@@ -112,7 +112,10 @@ pub struct WorldConfig {
     pub id: WorldId
     pub kind: WorldKind
     pub socket_name: str
-    pub seat_name: str
+    /// Empty selects one primary seat named "seat0". Otherwise ids and names must be unique
+    /// and PRIMARY_SEAT must occur once. Only that seat gets spoofed focus on window map;
+    /// the owner focuses additional seats explicitly.
+    pub seats: Vec<SeatConfig> = []
     pub focus_policy: FocusPolicy
     pub visible_pacing: FramePacingPolicy = .VblankDriven
     pub hidden_pacing: FramePacingPolicy

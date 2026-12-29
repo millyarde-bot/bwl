@@ -3,14 +3,25 @@ namespace bwl
 
 test "WorldConfig keeps hidden pacing distinct from projection and output geometry" {
     let agent = WorldConfig {
-        id: WorldId { raw: 2 }, kind: .Agent, socket_name: "wayland-2", seat_name: "seat2",
+        id: WorldId { raw: 2 }, kind: .Agent, socket_name: "wayland-2", seats: [SeatConfig { name: "seat2" }],
         focus_policy: .PerClientSpoofed, hidden_pacing: .TimerPaced {}, globals: GlobalScopePolicy.agent(),
         initial_outputs: [OutputDescriptor { id: 1, name: "AGENT-1", width: 1920, height: 1080, synthetic: true }],
     }
     let human = WorldConfig {
-        id: WorldId { raw: 1 }, kind: .Human, socket_name: "wayland-1", seat_name: "seat1",
+        id: WorldId { raw: 1 }, kind: .Human, socket_name: "wayland-1", seats: [SeatConfig { name: "seat1" }],
         focus_policy: .SingleActive, hidden_pacing: .HiddenHuman {}, globals: GlobalScopePolicy.human(),
     }
+    let primary = SeatConfig {}
+    assert primary.id == PRIMARY_SEAT && primary.name == "seat0" && primary.keymap.is_none()
+    assert primary.repeat_rate.is_none() && primary.repeat_delay_ms.is_none()
+    let extra = SeatConfig { id: SeatId { raw: 1 }, name: "seat1" }
+    check_seats([])?
+    check_seats([extra.clone(), primary.clone()])?
+    assert (try check_seats([extra.clone()])).is_err()
+    assert (try check_seats([primary.clone(), SeatConfig { name: "seat2" }])).is_err()
+    assert (try check_seats([primary.clone(), SeatConfig { id: extra.id }])).is_err()
+    assert (try check_seats([SeatConfig { name: "" }])).is_err()
+    assert (try check_seats([SeatConfig { repeat_rate: .Some(-1) }])).is_err()
     assert human.id != agent.id
     assert agent.visible_pacing is .VblankDriven && human.visible_pacing is .VblankDriven
     assert agent.hidden_pacing == .TimerPaced { interval_ms: 16 }

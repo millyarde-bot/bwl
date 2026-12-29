@@ -1,0 +1,31 @@
+/// Seat identities and input in a World.
+namespace bwl
+
+/// Chosen by the owner, stable within its World. Not a registry name or a wire object id.
+@derive(Copy, std.Eq, std.Show)
+pub struct SeatId { pub raw: u32 }
+
+/// The seat used by input calls that do not name a seat.
+pub const PRIMARY_SEAT: SeatId = SeatId { raw: 0 }
+
+/// A named wl_seat. Omitted keyboard settings inherit the World's defaults independently.
+pub struct SeatConfig {
+    pub id: SeatId = PRIMARY_SEAT
+    pub name: str = "seat0"
+    pub keymap: Option<str> = .None
+    pub repeat_rate: Option<i32> = .None
+    pub repeat_delay_ms: Option<i32> = .None
+}
+
+/// One input for a seat in the target surface's World. Pointer coordinates are surface-local.
+pub enum SeatInput {
+    Focus
+    Key { time_ms: u32, key: u32, pressed: bool }
+    Modifiers { mods: ModifierState }
+    Text { text: str }
+    PointerMove { time_ms: u32, sx: Fixed, sy: Fixed }
+    PointerButton { time_ms: u32, button: u32, pressed: bool, sx: Fixed, sy: Fixed }
+    PointerScroll { time_ms: u32, dx: Fixed, dy: Fixed, sx: Fixed, sy: Fixed }
+    RelativeMotion { motion: RelativePointerMotion }
+    Gesture { time_ms: u32, gesture: PointerGesture }
+}

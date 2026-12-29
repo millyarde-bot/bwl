@@ -17,7 +17,7 @@ priv fn world_config(id: WorldId, kind: WorldKind, name: str) -> WorldConfig {
     WorldConfig {
         id, kind,
         socket_name: name.clone(),
-        seat_name: "seat-$name",
+        seats: [SeatConfig { name: "seat-$name" }],
         focus_policy: .PerClientSpoofed,
         hidden_pacing: if kind is .Human { .HiddenHuman {} } else { .TimerPaced {} },
         globals: if kind is .Human { GlobalScopePolicy.human() } else { GlobalScopePolicy.agent() },

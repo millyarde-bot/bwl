@@ -133,6 +133,17 @@ priv struct WorldOutput {
     desc: OutputDescriptor
 }
 
+/// Immutable registry and scheduling policy after the socket has been opened.
+priv struct WorldSettings {
+    priv id: WorldId
+    priv kind: WorldKind
+    priv globals: GlobalScopePolicy
+    priv focus_policy: FocusPolicy
+    priv visible_pacing: FramePacingPolicy
+    priv hidden_pacing: FramePacingPolicy
+    priv seat_name: str
+}
+
 /// What the clients of one socket share.
 priv struct WorldState {
     /// The keymap of its keyboards; without one, [[MINIMAL_XKB_KEYMAP]].
@@ -146,7 +157,11 @@ priv struct WorldState {
     deferred_leaves: Vec<SeatAction> = []
     /// A client's focus was to move while the World was frozen: thawing gives it to its newest window.
     deferred_focus: bool = false
-    config: WorldConfig
+    config: WorldSettings
+    priv seats: Vec<SeatConfig>
+    priv serials: SerialSource = SerialSource {}
+    /// A binding identity from the compositor-wide monotonic allocator, independent of SeatId.
+    priv seat_tag: u64
     seat: SeatState
     /// Surfaces are on the first one.
     outputs: Vec<WorldOutput>
@@ -503,7 +518,7 @@ priv fn default_world(path: str, config: CompositorConfig) -> WorldConfig {
         id: DEFAULT_WORLD,
         kind: .Agent,
         socket_name: path.clone(),
-        seat_name: config.seat_name.clone(),
+        seats: [SeatConfig { name: config.seat_name.clone() }],
         focus_policy: config.focus_policy,
         visible_pacing: pacing,
         hidden_pacing: pacing,
@@ -534,6 +549,7 @@ pub fn Compositor.add_world(mut c: Compositor, mut poller: std.sys.Poller, confi
     if config.kind is .Agent && config.globals != GlobalScopePolicy.agent() {
         fail .InvalidInput { detail: "an agent's World cannot have the globals of a person's" }
     }
+    check_seats(config.seats)?
     for i in 0..config.initial_outputs.len() {
         check_output(config.initial_outputs[i], config.initial_outputs.view_of()[..i])?
     }
@@ -546,6 +562,20 @@ pub fn Compositor.add_world(mut c: Compositor, mut poller: std.sys.Poller, confi
     c.push_world(config.clone())
 }
 
+priv fn check_seats(seats: [SeatConfig]) fails { CompositorError } {
+    if seats.is_empty() { return }
+    if !seats.any({ s => s.id == PRIMARY_SEAT }) { fail .InvalidInput { detail: "missing primary seat" } }
+    for i in 0..seats.len() {
+        let seat = seats[i]
+        if seat.name.is_empty() || seat.name.contains("\0") { fail .InvalidInput { detail: "invalid seat name" } }
+        if seats[..i].any({ other => other.id == seat.id || other.name == seat.name }) {
+            fail .InvalidInput { detail: "duplicate seat id or name" }
+        }
+        if (seat.repeat_rate ?? 0) < 0 || (seat.repeat_delay_ms ?? 0) < 0 { fail .InvalidInput { detail: "negative seat repeat" } }
+        if seat.keymap is .Some(text) { check_keymap(text)? }
+    }
+}
+
 priv fn Compositor.push_world(mut c: Compositor, move config: WorldConfig) {
     let outputs: Vec<WorldOutput> = []
     for desc in std.mem.replace(mut config.initial_outputs, []) {
@@ -554,9 +584,21 @@ priv fn Compositor.push_world(mut c: Compositor, move config: WorldConfig) {
     let selection_gen = compositor_take_tag(mut c)
     let primary_gen = compositor_take_tag(mut c)
     let primary_offers = compositor_take_tag(mut c)
+    let seat_tag = compositor_take_tag(mut c)
+    if config.seats.is_empty() { config.seats.push(SeatConfig {}) }
+    if config.seats.find_index({ s => s.id == PRIMARY_SEAT }) is .Some(i) && i != 0 {
+        let first = config.seats[0].clone()
+        config.seats[0] = config.seats[i].clone()
+        config.seats[i] = move first
+    }
+    let settings = WorldSettings {
+        id: config.id, kind: config.kind, globals: config.globals, focus_policy: config.focus_policy,
+        visible_pacing: config.visible_pacing, hidden_pacing: config.hidden_pacing,
+        seat_name: config.seats[0].name.clone(),
+    }
     let primary = PrimarySelectionState.new(config.id)
     c.worlds.push(WorldState {
-        seat: SeatState.new(config.focus_policy), config: move config, outputs: move outputs,
+        seat_tag, seat: SeatState.new(config.focus_policy), config: move settings, seats: move config.seats, outputs: move outputs,
         selection_gen, primary, primary_gen, primary_offers, told_gen: selection_gen, told_primary: primary_gen,
     })
 }
@@ -593,6 +635,13 @@ pub fn Compositor.world_suspended(c: Compositor, world: WorldId) -> bool {
     c.worlds[at].suspended
 }
 
+priv fn check_keymap(keymap: str) fails { CompositorError } {
+    if keymap.is_empty() || keymap.len() > MAX_KEYMAP_BYTES.to_u64() {
+        fail .InvalidInput { detail: "a keymap of ${keymap.len()} bytes" }
+    }
+    if keymap.contains("\0") { fail .InvalidInput { detail: "the keymap holds a NUL" } }
+}
+
 /// Gives the keyboards of `world`, those there are and those made later, the XKB keymap `keymap`, a text without
 /// a NUL of at most 1 MiB. bwl does not parse it. [[MINIMAL_XKB_KEYMAP]] is the one a World starts with.
 ///
@@ -603,10 +652,7 @@ pub fn Compositor.world_suspended(c: Compositor, world: WorldId) -> bool {
 pub fn Compositor.set_world_keymap(mut c: Compositor, world: WorldId, keymap: str)
     needs { SocketIo, ScmSys } fails { CompositorError } {
     let at = c.known_world(world)?
-    if keymap.is_empty() || keymap.len() > MAX_KEYMAP_BYTES.to_u64() {
-        fail .InvalidInput { detail: "a keymap of ${keymap.len()} bytes" }
-    }
-    if keymap.contains("\0") { fail .InvalidInput { detail: "the keymap holds a NUL" } }
+    check_keymap(keymap)?
     c.worlds[at].keymap = .Some(keymap.clone())
     for client in c.clients_in(world) {
         // What was lent comes back as the World's.
@@ -633,7 +679,11 @@ priv fn Compositor.clients_in(c: Compositor, world: WorldId) -> Vec<ClientId> {
 }
 
 priv fn world_keymap_text(c: Compositor, world_index: u64) -> str {
-    c.worlds[world_index].keymap.clone() ?? MINIMAL_XKB_KEYMAP
+    c.worlds[world_index].seats[0].keymap.clone() ?? (c.worlds[world_index].keymap.clone() ?? MINIMAL_XKB_KEYMAP)
+}
+
+priv fn WorldState.repeat_info(w: WorldState) -> (i32, i32) {
+    (w.seats[0].repeat_rate ?? w.repeat_rate, w.seats[0].repeat_delay_ms ?? w.repeat_delay_ms)
 }
 
 /// Whether the client's keyboards have the keymap of a virtual keyboard.
@@ -647,12 +697,12 @@ priv fn compositor_send_world_keymap(mut c: Compositor, client: ClientId) needs 
     compositor_install_keymap(mut c, client.raw, world_keymap_text(c, at))?
     // In a `SingleActive` World the modifiers go to whoever has the focus.
     if !c.worlds[at].seat.keyboard_focus.any({ f => f.client_id == client.raw }) { return }
-    compositor_with_seat(mut c, client) { mut seat, mut out => seat.repeat_modifiers(client.raw, mut out) }
+    compositor_with_seat(mut c, client) { mut seat, mut serials, mut out => seat.repeat_modifiers(mut serials, client.raw, mut out) }
 }
 
 priv fn compositor_send_repeat_info(mut c: Compositor, client: ClientId) needs { SocketIo } {
     let .Some(at) = compositor_home(c, client) else { return }
-    let (rate, delay_ms) = (c.worlds[at].repeat_rate, c.worlds[at].repeat_delay_ms)
+    let (rate, delay_ms) = c.worlds[at].repeat_info()
     for keyboard in c.worlds[at].seat.keyboards_of(client.raw) {
         if compositor_object_version(c, client, keyboard) < 4 { continue }
         compositor_emit(mut c, client) { mut w => try bwl.proto.wayland.encode_wl_keyboard_repeat_info(mut w, keyboard, rate, delay_ms) }
@@ -729,7 +779,7 @@ priv fn Compositor.leave_stands(c: Compositor, at: u64, leave: SeatAction) -> bo
 /// is told when its World thaws.
 priv fn compositor_leave_surface(mut c: Compositor, at: u64, surface: SurfaceId) needs { SocketIo } {
     let actions: Vec<SeatAction> = []
-    c.worlds[at].seat.leave_surface(surface.raw, mut actions)
+    c.worlds[at].seat.leave_surface(mut c.worlds[at].serials, surface.raw, mut actions)
     compositor_send_leaves(mut c, at, move actions)
 }
 
@@ -866,7 +916,7 @@ pub fn Compositor.rehome_client(mut c: Compositor, client: ClientId, target: Wor
     let suspended = [rec.surface for rec in c.recs.values_view() if rec.client == client && c.is_suspended(rec)]
     let (old, new) = (compositor_globals_of(c, from, client), compositor_globals_of(c, to, client))
     let left: Vec<SeatAction> = []
-    let moved = seat_take_client(mut c.worlds[from].seat, client.raw, mut left)
+    let moved = seat_take_client(mut c.worlds[from].seat, mut c.worlds[from].serials, client.raw, mut left)
     compositor_send_actions(mut c, left)
     c.server.move_client(client, target)
     c.homes.insert(client.raw, target)
@@ -887,7 +937,7 @@ pub fn Compositor.rehome_client(mut c: Compositor, client: ClientId, target: Wor
     for i in mine { compositor_announce_globals(mut c, i, [], removed) }
 
     let entered: Vec<SeatAction> = []
-    seat_put_client(mut c.worlds[to].seat, client.raw, moved, mut entered)
+    seat_put_client(mut c.worlds[to].seat, mut c.worlds[to].serials, client.raw, moved, mut entered)
     compositor_send_actions(mut c, entered)
     let visible = c.worlds[to].config.kind is .Human
     for rec in c.recs.values() {
@@ -912,7 +962,7 @@ pub fn Compositor.rehome_client(mut c: Compositor, client: ClientId, target: Wor
     // Before anything else is heard of it: its handles name what is in the World it left, which it may not act on any more.
     compositor_refresh_managers(mut c, .Some(client))
 
-    let repeat_changed = c.worlds[from].repeat_rate != c.worlds[to].repeat_rate || c.worlds[from].repeat_delay_ms != c.worlds[to].repeat_delay_ms
+    let repeat_changed = c.worlds[from].repeat_info() != c.worlds[to].repeat_info()
     let keymap_changed = world_keymap_text(c, from) != world_keymap_text(c, to) && !c.has_lent_keymap(client)
     if !repeat_changed && !keymap_changed { return }
     if repeat_changed { compositor_send_repeat_info(mut c, client) }
@@ -944,18 +994,18 @@ priv fn compositor_home(c: Compositor, client: ClientId) -> Option<u64> {
 }
 
 /// Lets `act` change the seat of the client's World and sends what it says to.
-priv fn compositor_with_seat(mut c: Compositor, client: ClientId, act: (mut SeatState, mut Vec<SeatAction>) -> ()) needs { SocketIo } {
+priv fn compositor_with_seat(mut c: Compositor, client: ClientId, act: (mut SeatState, mut SerialSource, mut Vec<SeatAction>) -> ()) needs { SocketIo } {
     let .Some(at) = compositor_home(c, client) else { return }
     let actions: Vec<SeatAction> = []
-    act(mut c.worlds[at].seat, mut actions)
+    act(mut c.worlds[at].seat, mut c.worlds[at].serials, mut actions)
     compositor_send_actions(mut c, actions)
     compositor_settle(mut c, at)
 }
 
-/// The next serial of the client's seat. For a client that is gone any will do.
+/// The next serial of the client's World. For a client that is gone any will do.
 priv fn compositor_next_serial(mut c: Compositor, client: ClientId) -> u32 {
     match compositor_home(c, client) {
-        .Some(at) => c.worlds[at].seat.next_serial()
+        .Some(at) => c.worlds[at].serials.next_serial()
         .None => 1
     }
 }
@@ -1381,7 +1431,7 @@ pub fn Compositor.inject_text(mut c: Compositor, surface: SurfaceId, text: str) 
     }
     compositor_note_typing(mut c, client)
     let sent = false
-    compositor_with_seat(mut c, ClientId { raw: client }) { mut seat, mut out => sent = seat.inject_utf8_text(client, surface.raw, obj, text, mut out) }
+    compositor_with_seat(mut c, ClientId { raw: client }) { mut seat, mut serials, mut out => sent = seat.inject_utf8_text(mut serials, client, surface.raw, obj, text, mut out) }
     sent
 }
 
@@ -1390,7 +1440,7 @@ pub fn Compositor.inject_key(mut c: Compositor, surface: SurfaceId, time_ms: u32
     needs { SocketIo } fails { CompositorError } {
     let (client, obj) = compositor_input_target(c, surface)?
     compositor_note_typing(mut c, client)
-    compositor_with_seat(mut c, ClientId { raw: client }) { mut seat, mut out => seat.send_key(client, surface.raw, obj, time_ms, key, pressed, mut out) }
+    compositor_with_seat(mut c, ClientId { raw: client }) { mut seat, mut serials, mut out => seat.send_key(mut serials, client, surface.raw, obj, time_ms, key, pressed, mut out) }
 }
 
 /// Sets the keyboard modifiers, focusing the surface first.
@@ -1398,9 +1448,9 @@ pub fn Compositor.inject_modifiers(mut c: Compositor, surface: SurfaceId, mods: 
     needs { SocketIo } fails { CompositorError } {
     let (client, obj) = compositor_input_target(c, surface)?
     compositor_note_typing(mut c, client)
-    compositor_with_seat(mut c, ClientId { raw: client }) { mut seat, mut out =>
-        seat.focus_keyboard(client, surface.raw, obj, mut out)
-        seat.send_modifiers(client, mods, mut out)
+    compositor_with_seat(mut c, ClientId { raw: client }) { mut seat, mut serials, mut out =>
+        seat.focus_keyboard(mut serials, client, surface.raw, obj, mut out)
+        seat.send_modifiers(mut serials, client, mods, mut out)
     }
 }
 
@@ -1445,8 +1495,8 @@ pub fn Compositor.inject_pointer_move(mut c: Compositor, surface: SurfaceId, tim
     let aim = c.aim_pointer(surface, sx, sy)?
     compositor_note_activity(mut c, aim.client_id)
     if compositor_is_pointer_locked(c, aim.target) { return }
-    compositor_with_seat(mut c, ClientId { raw: aim.client_id }) { mut seat, mut out =>
-        seat.send_pointer_move(aim.client_id, aim.target.raw, aim.target_obj, time_ms, aim.x, aim.y, mut out)
+    compositor_with_seat(mut c, ClientId { raw: aim.client_id }) { mut seat, mut serials, mut out =>
+        seat.send_pointer_move(mut serials, aim.client_id, aim.target.raw, aim.target_obj, time_ms, aim.x, aim.y, mut out)
     }
 }
 
@@ -1464,11 +1514,11 @@ pub fn Compositor.inject_pointer_button(mut c: Compositor, surface: SurfaceId, t
     let aim = compositor_pin_aim(c, c.aim_pointer(surface, sx, sy)?)
     compositor_note_activity(mut c, aim.client_id)
     c.track_grab(surface, aim, button, pressed)
-    compositor_with_seat(mut c, ClientId { raw: aim.client_id }) { mut seat, mut out =>
-        seat.send_pointer_button(aim.client_id, aim.target.raw, aim.target_obj, time_ms, button, pressed, aim.x, aim.y, mut out)
+    compositor_with_seat(mut c, ClientId { raw: aim.client_id }) { mut seat, mut serials, mut out =>
+        seat.send_pointer_button(mut serials, aim.client_id, aim.target.raw, aim.target_obj, time_ms, button, pressed, aim.x, aim.y, mut out)
     }
     if pressed && compositor_home(c, ClientId { raw: aim.client_id }) is .Some(home) {
-        let serial = c.worlds[home].seat.last_serial
+        let serial = c.worlds[home].serials.last_serial
         let _ = c.grabs.modify(surface.raw) { mut grab => grab.serial = serial }
     }
 }
@@ -1480,8 +1530,8 @@ pub fn Compositor.inject_pointer_scroll(mut c: Compositor, surface: SurfaceId, t
     if c.drag_over(surface).is_some() { return }
     let aim = compositor_pin_aim(c, c.aim_pointer(surface, sx, sy)?)
     compositor_note_activity(mut c, aim.client_id)
-    compositor_with_seat(mut c, ClientId { raw: aim.client_id }) { mut seat, mut out =>
-        seat.send_pointer_scroll(aim.client_id, aim.target.raw, aim.target_obj, time_ms, dx, dy, aim.x, aim.y, mut out)
+    compositor_with_seat(mut c, ClientId { raw: aim.client_id }) { mut seat, mut serials, mut out =>
+        seat.send_pointer_scroll(mut serials, aim.client_id, aim.target.raw, aim.target_obj, time_ms, dx, dy, aim.x, aim.y, mut out)
     }
 }
 
@@ -1925,7 +1975,7 @@ priv fn Compositor.handle_message(mut c: Compositor, mut poller: std.sys.Poller,
         .Seat(q) => c.on_seat(at, q)?
         .Pointer(q) => c.on_pointer(at, q)?
         .Keyboard(.Release) => {
-            compositor_with_seat(mut c, client) { mut seat, mut _out => seat.unregister_keyboard(client.raw, at.object) }
+            compositor_with_seat(mut c, client) { mut seat, mut _serials, mut _out => seat.unregister_keyboard(client.raw, at.object) }
             compositor_drop_object(mut c, at)
         }
         .Touch(.Release) => compositor_drop_object(mut c, at)
@@ -2649,7 +2699,7 @@ priv fn Compositor.focus_window(mut c: Compositor, rec: SurfaceRec) needs { Sock
         c.worlds[at].deferred_focus = true
         return
     }
-    compositor_with_seat(mut c, rec.client) { mut seat, mut out => seat.focus_keyboard(rec.client.raw, rec.surface.raw, rec.surface_obj, mut out) }
+    compositor_with_seat(mut c, rec.client) { mut seat, mut serials, mut out => seat.focus_keyboard(mut serials, rec.client.raw, rec.surface.raw, rec.surface_obj, mut out) }
 }
 
 /// Moves the focus from the window `gone`, which lost its content, to its client's newest other window.
@@ -2660,7 +2710,7 @@ priv fn Compositor.refocus(mut c: Compositor, gone: SurfaceRec) needs { SocketIo
         .None => {
             // A destroyed surface has no focus left here, so nothing names it.
             if compositor_home(c, gone.client) is .Some(at) { compositor_leave_surface(mut c, at, gone.surface) }
-            compositor_with_seat(mut c, gone.client) { mut seat, mut _out => seat.remove_surface(gone.surface.raw) }
+            compositor_with_seat(mut c, gone.client) { mut seat, mut _serials, mut _out => seat.remove_surface(gone.surface.raw) }
         }
     }
 }
@@ -3178,7 +3228,7 @@ priv fn compositor_retire_surface(mut c: Compositor, surface: SurfaceId, mut out
     for callback in callbacks {
         c.finish_callback(rec.client, callback, c.now_ms)
     }
-    compositor_with_seat(mut c, rec.client) { mut seat, mut _out => seat.remove_surface(surface.raw) }
+    compositor_with_seat(mut c, rec.client) { mut seat, mut _serials, mut _out => seat.remove_surface(surface.raw) }
     if rec.announced {
         out.push(.WindowUnmapped { surface, client: rec.client })
         c.refocus(rec)
@@ -3557,18 +3607,20 @@ priv fn move_popup(mut t: SurfaceTable, surface: SurfaceId, geometry: Rect) {
 
 priv fn Compositor.on_seat(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlSeatRequest) needs { SocketIo, ScmSys } fails { Fault } {
     let client = at.client
+    let .Some(home) = compositor_home(c, client) else { return }
+    let seat_tag = c.worlds[home].seat_tag
     match q {
         .GetPointer(id) => {
-            compositor_add_object(mut c, at.client, id, bwl.proto.wayland.WL_POINTER_INTERFACE, at.version, 0)?
-            compositor_with_seat(mut c, client) { mut seat, mut out => seat.register_pointer(client.raw, id, mut out) }
+            compositor_add_object(mut c, at.client, id, bwl.proto.wayland.WL_POINTER_INTERFACE, at.version, seat_tag)?
+            compositor_with_seat(mut c, client) { mut seat, mut serials, mut out => seat.register_pointer(mut serials, client.raw, id, mut out) }
         }
         .GetKeyboard(id) => {
-            compositor_add_object(mut c, at.client, id, bwl.proto.wayland.WL_KEYBOARD_INTERFACE, at.version, 0)?
+            compositor_add_object(mut c, at.client, id, bwl.proto.wayland.WL_KEYBOARD_INTERFACE, at.version, seat_tag)?
             c.send_keymap(at, id)?
-            compositor_with_seat(mut c, client) { mut seat, mut out => seat.register_keyboard(client.raw, id, mut out) }
+            compositor_with_seat(mut c, client) { mut seat, mut serials, mut out => seat.register_keyboard(mut serials, client.raw, id, mut out) }
         }
         // The seat has no touch capability; the object is inert.
-        .GetTouch(id) => compositor_add_object(mut c, at.client, id, bwl.proto.wayland.WL_TOUCH_INTERFACE, at.version, 0)?
+        .GetTouch(id) => compositor_add_object(mut c, at.client, id, bwl.proto.wayland.WL_TOUCH_INTERFACE, at.version, seat_tag)?
         .Release => compositor_drop_object(mut c, at)
     }
 }
@@ -3576,7 +3628,7 @@ priv fn Compositor.on_seat(mut c: Compositor, at: Target, q: bwl.proto.wayland.W
 /// Sends a new keyboard the keymap of its World, in a sealed file of its own, and its repeat rate.
 priv fn Compositor.send_keymap(mut c: Compositor, at: Target, keyboard: u32) needs { SocketIo, ScmSys } fails { Fault } {
     let .Some(home) = compositor_home(c, at.client) else { return }
-    let (rate, delay_ms) = (c.worlds[home].repeat_rate, c.worlds[home].repeat_delay_ms)
+    let (rate, delay_ms) = c.worlds[home].repeat_info()
     let text = std.bytes.of_str(world_keymap_text(c, home))
     text.push(0)
     let made = try memfd_from_bytes(c"bwl-keymap", text, true)
@@ -3612,7 +3664,7 @@ priv fn Compositor.on_pointer(mut c: Compositor, at: Target, q: bwl.proto.waylan
             compositor_set_cursor_image(mut c, at.client, serial, .Surface { surface_id: rec.surface, hotspot_x, hotspot_y })
         }
         .Release => {
-            compositor_with_seat(mut c, at.client) { mut seat, mut _out => seat.unregister_pointer(at.client.raw, at.object) }
+            compositor_with_seat(mut c, at.client) { mut seat, mut _serials, mut _out => seat.unregister_pointer(at.client.raw, at.object) }
             compositor_drop_object(mut c, at)
         }
     }
@@ -3628,7 +3680,7 @@ priv fn Compositor.on_data_manager(mut c: Compositor, at: Target, q: bwl.proto.w
         }
         .GetDataDevice { id, .. } => {
             compositor_add_object(mut c, at.client, id, bwl.proto.wayland.WL_DATA_DEVICE_INTERFACE, at.version, 0)?
-            compositor_with_seat(mut c, at.client) { mut seat, mut out => seat.register_data_device(at.client.raw, id, mut out) }
+            compositor_with_seat(mut c, at.client) { mut seat, mut _serials, mut out => seat.register_data_device(at.client.raw, id, mut out) }
         }
         .Release => fail bad_method(at)
     }
@@ -3644,7 +3696,7 @@ priv fn Compositor.on_data_source(mut c: Compositor, at: Target, q: bwl.proto.wa
             c.sources.remove(at.tag)
             compositor_drop_object(mut c, at)
             if compositor_is_selection(c, at.client, at.object) { compositor_end_offers(mut c, at.client) }
-            compositor_with_seat(mut c, at.client) { mut seat, mut out => seat.remove_data_source(at.client.raw, at.object, mut out) }
+            compositor_with_seat(mut c, at.client) { mut seat, mut _serials, mut out => seat.remove_data_source(at.client.raw, at.object, mut out) }
         }
         .SetActions(actions) => {
             let _ = c.sources.modify(at.tag) { mut s => s.actions = actions & ALL_ACTIONS }
@@ -3679,7 +3731,7 @@ priv fn Compositor.on_data_device(mut c: Compositor, at: Target, q: bwl.proto.wa
             }
             compositor_end_offers(mut c, at.client)
             let offered = mimes ?? []
-            compositor_with_seat(mut c, at.client) { mut seat, mut out =>
+            compositor_with_seat(mut c, at.client) { mut seat, mut _serials, mut out =>
                 if source is .Some(id) {
                     seat.set_client_selection(at.client.raw, id, offered.clone(), mut out)
                 } else {
@@ -3689,7 +3741,7 @@ priv fn Compositor.on_data_device(mut c: Compositor, at: Target, q: bwl.proto.wa
         }
         .StartDrag { source, origin, icon, serial } => c.start_drag(at, source, origin, icon, serial)?
         .Release => {
-            compositor_with_seat(mut c, at.client) { mut seat, mut _out => seat.unregister_data_device(at.client.raw, at.object) }
+            compositor_with_seat(mut c, at.client) { mut seat, mut _serials, mut _out => seat.unregister_data_device(at.client.raw, at.object) }
             c.drop_drag_device(at)
             compositor_drop_object(mut c, at)
         }
@@ -4071,17 +4123,17 @@ priv fn Compositor.forget_client(mut c: Compositor, mut poller: std.sys.Poller, 
     c.capture_clients.retain({ p => p != client })
     if compositor_home(c, client) is .Some(home) && c.worlds[home].seat.remove_client(client.raw) {
         compositor_end_offers(mut c, client)
-        compositor_with_seat(mut c, client) { mut seat, mut out => seat.publish_selection(mut out) }
+        compositor_with_seat(mut c, client) { mut seat, mut _serials, mut out => seat.publish_selection(mut out) }
     }
-    if compositor_home(c, client) is .Some(home) { compositor_settle(mut c, home) }
+    if compositor_home(c, client) is .Some(home) {
+        forget_serials(mut c.worlds[home].serials.ledger, client.raw)
+        compositor_settle(mut c, home)
+    }
     c.cursors.remove(client.raw)
     c.homes.remove(client.raw)
     compositor_reap_watches(mut c, mut poller)
     out.push(.ClientDisconnected(client))
 }
-
-/// Every World has one seat.
-priv const SEAT: u32 = 0
 
 /// Copy, move and ask, as `wl_data_device_manager.dnd_action` has them.
 priv const ALL_ACTIONS: u32 = 7
@@ -4367,7 +4419,7 @@ pub fn Compositor.set_window_states(mut c: Compositor, surface: SurfaceId, state
 pub fn Compositor.focus_surface(mut c: Compositor, surface: SurfaceId) needs { SocketIo } fails { CompositorError } {
     let (client, obj) = compositor_input_target(c, surface)?
     compositor_note_typing(mut c, client)
-    compositor_with_seat(mut c, ClientId { raw: client }) { mut seat, mut out => seat.focus_keyboard(client, surface.raw, obj, mut out) }
+    compositor_with_seat(mut c, ClientId { raw: client }) { mut seat, mut serials, mut out => seat.focus_keyboard(mut serials, client, surface.raw, obj, mut out) }
 }
 
 /// Clears keyboard focus on `world` when no window, layer or lock surface holds it.
@@ -4375,7 +4427,7 @@ pub fn Compositor.leave_keyboard(mut c: Compositor, world: WorldId) needs { Sock
     if c.world_suspended(world) { fail .WorldFrozen { world } }
     let at = c.known_world(world)?
     let actions: Vec<SeatAction> = []
-    c.worlds[at].seat.clear_keyboard_focus(mut actions)
+    c.worlds[at].seat.clear_keyboard_focus(mut c.worlds[at].serials, mut actions)
     compositor_send_actions(mut c, actions)
     compositor_settle(mut c, at)
 }
@@ -4409,7 +4461,7 @@ pub fn Compositor.leave_pointer(mut c: Compositor, world: WorldId) needs { Socke
         return
     }
     let actions: Vec<SeatAction> = []
-    c.worlds[at].seat.clear_pointer_focus(.None, mut actions)
+    c.worlds[at].seat.clear_pointer_focus(mut c.worlds[at].serials, .None, mut actions)
     compositor_send_actions(mut c, actions)
     compositor_settle(mut c, at)
 }
@@ -4701,7 +4753,7 @@ priv fn Compositor.arrange_output(mut c: Compositor, at: u64, output: u32) needs
         let size = (r.width.to_u32(), r.height.to_u32())
         if c.desktop.layers[i].sent == .Some(size) { continue }
         let of = c.desktop.layers[i].of
-        let serial = c.worlds[at].seat.next_serial()
+        let serial = c.worlds[at].serials.next_serial()
         c.desktop.layers[i].sent = .Some(size)
         c.desktop.layers[i].serials.push(serial)
         compositor_emit(mut c, of.client) { mut w => try bwl.proto.wlr_layer_shell_v1.encode_zwlr_layer_surface_v1_configure(mut w, of.obj, serial, size.0, size.1) }
@@ -4731,7 +4783,7 @@ priv fn Compositor.unfocus_tree(mut c: Compositor, at: u64, root: SurfaceId, gon
     if held.is_empty() { return false }
     for surface in held {
         let actions: Vec<SeatAction> = []
-        c.worlds[at].seat.leave_surface(surface, mut actions)
+        c.worlds[at].seat.leave_surface(mut c.worlds[at].serials, surface, mut actions)
         if !gone || surface != root.raw { compositor_send_actions(mut c, actions) }
     }
     compositor_settle(mut c, at)
@@ -4875,8 +4927,8 @@ priv fn Compositor.grab_for_lock(mut c: Compositor, at: u64) needs { SocketIo } 
         if c.recs.lookup(root) is .Some(rec) && compositor_home(c, rec.client) == .Some(at) { c.grabs.remove(root) }
     }
     let actions: Vec<SeatAction> = []
-    c.worlds[at].seat.clear_pointer_focus(.None, mut actions)
-    c.worlds[at].seat.clear_keyboard_focus(mut actions)
+    c.worlds[at].seat.clear_pointer_focus(mut c.worlds[at].serials, .None, mut actions)
+    c.worlds[at].seat.clear_keyboard_focus(mut c.worlds[at].serials, mut actions)
     compositor_send_actions(mut c, actions)
     c.worlds[at].shortcuts.session_lock()
     compositor_settle(mut c, at)
@@ -4963,7 +5015,7 @@ priv fn Compositor.on_session_lock(mut c: Compositor, at: Target, q: bwl.proto.e
 
 priv fn Compositor.configure_lock_surface(mut c: Compositor, i: u64, at: u64, desc: OutputDescriptor) needs { SocketIo } {
     let (width, height) = logical_size(desc)
-    let serial = c.worlds[at].seat.next_serial()
+    let serial = c.worlds[at].serials.next_serial()
     let of = c.desktop.lock_surfaces[i].of
     c.desktop.lock_surfaces[i].sent = (width.to_u32(), height.to_u32())
     c.desktop.lock_surfaces[i].serials.push((serial, width.to_u32(), height.to_u32()))
@@ -4973,8 +5025,8 @@ priv fn Compositor.configure_lock_surface(mut c: Compositor, i: u64, at: u64, de
 /// Gives the World back to its windows, if it is unlocked.
 priv fn Compositor.after_unlock(mut c: Compositor, at: u64) needs { SocketIo } {
     let actions: Vec<SeatAction> = []
-    c.worlds[at].seat.clear_pointer_focus(.None, mut actions)
-    c.worlds[at].seat.clear_keyboard_focus(mut actions)
+    c.worlds[at].seat.clear_pointer_focus(mut c.worlds[at].serials, .None, mut actions)
+    c.worlds[at].seat.clear_keyboard_focus(mut c.worlds[at].serials, mut actions)
     compositor_send_actions(mut c, actions)
     compositor_settle(mut c, at)
     if !(c.worlds[at].lock is .Unlocked) {
@@ -5223,7 +5275,7 @@ priv fn Compositor.start_drag(mut c: Compositor, at: Target, source: Option<u32>
     })
     // The drag takes the place of the button's own grab.
     c.grabs.remove(root.raw)
-    compositor_with_seat(mut c, at.client) { mut seat, mut out => seat.clear_pointer_focus(.Some(at.client.raw), mut out) }
+    compositor_with_seat(mut c, at.client) { mut seat, mut serials, mut out => seat.clear_pointer_focus(mut serials, .Some(at.client.raw), mut out) }
 }
 
 /// Moves a drag to `(wx, wy)` of `root`.
@@ -5241,7 +5293,7 @@ priv fn Compositor.move_drag(mut c: Compositor, i: u64, root: SurfaceId, time_ms
     // One without a source stays within its client.
     if !c.desktop.drags[i].state.enter(aim.target, client) { return }
     let .Some(home) = compositor_home(c, client) else { return }
-    let serial = compositor_next_serial(mut c, client)
+    let serial = input_serial(mut c.worlds[home].serials, PRIMARY_SEAT, client.raw)
     let mimes = c.desktop.drags[i].state.offered_mimes
     let (tag, offered) = (c.desktop.drags[i].tag, drag_mask(c.desktop.drags[i].state.actions))
     let devices: Vec<(u32, Option<u32>)> = []

@@ -321,7 +321,7 @@ pub enum PointerConstraintKind {
 @derive(Copy, std.Eq, std.Show)
 pub struct PointerConstraintState {
     pub surface: SurfaceId
-    pub seat: u32
+    pub seat: SeatId
     pub kind: PointerConstraintKind
     pub persistent: bool
     pub active: bool = false
@@ -347,20 +347,20 @@ pub struct RelativePointerMotion {
 }
 
 pub struct KeyboardShortcutsInhibitState {
-    priv entries: Vec<(SurfaceId, u32)> = []
+    priv entries: Vec<(SurfaceId, SeatId)> = []
 }
 
-pub fn KeyboardShortcutsInhibitState.inhibited(s: KeyboardShortcutsInhibitState, surface: SurfaceId, seat: u32) -> bool {
+pub fn KeyboardShortcutsInhibitState.inhibited(s: KeyboardShortcutsInhibitState, surface: SurfaceId, seat: SeatId) -> bool {
     s.entries.contains((surface, seat))
 }
 
-pub fn KeyboardShortcutsInhibitState.inhibit(mut s: KeyboardShortcutsInhibitState, surface: SurfaceId, seat: u32) -> bool {
+pub fn KeyboardShortcutsInhibitState.inhibit(mut s: KeyboardShortcutsInhibitState, surface: SurfaceId, seat: SeatId) -> bool {
     if s.inhibited(surface, seat) { return false }
     s.entries.push((surface, seat))
     true
 }
 
-pub fn KeyboardShortcutsInhibitState.release(mut s: KeyboardShortcutsInhibitState, surface: SurfaceId, seat: u32) {
+pub fn KeyboardShortcutsInhibitState.release(mut s: KeyboardShortcutsInhibitState, surface: SurfaceId, seat: SeatId) {
     s.entries.retain({ entry => entry != (surface, seat) })
 }
 

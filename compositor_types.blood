@@ -151,15 +151,15 @@ pub struct ScreencopyRequest {
 pub enum DesktopEvent {
     ScreencopyCopyRequested { request: ScreencopyRequest }
     /// The client wants to be moved, or resized by the `edges` of `xdg_toplevel.resize_edge`, with the pointer.
-    MoveRequested { surface: SurfaceId, serial: u32 }
-    ResizeRequested { surface: SurfaceId, serial: u32, edges: u32 }
+    MoveRequested { seat: SeatId = PRIMARY_SEAT, surface: SurfaceId, serial: u32 }
+    ResizeRequested { seat: SeatId = PRIMARY_SEAT, surface: SurfaceId, serial: u32, edges: u32 }
     /// `output` is the ID of the output asked for, if one was.
     FullscreenRequested { surface: SurfaceId, enabled: bool, output: Option<u32> }
     MaximizeRequested { surface: SurfaceId, enabled: bool }
     MinimizeRequested { surface: SurfaceId }
-    WindowMenuRequested { surface: SurfaceId, serial: u32, x: i32, y: i32 }
+    WindowMenuRequested { seat: SeatId = PRIMARY_SEAT, surface: SurfaceId, serial: u32, x: i32, y: i32 }
     /// A popup wants all input until it is dismissed: see [[Compositor.dismiss_popups]].
-    PopupGrabbed { popup: SurfaceId, root: SurfaceId }
+    PopupGrabbed { seat: SeatId = PRIMARY_SEAT, popup: SurfaceId, root: SurfaceId }
     /// A valid token of the World names `surface` as the window to focus.
     ActivationRequested { surface: SurfaceId, client: ClientId, token: str }
     /// The client imported `fd` as explicit-sync timeline `timeline`. Validate it with the DRM
@@ -185,16 +185,16 @@ pub enum DesktopEvent {
     SessionUnlocked { world: WorldId }
     /// The client that locked is gone. The session stays locked: see [[Compositor.allow_lock_recovery]].
     SessionLockOrphaned { world: WorldId }
-    ConstraintActivated { surface: SurfaceId, kind: PointerConstraintKind }
+    ConstraintActivated { seat: SeatId = PRIMARY_SEAT, surface: SurfaceId, kind: PointerConstraintKind }
     /// `hint` is where a client that had locked the pointer drew it last, in `surface`.
-    ConstraintReleased { surface: SurfaceId, kind: PointerConstraintKind, hint: Option<(Fixed, Fixed)> }
-    ShortcutsInhibited { surface: SurfaceId, active: bool }
-    CursorChanged { client: ClientId, image: CursorImageState }
+    ConstraintReleased { seat: SeatId = PRIMARY_SEAT, surface: SurfaceId, kind: PointerConstraintKind, hint: Option<(Fixed, Fixed)> }
+    ShortcutsInhibited { seat: SeatId = PRIMARY_SEAT, surface: SurfaceId, active: bool }
+    CursorChanged { seat: SeatId = PRIMARY_SEAT, client: ClientId, image: CursorImageState }
     /// Pointer input now moves the drag, until its button is released.
-    DragStarted { world: WorldId, client: ClientId, icon: Option<SurfaceId> }
+    DragStarted { seat: SeatId = PRIMARY_SEAT, world: WorldId, client: ClientId, icon: Option<SurfaceId> }
     /// `toplevel` follows the pointer, held at the offset.
-    DragToplevelAttached { world: WorldId, toplevel: DraggedToplevel }
-    DragEnded { world: WorldId, dropped: bool }
+    DragToplevelAttached { seat: SeatId = PRIMARY_SEAT, world: WorldId, toplevel: DraggedToplevel }
+    DragEnded { seat: SeatId = PRIMARY_SEAT, world: WorldId, dropped: bool }
     /// What a client asks of the workspaces of `world`, all at once. Answer with [[Compositor.set_workspaces]].
     WorkspacesRequested { world: WorldId, client: ClientId, actions: Vec<WorkspaceAction> }
     /// A taskbar, which is `client`, asks for something to be done to the window `surface` of any client of its World.
