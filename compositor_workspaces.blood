@@ -158,7 +158,8 @@ priv fn cross_group(mut c: Compositor, m: WorkspaceManager, workspace: u32, grou
 
 /// Makes the server's end of a new handle, or returns `0` when the client can have none.
 priv fn add_workspace_object(mut c: Compositor, of: ObjectRef, interface: str) -> u32 {
-    let made = try c.server.alloc_object(of.client, ObjectEntry { interface: interface.clone(), version: compositor_object_version(c, of.client, of.obj), tag: 0 })
+    let tag = compositor_take_tag(mut c)
+    let made = try c.server.alloc_object(of.client, ObjectEntry { interface: interface.clone(), version: compositor_object_version(c, of.client, of.obj), tag })
     if made is .Ok(id) { id } else { 0 }
 }
 

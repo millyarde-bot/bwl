@@ -43,6 +43,7 @@ priv struct OutputConfiguration {
 /// One head of a configuration.
 priv struct HeadChange {
     head_obj: u32
+    head_tag: u64
     /// The zwlr_output_configuration_head_v1, or `0` for a head to be turned off.
     obj: u32
     /// The head's ID, unless it is gone.
@@ -245,7 +246,8 @@ priv fn was_forgotten(c: Compositor, at: Target, obj: u32) -> bool {
 
 /// Makes the server's end of a new head or mode, or returns `0` when the client can have none.
 priv fn add_output_object(mut c: Compositor, of: ObjectRef, interface: str) -> u32 {
-    let made = try c.server.alloc_object(of.client, ObjectEntry { interface: interface.clone(), version: compositor_object_version(c, of.client, of.obj), tag: 0 })
+    let tag = compositor_take_tag(mut c)
+    let made = try c.server.alloc_object(of.client, ObjectEntry { interface: interface.clone(), version: compositor_object_version(c, of.client, of.obj), tag })
     if made is .Ok(id) { id } else { 0 }
 }
 
@@ -508,13 +510,14 @@ priv fn config_used(obj: u32) -> Fault {
 
 /// Adds a head to the configuration at `i`: to be turned on and changed through `obj`, or off if that is `0`.
 priv fn add_head_change(mut c: Compositor, at: Target, i: u64, head_obj: u32, obj: u32) fails { Fault } {
-    if !was_forgotten(c, at, head_obj) { compositor_tag_of(c, at.client, head_obj, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_HEAD_V1_INTERFACE)? }
+    // A pre-v3 head can disappear between two requests, but its ID is retired forever.
+    let head_tag = if was_forgotten(c, at, head_obj) { 0 } else { compositor_tag_of(c, at.client, head_obj, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_HEAD_V1_INTERFACE)? }
     let id = head_of(c, c.desktop.output_configs[i].manager, head_obj)
-    if c.desktop.output_configs[i].heads.any({ h => h.head_obj == head_obj || (id.is_some() && h.id == id) }) {
+    if c.desktop.output_configs[i].heads.any({ h => (if head_tag == 0 { h.head_obj == head_obj } else { h.head_tag == head_tag }) || (id.is_some() && h.id == id) }) {
         fail fault(at.object, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_ALREADY_CONFIGURED_HEAD, "the head was configured before")
     }
     if id is .None { c.desktop.output_configs[i].stale = true }
-    c.desktop.output_configs[i].heads.push(HeadChange { head_obj, obj, id, config: OutputHeadConfig { id: id ?? 0, enabled: obj != 0 } })
+    c.desktop.output_configs[i].heads.push(HeadChange { head_obj, head_tag, obj, id, config: OutputHeadConfig { id: id ?? 0, enabled: obj != 0 } })
 }
 
 /// Puts a configuration to the owner, or refuses it when the outputs are not what the client thinks.

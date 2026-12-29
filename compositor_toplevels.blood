@@ -163,7 +163,8 @@ priv fn list_toplevel(mut c: Compositor, mut m: ToplevelManager, window: Taskbar
     let i = found ?? m.handles.len()
     if found is .None {
         let interface = bwl.proto.ext_foreign_toplevel_list_v1.EXT_FOREIGN_TOPLEVEL_HANDLE_V1_INTERFACE
-        let made = try c.server.alloc_object(of.client, ObjectEntry { interface: move interface, version: compositor_object_version(c, of.client, of.obj), tag: 0 })
+        let tag = compositor_take_tag(mut c)
+        let made = try c.server.alloc_object(of.client, ObjectEntry { interface: move interface, version: compositor_object_version(c, of.client, of.obj), tag })
         let id: u32 = if made is .Ok(new) { new } else { 0 }
         m.handles.push(ToplevelHandle { obj: id, surface: window.surface, mapping: window.mapping })
         let identifier = toplevel_identifier(c, window.mapping)
@@ -214,7 +215,7 @@ priv fn toplevel_handle_of(m: ToplevelManager, window: Option<SurfaceId>) -> Opt
 priv fn compositor_add_toplevel_handle(mut c: Compositor, manager: ObjectRef) -> u32 needs { SocketIo } {
     let entry = ObjectEntry {
         interface: bwl.proto.wlr_foreign_toplevel_management_v1.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_INTERFACE,
-        version: compositor_object_version(c, manager.client, manager.obj), tag: 0,
+        version: compositor_object_version(c, manager.client, manager.obj), tag: compositor_take_tag(mut c),
     }
     let made = try c.server.alloc_object(manager.client, move entry)
     let .Ok(id) = made else { return 0 }

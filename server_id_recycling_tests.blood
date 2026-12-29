@@ -1,0 +1,450 @@
+/// Server-created proxies as seen by a peer, independently of the compositor object map.
+namespace bwl
+
+@derive(Copy)
+priv enum ProxyKind { Offer, Head, Mode, Group, Workspace, Task, Listed, Buffer }
+
+priv struct ProxyOracle {
+    issued: u32 = 0
+    live: Map<u32, ProxyKind>
+}
+
+priv fn ProxyOracle.destroy(mut o: ProxyOracle, id: u32) {
+    assert o.live.remove(id).is_some()
+}
+
+/// First announcements must be dense. A terminal event never clears a proxy slot.
+priv fn ProxyOracle.observe(mut o: ProxyOracle, p: TestPeer) fails { WireError } {
+    for e in p.log {
+        let r = WireReader.begin(e.frame, 0, 0)?
+        let word: u32 = if r.remaining() >= 4 { r.read_u32(e.frame)? } else { 0 }
+        if e.obj == WL_DISPLAY_ID && e.opcode == bwl.proto.wayland.WL_DISPLAY_EVT_DELETE_ID { assert word < SERVER_ID_MIN }
+        let kind: Option<ProxyKind> = .None
+        if e.obj >= SERVER_ID_MIN {
+            // A client discards queued events to a proxy it has already destroyed.
+            let .Some(target) = o.live.lookup(e.obj) else {
+                assert e.obj - SERVER_ID_MIN < o.issued
+                continue
+            }
+            match target {
+                .Offer => { assert e.opcode <= 2 }
+                .Head => {
+                    assert e.opcode <= 13
+                    if e.opcode == 3 { kind = .Some(.Mode) }
+                }
+                .Mode => { assert e.opcode <= 3 }
+                .Group | .Workspace => { assert e.opcode <= 5 }
+                .Listed => { assert e.opcode <= 4 }
+                .Task => {
+                    assert e.opcode <= 7
+                    if e.opcode == 7 && word != 0 { assert o.live.lookup(word) is .Some(.Task) }
+                }
+                .Buffer => { assert e.opcode == 0 }
+            }
+        } else if e.opcode == 0 {
+            kind = match e.obj {
+                PEER_DATA_DEVICE | 61 => .Some(.Offer)
+                60 | 129 => .Some(.Head)
+                D_WORKSPACES => .Some(.Group)
+                D_TASKBAR => .Some(.Task)
+                D_LIST => .Some(.Listed)
+                70 | 71 => .Some(.Buffer)
+                _ => .None
+            }
+        } else if e.obj == D_WORKSPACES && e.opcode == 1 { kind = .Some(.Workspace) }
+        if kind is .Some(proxy) {
+            assert word >= SERVER_ID_MIN && word <= SERVER_ID_MIN + o.issued && !o.live.contains(word)
+            if word == SERVER_ID_MIN + o.issued { o.issued += 1 }
+            o.live.insert(word, proxy)
+        }
+    }
+}
+
+@timeout(ms: 120000)
+test "server IDs: four slots sustain 100000 offers, exhaust without clobbering and recover" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ri")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_world(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        let oracle = ProxyOracle { live: Map.new() }
+        map_window(mut c, mut poller, mut p, mut seen)?
+c.focus_surface(last_window(c))?
+        let bare = object_count(c)
+        c.server.clients.with_value_mut(0) { mut conn => conn.objects.server_capacity = 4 }
+        let previous: u32 = 0
+        for i in 0..100005u32 {
+            p.log.clear()
+c.set_world_clipboard(HUMAN, TEXT, [1])
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)?
+            oracle.observe(p)?
+            let id = peer_arg(p, PEER_DATA_DEVICE, bwl.proto.wayland.WL_DATA_DEVICE_EVT_SELECTION, 0)?
+            assert object_count(c) == bare + oracle.live.len()
+            if i == 100003 {
+                assert id == 0 && oracle.live.len() == 4 && peer_count(p, PEER_DATA_DEVICE, 0) == 0
+            } else {
+                assert id != 0 && peer_words(p, PEER_DATA_DEVICE, 0)? == [id] && peer_strings(p, id, 0)? == [TEXT]
+                if i < 100000 { assert id == SERVER_ID_MIN + i % 2 }
+                if i == 100004 { assert id == previous }
+            }
+            if (i > 0 && i < 100000) || i == 100003 {
+                peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_data_offer_destroy(mut w, previous) }?
+                oracle.destroy(previous)
+                peer_turn(mut c, mut poller, mut seen)?
+            }
+            if id != 0 { previous = id }
+        }
+        assert oracle.issued == 4
+    }
+}
+
+test "server IDs: same-batch reuse, double destroy and forbidden new_id" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ri")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_world(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        let oracle = ProxyOracle { live: Map.new() }
+        map_window(mut c, mut poller, mut p, mut seen)?
+        c.focus_surface(last_window(c))?
+        c.set_world_clipboard(HUMAN, TEXT, [1])
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        oracle.observe(p)?
+        let id = peer_arg(p, PEER_DATA_DEVICE, 0, 0)?
+        p.log.clear()
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_data_offer_destroy(mut w, id)?
+                bwl.proto.wayland.encode_wl_data_device_manager_get_data_device(mut w, PEER_DATA_MANAGER, 61, PEER_SEAT)?
+                bwl.proto.wayland.encode_wl_data_offer_finish(mut w, id)?
+            }
+        }?
+        oracle.destroy(id)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert_ended(mut p, id, bwl.proto.wayland.WL_DATA_OFFER_ERROR_INVALID_FINISH)?
+        assert peer_words(p, 61, 0)? == [id]
+        oracle.observe(p)?
+        for twice in [false, true] {
+            let q = join_world(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+            defer peer_close(mut q)
+            map_window(mut c, mut poller, mut q, mut seen)?
+            c.focus_surface(last_window(c))?
+            c.set_world_clipboard(HUMAN, TEXT, [1])
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut q)?
+            let offer = peer_arg(q, PEER_DATA_DEVICE, 0, 0)?
+            peer_send(q) { mut w =>
+                try {
+                    bwl.proto.wayland.encode_wl_data_offer_destroy(mut w, offer)?
+                    if twice { bwl.proto.wayland.encode_wl_data_offer_destroy(mut w, offer)? } else { bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, offer)? }
+                }
+            }?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert_ended(mut q, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_OBJECT)?
+        }
+    }
+}
+
+test "server IDs: unread drag action precedes replacement selection" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ri")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "desk"), mut seen)?
+        defer peer_close(mut p)
+        let oracle = ProxyOracle { live: Map.new() }
+        map_window(mut c, mut poller, mut p, mut seen)?
+        let origin = last_window(c)
+        let q = join_world(mut c, mut poller, short_dir_join(dir, "desk"), mut seen)?
+        defer peer_close(mut q)
+        map_window(mut c, mut poller, mut q, mut seen)?
+        let target = last_window(c)
+        peer_drag(mut c, mut poller, mut p, origin, mut seen)?
+        let (x, y) = at_point(2, 2)
+        c.inject_pointer_move(target, 3, x, y)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut q)?
+        oracle.observe(q)?
+        let offer = peer_arg(q, PEER_DATA_DEVICE, 0, 0)?
+        q.log.clear()
+        peer_send(q) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_data_offer_accept(mut w, offer, 1, .Some(TEXT))?
+                bwl.proto.wayland.encode_wl_data_offer_set_actions(mut w, offer, 7, 2)?
+                bwl.proto.wayland.encode_wl_data_offer_destroy(mut w, offer)?
+            }
+        }?
+        oracle.destroy(offer)
+        peer_turn(mut c, mut poller, mut seen)?
+        c.focus_surface(target)?
+        c.set_world_clipboard(DESK, TEXT, [1])
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut q)?
+        oracle.observe(q)?
+        assert peer_words(q, PEER_DATA_DEVICE, 0)? == [offer]
+        let events = [(e.obj, e.opcode) for e in q.log if e.obj == offer || (e.obj == PEER_DATA_DEVICE && e.opcode == 0)]
+        assert events == [(offer, 2), (PEER_DATA_DEVICE, 0), (offer, 0)]
+    }
+}
+
+test "server IDs: v2 retirement, exhaustion and duplicate retired head" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ri")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_world(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        let oracle = ProxyOracle { live: Map.new() }
+        c.server.clients.with_value_mut(0) { mut conn => conn.objects.server_capacity = 16 }
+        c.set_output_heads(HUMAN, [monitor()])?
+        bind_as(p, DESKTOP_GLOBAL_BASE + 29, "zwlr_output_manager_v1", 2, 60)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        oracle.observe(p)?
+        let first = peer_arg(p, 60, 0, 0)?
+        p.log.clear()
+        let serial = c.worlds[0].heads_serial
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_manager_v1_create_configuration(mut w, 60, 200, serial)?
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_disable_head(mut w, 200, first)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        for n in 2..=5u32 {
+            c.set_output_heads(HUMAN, [OutputHead { id: n, ..monitor() }])?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)?
+            oracle.observe(p)?
+            assert peer_count(p, 60, 0) == (if n < 5 { 1 } else { 0 })
+            p.log.clear()
+        }
+        assert oracle.issued == 16 && c.desktop.output_managers[0].heads[0].obj == 0
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_manager_v1_create_configuration(mut w, 60, 210, serial)?
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_enable_head(mut w, 210, 211, first)?
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_apply(mut w, 210)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_count(p, 210, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_CONFIGURATION_V1_EVT_CANCELLED) == 1
+        peer_send(p) { mut w => try bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_disable_head(mut w, 200, first) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert_ended(mut p, 200, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_ALREADY_CONFIGURED_HEAD)?
+    }
+}
+
+test "server IDs: v4 head released and reused within a configuration" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ri")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_world(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        let oracle = ProxyOracle { live: Map.new() }
+        c.server.clients.with_value_mut(0) { mut conn => conn.objects.server_capacity = 16 }
+        c.set_output_heads(HUMAN, [monitor()])?
+        bind_as(p, DESKTOP_GLOBAL_BASE + 29, "zwlr_output_manager_v1", 4, 60)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        oracle.observe(p)?
+        let first = peer_arg(p, 60, 0, 0)?
+        p.log.clear()
+        let serial = c.worlds[0].heads_serial
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_manager_v1_create_configuration(mut w, 60, 200, serial)?
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_disable_head(mut w, 200, first)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        c.set_output_heads(HUMAN, [OutputHead { id: 2, ..monitor() }])?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_count(p, first, 9) == 1
+        oracle.observe(p)?
+        assert oracle.issued == 8
+        p.log.clear()
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_mode_v1_release(mut w, first + 1)?
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_head_v1_release(mut w, first)?
+            }
+        }?
+        oracle.destroy(first + 1)
+        oracle.destroy(first)
+        peer_turn(mut c, mut poller, mut seen)?
+        c.set_output_heads(HUMAN, [OutputHead { id: 3, ..monitor() }])?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_words(p, 60, 0)? == [first] && peer_words(p, first, 3)?[0] == first + 1
+        oracle.observe(p)?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_disable_head(mut w, 200, first)?
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_apply(mut w, 200)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_count(p, 200, bwl.proto.wlr_output_management_v1.ZWLR_OUTPUT_CONFIGURATION_V1_EVT_CANCELLED) == 1
+    }
+}
+
+test "server IDs: workspace and toplevel proxies survive removal until destroy" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ri")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        let oracle = ProxyOracle { live: Map.new() }
+        let q = join_world(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut q)
+        map_window(mut c, mut poller, mut q, mut seen)?
+        c.set_workspaces(HUMAN, [WorkspaceGroup { id: 1 }], [Workspace { id: 1, group: .Some(1), name: "old" }])?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        oracle.observe(p)?
+        let child = peer_arg(p, D_TASKBAR, 0, 0)?
+        let group = peer_arg(p, D_WORKSPACES, 0, 0)?
+        let space = peer_arg(p, D_WORKSPACES, 1, 0)?
+        p.log.clear()
+        let elder = peer_toplevel(q, 60, "elder")?
+        peer_buffer(q, c"bwl-elder", 70, 4, 4, 0xff10_2030)?
+        peer_send(q) { mut w => try bwl.proto.xdg_shell.encode_xdg_toplevel_set_parent(mut w, 22, .Some(elder.toplevel)) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut q)?
+        peer_show(q, elder.surface, elder.xdg, 71)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        oracle.observe(p)?
+        let parent = peer_arg(p, D_TASKBAR, 0, 0)?
+        let listed = peer_arg(p, D_LIST, 0, 0)?
+        assert peer_words(p, child, 7)? == [parent]
+        p.log.clear()
+        peer_attach(q, elder.surface, .None)?
+        peer_commit(q, elder.surface)?
+        c.set_workspaces(HUMAN, [], [])?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        oracle.observe(p)?
+        assert peer_count(p, parent, 6) == 1 && peer_count(p, listed, 0) == 1 && peer_words(p, child, 7)? == [0]
+        assert peer_count(p, group, 5) == 1 && peer_count(p, space, 5) == 1
+        p.log.clear()
+        c.set_workspaces(HUMAN, [], [Workspace { id: 2, name: "before" }])?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        oracle.observe(p)?
+        let peak = oracle.issued
+        assert oracle.live.len() == peak.to_u64()
+        p.log.clear()
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wlr_foreign_toplevel_management_v1.encode_zwlr_foreign_toplevel_handle_v1_destroy(mut w, parent)?
+                bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_handle_v1_destroy(mut w, listed)?
+                bwl.proto.ext_workspace_v1.encode_ext_workspace_group_handle_v1_destroy(mut w, group)?
+                bwl.proto.ext_workspace_v1.encode_ext_workspace_handle_v1_destroy(mut w, space)?
+            }
+        }?
+        for id in [parent, listed, group, space] { oracle.destroy(id) }
+        peer_turn(mut c, mut poller, mut seen)?
+        c.set_workspaces(HUMAN, [WorkspaceGroup { id: 3 }], [Workspace { id: 3, name: "after" }])?
+        let b = join_world(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut b)
+        map_window(mut c, mut poller, mut b, mut seen)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        oracle.observe(p)?
+        assert oracle.issued == peak && oracle.live.len() == peak.to_u64() && peer_count(p, child, 7) == 0
+    }
+}
+
+test "server IDs: replacing an attached destroyed dmabuf never releases its successor" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Linear(.None)
+    } {
+        let dir = short_dir_open("ri")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_world(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        let oracle = ProxyOracle { live: Map.new() }
+        let win = peer_toplevel(p, 20, "dmabuf")?
+        for params in [70u32, 71] {
+            peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_v1_create_params(mut w, PEER_DMABUF, params) }?
+            peer_plane(p, params, 0, c"bwl-reuse", [1, 2], 4)?
+            peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_create(mut w, params, 1, 2, DRM_FORMAT_XRGB8888, 0) }?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)?
+            oracle.observe(p)?
+            let id = peer_arg(p, params, 0, 0)?
+            assert id == SERVER_ID_MIN
+            if params == 70 { peer_show(p, win.surface, win.xdg, id)? } else { peer_draw(p, win.surface, id)? }
+            p.log.clear()
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)? && peer_count(p, id, 0) == 0 && c.windows().len() == 1
+            oracle.observe(p)?
+            p.log.clear()
+            if params == 70 {
+                peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_buffer_destroy(mut w, id) }?
+                oracle.destroy(id)
+            }
+        }
+        peer_attach(p, win.surface, .None)?
+        peer_commit(p, win.surface)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        oracle.observe(p)?
+        assert peer_count(p, SERVER_ID_MIN, 0) == 1
+    }
+}
