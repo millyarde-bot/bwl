@@ -325,7 +325,7 @@ priv fn compositor_on_toplevels(mut c: Compositor, at: Target, request: Toplevel
             compositor_drop_object(mut c, at)
         }
         .Handle(q) => {
-            let action = toplevel_action(c, at, q)?
+            let .Some(action) = toplevel_action(c, at, q)? else { return }
             // The window may be gone or in another World by now, or the manager stopped: such a handle does nothing.
             let .Some(surface) = window_of_handle(c, at) else { return }
             if c.recs.lookup(surface.raw) is .Some(rec) && rec.announced && c.homes.lookup(rec.client.raw) == c.homes.lookup(at.client.raw) { compositor_tell(mut c, .ForeignToplevelAction { surface, client: at.client, action }) }
@@ -348,8 +348,8 @@ priv fn window_of_handle(c: Compositor, at: Target) -> Option<SurfaceId> {
 }
 
 /// What a request asks for, once its arguments are found to be right.
-priv fn toplevel_action(c: Compositor, at: Target, q: bwl.proto.wlr_foreign_toplevel_management_v1.ZwlrForeignToplevelHandleV1Request) -> ToplevelAction fails { Fault } {
-    match q {
+priv fn toplevel_action(c: Compositor, at: Target, q: bwl.proto.wlr_foreign_toplevel_management_v1.ZwlrForeignToplevelHandleV1Request) -> Option<ToplevelAction> fails { Fault } {
+    let action: ToplevelAction = match q {
         .SetMaximized => .Maximize { enabled: true }
         .UnsetMaximized => .Maximize { enabled: false }
         .SetMinimized => .Minimize { enabled: true }
@@ -369,8 +369,10 @@ priv fn toplevel_action(c: Compositor, at: Target, q: bwl.proto.wlr_foreign_topl
         }
         .UnsetFullscreen => .Fullscreen { enabled: false, output: .None }
         .Activate { seat } => {
-            compositor_tag_of(c, at.client, seat, bwl.proto.wayland.WL_SEAT_INTERFACE)?
-            .Activate
+            let tag = compositor_tag_of(c, at.client, seat, bwl.proto.wayland.WL_SEAT_INTERFACE)?
+            let .Some(si) = compositor_bound_seat(c, at.client, tag) else { return .None }
+            let .Some(home) = compositor_home(c, at.client) else { return .None }
+            .Activate { seat: c.worlds[home].seats[si].config.id }
         }
         .Close => .Close
         .SetRectangle { surface, x, y, width, height } => {
@@ -383,6 +385,7 @@ priv fn toplevel_action(c: Compositor, at: Target, q: bwl.proto.wlr_foreign_topl
         }
         .Destroy => fail bad_object(at.object)
     }
+    .Some(action)
 }
 
 /// Forgets a wl_output a client released, before its ID names something else.

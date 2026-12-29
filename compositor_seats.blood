@@ -35,7 +35,7 @@ priv fn compositor_new_seat(mut c: Compositor, world: WorldId, policy: FocusPoli
     let primary_offers = compositor_take_tag(mut c)
     let seat_tag = compositor_take_tag(mut c)
     let seat = SeatState.new(policy)
-    seat.id = config.id
+    seat.seat_tag = seat_tag
     WorldSeat {
         config: config.clone(), global_name, seat_tag, seat: move seat, primary: PrimarySelectionState.new(world),
         selection_gen, primary_gen, primary_offers, told_gen: selection_gen, told_primary: primary_gen,
@@ -57,8 +57,7 @@ priv fn compositor_bound_seat(c: Compositor, client: ClientId, tag: u64) -> Opti
 }
 
 priv fn world_accepts_serial(w: WorldState, si: u64, client: ClientId, serial: u32) -> bool {
-    let .Some(owner) = serial_owner(w.serials.ledger, client.raw, serial) else { return true }
-    owner == w.seats[si].config.id
+    serial_owner(w.serials.ledger, client.raw, serial) == .Some(w.seats[si].seat_tag)
 }
 
 priv fn compositor_request_seat(c: Compositor, client: ClientId, obj: u32, serial: u32) -> Option<SeatId> fails { Fault } {
@@ -99,12 +98,14 @@ pub fn Compositor.add_seat(mut c: Compositor, world: WorldId, config: SeatConfig
 }
 
 /// An old wl_seat and its children remain valid protocol objects, but cannot address any new seat.
-pub fn Compositor.remove_seat(mut c: Compositor, world: WorldId, seat: SeatId) needs { SocketIo } fails { CompositorError } {
+pub fn Compositor.remove_seat(mut c: Compositor, world: WorldId, seat: SeatId) needs { SocketIo, ScmSys } fails { CompositorError } {
     let at = compositor_known_world(c, world)?
     if c.worlds[at].suspended { fail .WorldFrozen { world } }
     if seat == PRIMARY_SEAT { fail .InvalidInput { detail: "cannot remove the primary seat" } }
     let si = world_known_seat(c.worlds[at], seat)?
     compositor_retire_seat(mut c, at, si, .None)
+    let tag = c.worlds[at].seats[si].seat_tag
+    for span in mut c.worlds[at].serials.ledger.spans { if span.seat_tag == tag { span.first = 0 } }
     c.announce_seat(at, c.worlds[at].seats[si].global_name, false)
     let _ = c.worlds[at].seats.try_remove(si)
 }
@@ -168,7 +169,7 @@ pub fn Compositor.inject_seat(mut c: Compositor, seat: SeatId, surface: SurfaceI
 
 /// With a client filter only that connection leaves this seat (rehome). A global removal
 /// keeps the tag live through the last cancellation and withdraws the global afterwards.
-priv fn compositor_retire_seat(mut c: Compositor, at: u64, si: u64, only: Option<ClientId>) needs { SocketIo } {
+priv fn compositor_retire_seat(mut c: Compositor, at: u64, si: u64, only: Option<ClientId>) needs { SocketIo, ScmSys } {
     let world = c.worlds[at].config.id
     let seat = c.worlds[at].seats[si].config.id
     let tag = c.worlds[at].seats[si].seat_tag
@@ -177,12 +178,16 @@ priv fn compositor_retire_seat(mut c: Compositor, at: u64, si: u64, only: Option
         .None => compositor_clients_in(c, world)
     }
     for i in 0..c.desktop.keyboards.len() {
-        if c.desktop.keyboards[i].seat_tag == tag && clients.contains(c.desktop.keyboards[i].of.client) { compositor_release_keys(mut c, i) }
+        if c.desktop.keyboards[i].seat_tag == tag && clients.contains(c.desktop.keyboards[i].of.client) {
+            compositor_release_keys(mut c, i)
+            compositor_return_keymap(mut c, i)
+        }
     }
     c.desktop.keyboards.retain({ k => k.seat_tag != tag || !clients.contains(k.of.client) })
     while c.desktop.drags.find_index({ d => d.world == world && d.seat == seat && clients.contains(d.state.client) }) is .Some(i) { compositor_cancel_drag_at(mut c, i) }
     if c.worlds[at].seats[si].gesture is .Some(g) && clients.contains(g.client) { compositor_end_gesture(mut c, at, si, c.now_ms, true) }
     c.retire_inhibitors(tag, clients)
+    c.desktop.cursor_sessions.retain { _, r => r.1 != tag || !clients.contains(r.0) }
     let actions: Vec<SeatAction> = []
     if only is .Some(client) {
         let focused = [f.surface_id for f in c.worlds[at].seats[si].seat.keyboard_focus if f.client_id == client.raw]
@@ -194,19 +199,15 @@ priv fn compositor_retire_seat(mut c: Compositor, at: u64, si: u64, only: Option
     compositor_send_actions(mut c, actions)
     c.grabs.retain { _, g => g.seat != seat || !clients.contains(ClientId { raw: g.client_id }) }
     c.cursors.retain { key, _ => key.0 != seat.raw || !clients.contains(ClientId { raw: key.1 }) }
-    let popups = [p.1 for p in c.popup_grabs if p.0 == seat && c.recs.lookup(p.1.raw) is .Some(r) && clients.contains(r.client)]
-    while (try popups.pop()).ok() is .Some(popup) {
-        c.popup_grabs.retain({ p => p != (seat, popup) })
-        if c.recs.lookup(popup.raw) is .Some(rec) && rec.role_obj != 0 {
-            compositor_emit(mut c, rec.client) { mut w => try bwl.proto.xdg_shell.encode_xdg_popup_popup_done(mut w, rec.role_obj) }
-        }
-    }
-    if c.worlds[at].seats[si].seat.client_selection() is .Some(source) && clients.contains(ClientId { raw: source.client_id }) {
+    c.retire_popup_grabs(seat, clients)
+    let clipboard = c.worlds[at].seats[si].seat.client_selection()
+    if clipboard is .Some(source) && clients.contains(ClientId { raw: source.client_id }) {
+        c.worlds[at].seats[si].seat.clipboard.source = .None
         compositor_cancel_source(mut c, ClientId { raw: source.client_id }, source.source_obj)
     }
     if c.worlds[at].seats[si].primary.selection(world) is .Some(source) && clients.contains(ClientId { raw: source.client_id }) {
-        compositor_cancel_source(mut c, ClientId { raw: source.client_id }, source.source_obj)
         c.worlds[at].seats[si].primary.replace(world, .None)
+        compositor_cancel_source(mut c, ClientId { raw: source.client_id }, source.source_obj)
         c.worlds[at].seats[si].primary_gen = compositor_take_tag(mut c)
     }
     for d in seat_ext_of(c.desktop.seat_ext, tag, .ControlDevice, only) {
@@ -218,9 +219,22 @@ priv fn compositor_retire_seat(mut c: Compositor, at: u64, si: u64, only: Option
     }
     c.desktop.seat_ext.objects.retain({ o => o.2 != tag || !clients.contains(o.1.client) })
     c.desktop.idles.retain({ r => r.seat_tag != tag || !clients.contains(r.of.client) })
-    if only is .Some(client) && c.worlds[at].seats[si].seat.remove_client(client.raw) {
+    if only is .Some(client) {
+        c.worlds[at].seats[si].seat.remove_client(client.raw)
+        let .Some(source) = clipboard else { return }
+        if source.client_id != client.raw { return }
         compositor_end_offers(mut c, si, client)
         compositor_with_seat(mut c, si, client) { mut s, mut _serials, mut out => s.publish_selection(mut out) }
+    }
+}
+
+priv fn Compositor.retire_popup_grabs(mut c: Compositor, seat: SeatId, clients: Vec<ClientId>) needs { SocketIo } {
+    let popups = [p.1 for p in c.popup_grabs if p.0 == seat && c.recs.lookup(p.1.raw) is .Some(r) && clients.contains(r.client)]
+    while (try popups.pop()).ok() is .Some(popup) {
+        c.popup_grabs.retain({ p => p != (seat, popup) })
+        if c.recs.lookup(popup.raw) is .Some(rec) && rec.role_obj != 0 {
+            compositor_emit(mut c, rec.client) { mut w => try bwl.proto.xdg_shell.encode_xdg_popup_popup_done(mut w, rec.role_obj) }
+        }
     }
 }
 
@@ -246,9 +260,14 @@ priv fn Compositor.retire_inhibitors(mut c: Compositor, tag: u64, clients: Vec<C
 
 /// Seat bindings use the compositor-wide tag allocator. Only primary bindings are portable;
 /// give extra-seat bindings a tombstone so a round trip back cannot revive them.
-priv fn compositor_rebind_primary(mut c: Compositor, client: ClientId, from: u64, to: u64) {
+priv fn compositor_rebind_primary(mut c: Compositor, client: ClientId, from: u64, to: u64) needs { SocketIo, ScmSys } {
     let old = c.worlds[from].seats[0].seat_tag
     let new = c.worlds[to].seats[0].seat_tag
+    c.retire_popup_grabs(PRIMARY_SEAT, [client])
+    for i in 0..c.desktop.keyboards.len() {
+        let k = c.desktop.keyboards[i]
+        if k.of.client == client && k.seat_tag == old && k.lent != .Some(client) { compositor_return_keymap(mut c, i) }
+    }
     let dead = compositor_take_tag(mut c)
     let extra = [s.seat_tag for s in c.worlds[from].seats if s.seat_tag != old]
     let .Some(conn) = c.server.clients.remove(client.raw) else { return }

@@ -401,6 +401,8 @@ test "desktop: a layer surface is configured, reserves its room, maps, adopts po
         assert c.surface_accepts_input(bar, one, one)
         assert !c.surface_accepts_input(bar, Fixed.from_int(3), one)
 
+        assert peer_read(mut h)?
+        let grab = peer_arg(h, PEER_POINTER, bwl.proto.wayland.WL_POINTER_EVT_ENTER, 0)?
         // A popup made without a parent is the layer surface's.
         peer_send(h) { mut w =>
             try {
@@ -412,7 +414,7 @@ test "desktop: a layer surface is configured, reserves its room, maps, adopts po
                 bwl.proto.xdg_shell.encode_xdg_wm_base_get_xdg_surface(mut w, PEER_WM_BASE, 52, 51)?
                 bwl.proto.xdg_shell.encode_xdg_surface_get_popup(mut w, 52, 53, .None, 50)?
                 bwl.proto.wlr_layer_shell_v1.encode_zwlr_layer_surface_v1_get_popup(mut w, 41, 53)?
-                bwl.proto.xdg_shell.encode_xdg_popup_grab(mut w, 53, PEER_SEAT, 1)?
+                bwl.proto.xdg_shell.encode_xdg_popup_grab(mut w, 53, PEER_SEAT, grab)?
                 bwl.proto.wayland.encode_wl_surface_commit(mut w, 51)?
             }
         }?
@@ -759,12 +761,13 @@ test "desktop: an activation token focuses a window of its own World, once" {
         defer peer_close(mut b)
         map_window(mut c, mut poller, mut b, mut seen)?
         let wb = last_window(c)
+        let input = peer_arg(a, PEER_KEYBOARD, bwl.proto.wayland.WL_KEYBOARD_EVT_ENTER, 0)?
         for id in [40u32, 41] {
             peer_send(a) { mut w =>
                 try {
                     bwl.proto.xdg_activation_v1.encode_xdg_activation_v1_get_activation_token(mut w, D_ACTIVATION, id)?
                     bwl.proto.xdg_activation_v1.encode_xdg_activation_token_v1_set_app_id(mut w, id, "x")?
-                    bwl.proto.xdg_activation_v1.encode_xdg_activation_token_v1_set_serial(mut w, id, 1, PEER_SEAT)?
+                    bwl.proto.xdg_activation_v1.encode_xdg_activation_token_v1_set_serial(mut w, id, input, PEER_SEAT)?
                     bwl.proto.xdg_activation_v1.encode_xdg_activation_token_v1_set_surface(mut w, id, 20)?
                     bwl.proto.xdg_activation_v1.encode_xdg_activation_token_v1_commit(mut w, id)?
                 }
@@ -1296,6 +1299,7 @@ test "desktop: primary selection and data control reach the clients of their Wor
         let a = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
         defer peer_close(mut a)
         map_window(mut c, mut poller, mut a, mut seen)?
+        let input = peer_arg(a, PEER_KEYBOARD, bwl.proto.wayland.WL_KEYBOARD_EVT_ENTER, 0)?
         let m = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
         defer peer_close(mut m)
         let b = join_desktop(mut c, mut poller, short_dir_join(dir, "b"), mut seen)?
@@ -1316,7 +1320,7 @@ test "desktop: primary selection and data control reach the clients of their Wor
                 bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_manager_v1_create_source(mut w, D_PRIMARY, 50)?
                 bwl.proto.primary_selection_v1.encode_zwp_primary_selection_source_v1_offer(mut w, 50, TEXT)?
                 bwl.proto.primary_selection_v1.encode_zwp_primary_selection_source_v1_offer(mut w, 50, "image/png")?
-                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_set_selection(mut w, 40, .Some(50), 1)?
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_set_selection(mut w, 40, .Some(50), input)?
             }
         }?
         peer_turn(mut c, mut poller, mut seen)?
@@ -1379,7 +1383,7 @@ test "desktop: primary selection and data control reach the clients of their Wor
             try {
                 bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_manager_v1_create_source(mut w, D_PRIMARY, 55)?
                 bwl.proto.primary_selection_v1.encode_zwp_primary_selection_source_v1_offer(mut w, 55, "z")?
-                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_set_selection(mut w, 40, .Some(55), 1)?
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_set_selection(mut w, 40, .Some(55), input)?
                 bwl.proto.primary_selection_v1.encode_zwp_primary_selection_source_v1_destroy(mut w, 55)?
             }
         }?
@@ -1411,15 +1415,19 @@ test "desktop: on a desktop the primary selection follows the keyboard, and only
         defer peer_close(mut q)
         map_window(mut c, mut poller, mut q, mut seen)?
         let other = last_window(c)
+        c.focus_surface(other)?
         c.focus_surface(window)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_read(mut q)?
         for s in [p.sock, q.sock] {
+            let input = if s == p.sock { peer_arg(p, PEER_KEYBOARD, 1, 0)? } else { peer_arg(q, PEER_KEYBOARD, 1, 0)? }
             let peer = TestPeer { sock: s, rx: [], fds: [], log: [] }
             peer_send(peer) { mut w =>
                 try {
                     bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_manager_v1_get_device(mut w, D_PRIMARY, 40, PEER_SEAT)?
                     bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_manager_v1_create_source(mut w, D_PRIMARY, 50)?
                     bwl.proto.primary_selection_v1.encode_zwp_primary_selection_source_v1_offer(mut w, 50, "$s")?
-                    bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_set_selection(mut w, 40, .Some(50), 1)?
+                    bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_set_selection(mut w, 40, .Some(50), input)?
                 }
             }?
         }
@@ -2048,12 +2056,18 @@ test "desktop: what a window asks of the desktop reaches the owner, and the answ
         let w = map_window(mut c, mut poller, mut p, mut seen)?
         let window = last_window(c)
         assert peer_arg(p, w.toplevel, bwl.proto.xdg_shell.XDG_TOPLEVEL_EVT_WM_CAPABILITIES, 0)? == 16
+        let move_serial = peer_arg(p, PEER_KEYBOARD, bwl.proto.wayland.WL_KEYBOARD_EVT_ENTER, 0)?
+        let resize_serial = peer_arg(p, PEER_KEYBOARD, bwl.proto.wayland.WL_KEYBOARD_EVT_MODIFIERS, 0)?
+        c.inject_pointer_move(window, 1, Fixed.from_int(1), Fixed.from_int(1))?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        let menu_serial = peer_arg(p, PEER_POINTER, bwl.proto.wayland.WL_POINTER_EVT_ENTER, 0)?
         c.take_desktop_events()
         peer_send(p) { mut w =>
             try {
-                bwl.proto.xdg_shell.encode_xdg_toplevel_move(mut w, 22, PEER_SEAT, 5)?
-                bwl.proto.xdg_shell.encode_xdg_toplevel_resize(mut w, 22, PEER_SEAT, 6, 10)?
-                bwl.proto.xdg_shell.encode_xdg_toplevel_show_window_menu(mut w, 22, PEER_SEAT, 7, 1, -2)?
+                bwl.proto.xdg_shell.encode_xdg_toplevel_move(mut w, 22, PEER_SEAT, move_serial)?
+                bwl.proto.xdg_shell.encode_xdg_toplevel_resize(mut w, 22, PEER_SEAT, resize_serial, 10)?
+                bwl.proto.xdg_shell.encode_xdg_toplevel_show_window_menu(mut w, 22, PEER_SEAT, menu_serial, 1, -2)?
                 bwl.proto.xdg_shell.encode_xdg_toplevel_set_maximized(mut w, 22)?
                 bwl.proto.xdg_shell.encode_xdg_toplevel_unset_maximized(mut w, 22)?
                 bwl.proto.xdg_shell.encode_xdg_toplevel_set_fullscreen(mut w, 22, .Some(PEER_OUTPUT))?
@@ -2063,8 +2077,8 @@ test "desktop: what a window asks of the desktop reaches the owner, and the answ
         }?
         peer_turn(mut c, mut poller, mut seen)?
         assert c.take_desktop_events() == [
-            DesktopEvent.MoveRequested { surface: window, serial: 5 }, .ResizeRequested { surface: window, serial: 6, edges: 10 },
-            .WindowMenuRequested { surface: window, serial: 7, x: 1, y: -2 }, .MaximizeRequested { surface: window, enabled: true },
+            DesktopEvent.MoveRequested { surface: window, serial: move_serial }, .ResizeRequested { surface: window, serial: resize_serial, edges: 10 },
+            .WindowMenuRequested { surface: window, serial: menu_serial, x: 1, y: -2 }, .MaximizeRequested { surface: window, enabled: true },
             .MaximizeRequested { surface: window, enabled: false }, .FullscreenRequested { surface: window, enabled: true, output: .Some(1) },
             .FullscreenRequested { surface: window, enabled: false, output: .None }, .MinimizeRequested { surface: window },
         ]
@@ -2444,6 +2458,9 @@ test "desktop: the primary selection of a desktop is void for a client once it l
         map_window(mut c, mut poller, mut q, mut seen)?
         let other = last_window(c)
         c.focus_surface(window)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        let input = peer_arg(p, PEER_KEYBOARD, bwl.proto.wayland.WL_KEYBOARD_EVT_ENTER, 0)?
         peer_send(q) { mut w =>
             try {
                 bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_manager_v1_get_device(mut w, D_PRIMARY, 40, PEER_SEAT)?
@@ -2455,7 +2472,7 @@ test "desktop: the primary selection of a desktop is void for a client once it l
                 bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_manager_v1_get_device(mut w, D_PRIMARY, 40, PEER_SEAT)?
                 bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_manager_v1_create_source(mut w, D_PRIMARY, 50)?
                 bwl.proto.primary_selection_v1.encode_zwp_primary_selection_source_v1_offer(mut w, 50, TEXT)?
-                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_set_selection(mut w, 40, .Some(50), 1)?
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_set_selection(mut w, 40, .Some(50), input)?
             }
         }?
         peer_turn(mut c, mut poller, mut seen)?
@@ -2697,7 +2714,8 @@ test "desktop: invalid resize edges, late popup grabs and invalid drag actions a
             let p = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
             defer peer_close(mut p)
             map_window(mut c, mut poller, mut p, mut seen)?
-            peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_toplevel_resize(mut w, 22, PEER_SEAT, 6, edges) }?
+            let input = peer_arg(p, PEER_KEYBOARD, bwl.proto.wayland.WL_KEYBOARD_EVT_ENTER, 0)?
+            peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_toplevel_resize(mut w, 22, PEER_SEAT, input, edges) }?
             peer_turn(mut c, mut poller, mut seen)?
             assert_ended(mut p, 22, bwl.proto.xdg_shell.XDG_TOPLEVEL_ERROR_INVALID_RESIZE_EDGE)?
         }
@@ -2720,7 +2738,8 @@ test "desktop: invalid resize edges, late popup grabs and invalid drag actions a
         peer_show(p, 51, 52, 31)?
         peer_turn(mut c, mut poller, mut seen)?
         assert still_open(mut p)?
-        peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_popup_grab(mut w, 53, PEER_SEAT, 1) }?
+        let input = peer_arg(p, PEER_KEYBOARD, bwl.proto.wayland.WL_KEYBOARD_EVT_ENTER, 0)?
+        peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_popup_grab(mut w, 53, PEER_SEAT, input) }?
         peer_turn(mut c, mut poller, mut seen)?
         assert_ended(mut p, 53, bwl.proto.xdg_shell.XDG_POPUP_ERROR_INVALID_GRAB)?
     }
@@ -2749,7 +2768,10 @@ test "desktop property: focus, sight and scale decide who holds the pointer, the
         defer peer_close(mut q)
         let windows = [first, last_window(c)]
         c.focus_surface(windows[0])?
-        peer_send(p) { mut w => try bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_set_selection(mut w, 60, .Some(61), 1) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        let input = peer_arg(p, PEER_KEYBOARD, bwl.proto.wayland.WL_KEYBOARD_EVT_ENTER, 0)?
+        peer_send(p) { mut w => try bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_set_selection(mut w, 60, .Some(61), input) }?
         peer_turn(mut c, mut poller, mut seen)?
         let focus: u64 = 0
         let pointer: Option<u64> = .None

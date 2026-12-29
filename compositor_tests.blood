@@ -1301,12 +1301,16 @@ test "compositor: a buffer destroyed on screen stays capturable, and a hidden wi
         peer_turn(mut c, mut poller, mut seen)?
         assert mapped_in(seen).len() == 2 && c.windows()[0].mapped
 
+        c.inject_pointer_move(c.windows()[0].surface_id, 1, Fixed.from_int(1), Fixed.from_int(1))?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        let entered = peer_arg(p, PEER_POINTER, bwl.proto.wayland.WL_POINTER_EVT_ENTER, 0)?
         // A wl_surface keeps the kind of role it had.
         peer_send(p) { mut w =>
             try {
                 bwl.proto.xdg_shell.encode_xdg_toplevel_destroy(mut w, 42)?
                 bwl.proto.xdg_shell.encode_xdg_surface_destroy(mut w, 41)?
-                bwl.proto.wayland.encode_wl_pointer_set_cursor(mut w, PEER_POINTER, 1, .Some(win.surface), 0, 0)?
+                bwl.proto.wayland.encode_wl_pointer_set_cursor(mut w, PEER_POINTER, entered, .Some(win.surface), 0, 0)?
             }
         }?
         peer_turn(mut c, mut poller, mut seen)?
@@ -1364,13 +1368,14 @@ test "compositor: pastes reach a client from the compositor and from another cli
         peer_turn(mut c, mut poller, mut seen)?
         assert c.transfers.is_empty()
 
+        let serial = copy_serial(mut c, mut poller, mut b, mut seen)?
         // Client b copies: a's old offer is dead, and its new one is answered by b itself.
         peer_send(b) { mut w =>
             try {
                 bwl.proto.wayland.encode_wl_data_device_manager_create_data_source(mut w, PEER_DATA_MANAGER, 20)?
                 bwl.proto.wayland.encode_wl_data_source_offer(mut w, 20, "text/html")?
                 bwl.proto.wayland.encode_wl_data_source_offer(mut w, 20, "text/plain")?
-                bwl.proto.wayland.encode_wl_data_device_set_selection(mut w, PEER_DATA_DEVICE, .Some(20), 1)?
+                bwl.proto.wayland.encode_wl_data_device_set_selection(mut w, PEER_DATA_DEVICE, .Some(20), serial)?
             }
         }?
         peer_turn(mut c, mut poller, mut seen)?
@@ -1505,12 +1510,24 @@ priv fn open_count(link: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoErro
 }
 
 /// Offers data source `source` as UTF-8 text and makes it the selection.
-priv fn peer_copy(p: TestPeer, source: u32) needs { ScmSys } fails { std.os.Errno } {
+priv fn copy_serial(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, mut seen: Vec<CompositorEvent>) -> u32
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
+    let win = peer_toplevel(p, 40, "copy")?
+    peer_buffer(p, c"bwl-copy", 50, 4, 4, 0xff10_2030)?
+    peer_turn(mut c, mut poller, mut seen)?
+    assert peer_read(mut p)?
+    peer_show(p, win.surface, win.xdg, 51)?
+    peer_turn(mut c, mut poller, mut seen)?
+    assert peer_read(mut p)?
+    peer_arg(p, PEER_KEYBOARD, bwl.proto.wayland.WL_KEYBOARD_EVT_ENTER, 0)?
+}
+
+priv fn peer_copy(p: TestPeer, source: u32, serial: u32) needs { ScmSys } fails { std.os.Errno } {
     peer_send(p) { mut w =>
         try {
             bwl.proto.wayland.encode_wl_data_device_manager_create_data_source(mut w, PEER_DATA_MANAGER, source)?
             bwl.proto.wayland.encode_wl_data_source_offer(mut w, source, "text/plain;charset=utf-8")?
-            bwl.proto.wayland.encode_wl_data_device_set_selection(mut w, PEER_DATA_DEVICE, .Some(source), 1)?
+            bwl.proto.wayland.encode_wl_data_device_set_selection(mut w, PEER_DATA_DEVICE, .Some(source), serial)?
         }
     }?
 }
@@ -1555,7 +1572,8 @@ test "compositor: a client's selection is read whole, and no descriptor of it st
         let p = peer_connect(path)?
         defer peer_close(mut p)
         peer_bind_all(p)?
-        peer_copy(p, 20)?
+        let serial = copy_serial(mut c, mut poller, mut p, mut seen)?
+        peer_copy(p, 20, serial)?
         peer_turn(mut c, mut poller, mut seen)?
         peer_read(mut p)?
         assert c.clipboard_mimes() == [utf8.clone()] && c.get_clipboard(utf8) is .None

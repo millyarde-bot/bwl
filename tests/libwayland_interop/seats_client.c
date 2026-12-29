@@ -36,7 +36,8 @@ struct seat {
 static struct seat slots[3], *seats[3];
 
 static void sync_display(void) {
-    assert(wl_display_roundtrip(display) >= 0 && !wl_display_get_error(display));
+    int rc = wl_display_roundtrip(display);
+    assert(rc >= 0 && !wl_display_get_error(display));
 }
 
 static void advance(int n, const char *title) {
@@ -112,6 +113,7 @@ static void key(void *ctx, struct wl_keyboard *k, uint32_t serial, uint32_t t, u
 static void mods(void *ctx, struct wl_keyboard *k, uint32_t serial, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t group) {
     struct seat *s = ctx;
     assert(!lat && !lock && !group && phase != 7);
+    if (phase == 8) assert(dep == 0);
     if (dep) {
         assert(dep == (1u << s->index));
         s->mods++;
@@ -211,7 +213,8 @@ static void cancelled(void *ctx, struct wl_data_source *source) {
 static void send_data(void *ctx, struct wl_data_source *source, const char *type, int fd) {
     struct seat *s = ctx;
     assert(source == s->source && !strcmp(type, mime[s->index]));
-    assert(write(fd, payload[s->index], 5) == 5);
+    ssize_t n = write(fd, payload[s->index], 5);
+    assert(n == 5);
     close(fd);
     s->sends++;
 }
@@ -239,13 +242,16 @@ static void clipboard(void) {
         struct seat *s = seats[i];
         assert(s->selections == 1 && s->offers == 1);
         int fds[2];
-        assert(pipe(fds) == 0);
+        int rc = pipe(fds);
+        assert(rc == 0);
         wl_data_offer_receive(s->offer, mime[i], fds[1]);
         close(fds[1]);
         sync_display();
         char bytes[16];
-        assert(s->sends == 1 && read(fds[0], bytes, sizeof bytes) == 5 && !memcmp(bytes, payload[i], 5));
-        assert(read(fds[0], bytes, sizeof bytes) == 0);
+        ssize_t n = read(fds[0], bytes, sizeof bytes);
+        assert(s->sends == 1 && n == 5 && !memcmp(bytes, payload[i], 5));
+        n = read(fds[0], bytes, sizeof bytes);
+        assert(n == 0);
         close(fds[0]);
     }
 }
@@ -281,7 +287,9 @@ static void setup(void) {
     }
     sync_display();
     int fd = memfd_create("seats", MFD_CLOEXEC);
-    assert(fd >= 0 && !ftruncate(fd, 3 * 4096));
+    assert(fd >= 0);
+    int rc = ftruncate(fd, 3 * 4096);
+    assert(!rc);
     struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, 3 * 4096);
     close(fd);
     for (int i = 0; i < 3; i++) {
@@ -346,7 +354,7 @@ int main(int argc, char **argv) {
     setup();
     if (!strcmp(argv[2], "reconnect")) {
         advance(8, "phase:8");
-        for (int i = 0; i < 3; i++) assert(seats[i]->enters == 1);
+        for (int i = 0; i < 3; i++) assert(seats[i]->enters == 1 && seats[i]->mods == 0);
     } else exercise();
     assert(!wl_display_get_error(display));
     wl_display_disconnect(display);

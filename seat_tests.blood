@@ -405,7 +405,7 @@ test "World serials skip zero and preserve bounded seat provenance across wrap" 
     assert s.next_serial() == 1
     assert s.next_serial() == 2
 
-    let other = SeatId { raw: 7 }
+    let other: u64 = 7
     let source = SerialSource { last_serial: std.u32.MAX - 1 }
     let seat = two_clients(.SingleActive)
     let actions: Vec<SeatAction> = []
@@ -414,14 +414,14 @@ test "World serials skip zero and preserve bounded seat provenance across wrap" 
     assert foreign == 1 && serial_owner(source.ledger, 1, foreign) == .Some(other)
     assert serial_owner(source.ledger, 2, foreign).is_none()
     assert seat.may_set_cursor(source, 1, std.u32.MAX) && !seat.may_set_cursor(source, 1, foreign)
-    assert serial_owner(source.ledger, 1, std.u32.MAX) == .Some(PRIMARY_SEAT)
+    assert serial_owner(source.ledger, 1, std.u32.MAX) == .Some(seat.seat_tag)
     let gap = source.next_serial()
     for _ in 0..300 { input_serial(mut source, other, 1) }
     assert serial_owner(source.ledger, 1, gap).is_none() && source.ledger.spans.len() == 3
-    for i in 0..SERIAL_SPANS { input_serial(mut source, PRIMARY_SEAT, i) }
+    for i in 0..SERIAL_SPANS { input_serial(mut source, seat.seat_tag, i) }
     assert source.ledger.spans.len() == SERIAL_SPANS && serial_owner(source.ledger, 1, foreign).is_none()
     let newest = source.last_serial
-    assert serial_owner(source.ledger, SERIAL_SPANS - 1, newest) == .Some(PRIMARY_SEAT)
+    assert serial_owner(source.ledger, SERIAL_SPANS - 1, newest) == .Some(seat.seat_tag)
     forget_serials(mut source.ledger, SERIAL_SPANS - 1)
     assert serial_owner(source.ledger, SERIAL_SPANS - 1, newest).is_none()
 }
@@ -800,7 +800,7 @@ test "three seats share serials but never keys, modifiers or cursor authority" {
         let presses: Vec<u32> = []
         for n in 0..3u32 {
             let s = two_clients(policy)
-            s.id = SeatId { raw: n }
+            s.seat_tag = n.to_u64()
             s.send_pointer_move(mut serials, 1, 100, 20, 1, at(0), at(0), mut out)
             s.send_key(mut serials, 1, 100, 20, 2, KEY_A + n, true, mut out)
             s.send_modifiers(mut serials, 1, ModifierState { depressed: 1 + n, ..NO_MODS }, mut out)

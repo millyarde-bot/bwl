@@ -261,7 +261,7 @@ pub enum ToplevelAction {
     Minimize { enabled: bool }
     /// `output` is the ID of the output asked for, if one was.
     Fullscreen { enabled: bool, output: Option<u32> }
-    Activate
+    Activate { seat: SeatId = PRIMARY_SEAT }
     /// [[Compositor.close_window]] passes it on.
     Close
     /// The window is drawn at `rect` of the taskbar's own `surface`, for it to shrink into, or no longer.

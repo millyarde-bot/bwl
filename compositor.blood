@@ -2706,18 +2706,13 @@ priv fn Compositor.focus_window(mut c: Compositor, rec: SurfaceRec) needs { Sock
 /// Moves the focus from the window `gone`, which lost its content, to its client's newest other window.
 priv fn Compositor.refocus(mut c: Compositor, gone: SurfaceRec) needs { SocketIo } {
     let heir: Option<SurfaceRec> = if c.spoofs_focus(gone.client) { c.newest_window(gone.client, .Some(gone.surface)) } else { .None }
-    match heir {
-        .Some(rec) => c.focus_window(rec)
-        .None => {
-            // A destroyed surface has no focus left here, so nothing names it.
-            if compositor_home(c, gone.client) is .Some(at) { compositor_leave_surface(mut c, at, gone.surface) }
-            if compositor_home(c, gone.client) is .Some(at) {
-                for si in 0..c.worlds[at].seats.len() {
-                    compositor_with_seat(mut c, si, gone.client) { mut seat, mut _serials, mut _out => seat.remove_surface(gone.surface.raw) }
-                }
-            }
+    if compositor_home(c, gone.client) is .Some(at) {
+        compositor_leave_surface(mut c, at, gone.surface)
+        for si in 0..c.worlds[at].seats.len() {
+            c.worlds[at].seats[si].seat.remove_surface(gone.surface.raw)
         }
     }
+    if heir is .Some(rec) { c.focus_window(rec) }
 }
 
 /// The client's newest window with content, other than `except`.
@@ -5361,7 +5356,7 @@ priv fn Compositor.move_drag(mut c: Compositor, i: u64, root: SurfaceId, time_ms
     c.leave_drag(i)
     // One without a source stays within its client.
     if !c.desktop.drags[i].state.enter(aim.target, client) { return }
-    let serial = input_serial(mut c.worlds[home].serials, seat, client.raw)
+    let serial = input_serial(mut c.worlds[home].serials, c.worlds[home].seats[si].seat_tag, client.raw)
     let mimes = c.desktop.drags[i].state.offered_mimes
     let (tag, offered) = (c.desktop.drags[i].tag, drag_mask(c.desktop.drags[i].state.actions))
     let devices: Vec<(u32, Option<u32>)> = []

@@ -131,7 +131,7 @@ priv const SERIAL_SPANS: u64 = 256
 priv struct SerialSpan {
     priv first: u32
     priv last: u32
-    priv seat: SeatId
+    priv seat_tag: u64
     priv client: u64
 }
 
@@ -140,23 +140,26 @@ priv struct SerialLedger {
     priv next: u64 = 0
 }
 
-priv fn SerialLedger.record(mut l: SerialLedger, serial: u32, seat: SeatId, client: u64) {
+priv fn SerialLedger.record(mut l: SerialLedger, serial: u32, seat_tag: u64, client: u64) {
     if !l.spans.is_empty() {
         let at = (l.next + SERIAL_SPANS - 1) % SERIAL_SPANS
         let prev = l.spans[at]
-        if prev.first != 0 && prev.client == client && prev.seat == seat && prev.last == serial - 1 && serial != SERIAL_HALF_RANGE {
+        if prev.first != 0 && prev.client == client && prev.seat_tag == seat_tag && prev.last == serial - 1 && serial != SERIAL_HALF_RANGE {
             l.spans[at].last = serial
             return
         }
     }
-    let span = SerialSpan { first: serial, last: serial, seat, client }
+    append_serial_span(mut l, SerialSpan { first: serial, last: serial, seat_tag, client })
+}
+
+priv fn append_serial_span(mut l: SerialLedger, span: SerialSpan) {
     if l.next == l.spans.len() { l.spans.push(span) } else { l.spans[l.next] = span }
     l.next = (l.next + 1) % SERIAL_SPANS
 }
 
-priv fn serial_owner(l: SerialLedger, client: u64, serial: u32) -> Option<SeatId> {
+priv fn serial_owner(l: SerialLedger, client: u64, serial: u32) -> Option<u64> {
     for span in l.spans {
-        if span.first != 0 && span.client == client && span.first <= serial && serial <= span.last { return .Some(span.seat) }
+        if span.first != 0 && span.client == client && span.first <= serial && serial <= span.last { return .Some(span.seat_tag) }
     }
     .None
 }
@@ -188,16 +191,16 @@ pub fn SerialSource.next_serial(mut s: SerialSource) -> u32 {
     s.last_serial
 }
 
-priv fn input_serial(mut s: SerialSource, seat: SeatId, client: u64) -> u32 {
+priv fn input_serial(mut s: SerialSource, seat_tag: u64, client: u64) -> u32 {
     let serial = s.next_serial()
-    s.ledger.record(serial, seat, client)
+    s.ledger.record(serial, seat_tag, client)
     serial
 }
 
 /// One seat in a World.
 pub struct SeatState {
     pub policy: FocusPolicy
-    priv id: SeatId = PRIMARY_SEAT
+    priv seat_tag: u64 = 0
     priv keyboards: Vec<SeatObject>
     priv pointers: Vec<SeatObject>
     priv data_devices: Vec<SeatObject>
@@ -252,7 +255,7 @@ pub fn SeatState.register_pointer(mut s: SeatState, mut serials: SerialSource, c
     s.pointers.push(SeatObject { client_id, obj: pointer_obj })
     if s.pointer_focus.find_index({ f => f.client_id == client_id }) is .Some(at) {
         let focus = s.pointer_focus[at]
-        let serial = input_serial(mut serials, s.id, client_id)
+        let serial = input_serial(mut serials, s.seat_tag, client_id)
         out.push(.PointerEnter {
             client_id, pointer_obj, serial, surface_obj: focus.surface_obj, sx: focus.sx, sy: focus.sy,
         })
@@ -441,7 +444,7 @@ pub fn SeatState.clear_pointer_focus(mut s: SeatState, mut serials: SerialSource
             s.pointer_focus.push(focus)
             continue
         }
-        let serial = input_serial(mut serials, s.id, focus.client_id)
+        let serial = input_serial(mut serials, s.seat_tag, focus.client_id)
         for p in s.pointers {
             if p.client_id == focus.client_id {
                 out.push(.PointerLeave { client_id: p.client_id, pointer_obj: p.obj, serial, surface_obj: focus.surface_obj })
@@ -455,7 +458,7 @@ pub fn SeatState.clear_pointer_focus(mut s: SeatState, mut serials: SerialSource
 /// change the cursor must show.
 pub fn SeatState.may_set_cursor(s: SeatState, serials: SerialSource, client_id: u64, serial: u32) -> bool {
     let .Some(at) = s.pointer_focus.find_index({ f => f.client_id == client_id }) else { return false }
-    if serial_owner(serials.ledger, client_id, serial) is .Some(owner) && owner != s.id { return false }
+    if serial_owner(serials.ledger, client_id, serial) != .Some(s.seat_tag) { return false }
     serial.wrapping_sub(s.pointer_focus[at].entered) < SERIAL_HALF_RANGE && serials.last_serial.wrapping_sub(serial) < SERIAL_HALF_RANGE
 }
 
@@ -476,7 +479,7 @@ pub fn SeatState.send_key(mut s: SeatState, mut serials: SerialSource, client_id
         s.key_states[at].pressed.push(key)
         bwl.proto.wayland.WL_KEYBOARD_KEY_STATE_PRESSED
     }
-    let serial = input_serial(mut serials, s.id, client_id)
+    let serial = input_serial(mut serials, s.seat_tag, client_id)
     for k in s.keyboards {
         if k.client_id == client_id {
             out.push(.KeyboardKey { client_id, keyboard_obj: k.obj, serial, time_ms, key, state })
@@ -491,7 +494,7 @@ pub fn SeatState.send_modifiers(mut s: SeatState, mut serials: SerialSource, cli
     s.key_states[at].mods = mods
     let .Some(focus_at) = s.keyboard_focus.find_index({ f => s.shares_focus(f.client_id, client_id) }) else { return }
     let target = s.keyboard_focus[focus_at].client_id
-    let serial = input_serial(mut serials, s.id, target)
+    let serial = input_serial(mut serials, s.seat_tag, target)
     for k in s.keyboards {
         if k.client_id == target {
             out.push(.KeyboardModifiers { client_id: target, keyboard_obj: k.obj, serial, mods })
@@ -525,7 +528,7 @@ pub fn SeatState.send_pointer_button(mut s: SeatState, mut serials: SerialSource
     } else {
         bwl.proto.wayland.WL_POINTER_BUTTON_STATE_RELEASED
     }
-    let serial = input_serial(mut serials, s.id, client_id)
+    let serial = input_serial(mut serials, s.seat_tag, client_id)
     for p in s.pointers {
         if p.client_id == client_id {
             out.push(.PointerButton { client_id, pointer_obj: p.obj, serial, time_ms, button, state })
@@ -649,7 +652,7 @@ pub fn SeatState.set_compositor_contents(mut s: SeatState, move contents: Map<st
 /// Handles `wl_data_device.set_selection` with a source. The caller decides whether the client may
 /// (a desktop checks the request's serial).
 pub fn SeatState.set_client_selection(mut s: SeatState, client_id: u64, source_obj: u32, move mimes: Vec<str>, mut out: Vec<SeatAction>) {
-    let same = s.owns_selection(client_id, source_obj)
+    let same = seat_owns_selection(s, client_id, source_obj)
     if !same {
         s.cancel_source(mut out)
     }
@@ -660,7 +663,7 @@ pub fn SeatState.set_client_selection(mut s: SeatState, client_id: u64, source_o
 
 /// Handles the destruction of a `wl_data_source`: if it was the selection, there is none now.
 pub fn SeatState.remove_data_source(mut s: SeatState, client_id: u64, source_obj: u32, mut out: Vec<SeatAction>) {
-    if s.owns_selection(client_id, source_obj) {
+    if seat_owns_selection(s, client_id, source_obj) {
         s.clipboard.source = .None
         s.publish_selection(mut out)
     }
@@ -732,9 +735,9 @@ priv fn SeatState.enter_keyboard(mut s: SeatState, mut serials: SerialSource, ke
     let at = seat_key_state_at(mut s, client_id)
     let keys = s.key_states[at].pressed.clone()
     let mods = s.key_states[at].mods
-    let entered = input_serial(mut serials, s.id, client_id)
+    let entered = input_serial(mut serials, s.seat_tag, client_id)
     out.push(.KeyboardEnter { client_id, keyboard_obj, serial: entered, surface_obj, keys: move keys })
-    let serial = input_serial(mut serials, s.id, client_id)
+    let serial = input_serial(mut serials, s.seat_tag, client_id)
     out.push(.KeyboardModifiers { client_id, keyboard_obj, serial, mods })
 }
 
@@ -742,7 +745,7 @@ priv fn SeatState.enter_keyboard(mut s: SeatState, mut serials: SerialSource, ke
 priv fn SeatState.leave_keyboard(mut s: SeatState, mut serials: SerialSource, focus: KeyboardFocus, mut out: Vec<SeatAction>) {
     let client_id = focus.client_id
     let surface_obj = focus.surface_obj
-    let serial = input_serial(mut serials, s.id, client_id)
+    let serial = input_serial(mut serials, s.seat_tag, client_id)
     for k in s.keyboards {
         if k.client_id == client_id {
             out.push(.KeyboardLeave { client_id, keyboard_obj: k.obj, serial, surface_obj })
@@ -764,7 +767,7 @@ priv fn SeatState.enter_pointer(mut s: SeatState, mut serials: SerialSource, tar
         if old.client_id == client_id && old.surface_id == target.surface_id {
             return false
         }
-        let serial = input_serial(mut serials, s.id, old.client_id)
+        let serial = input_serial(mut serials, s.seat_tag, old.client_id)
         for p in s.pointers {
             if p.client_id == old.client_id {
                 out.push(.PointerLeave { client_id: old.client_id, pointer_obj: p.obj, serial, surface_obj: old.surface_obj })
@@ -776,7 +779,7 @@ priv fn SeatState.enter_pointer(mut s: SeatState, mut serials: SerialSource, tar
         }
         s.pointer_focus.try_remove(at)
     }
-    let serial = input_serial(mut serials, s.id, client_id)
+    let serial = input_serial(mut serials, s.seat_tag, client_id)
     s.pointer_focus.push(PointerFocus { entered: serial, ..target })
     for p in s.pointers {
         if p.client_id == client_id {
@@ -836,7 +839,7 @@ priv fn TextInput.blur(mut t: TextInput) {
     t.focused_surface = .None
 }
 
-priv fn SeatState.owns_selection(s: SeatState, client_id: u64, source_obj: u32) -> bool {
+priv fn seat_owns_selection(s: SeatState, client_id: u64, source_obj: u32) -> bool {
     match s.clipboard.source {
         .Some(source) => source.client_id == client_id && source.source_obj == source_obj
         .None => false

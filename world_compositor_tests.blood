@@ -147,11 +147,12 @@ test "worlds: each socket has its own seat, clipboard and outputs, and output ch
 
         // Each clipboard is its World's: set by the compositor in one, by a client in another.
         c.set_world_clipboard(AGENT_A, TEXT, std.bytes.of_str("from a"))
+        let copy = peer_arg(b, PEER_KEYBOARD, bwl.proto.wayland.WL_KEYBOARD_EVT_ENTER, 0)?
         peer_send(b) { mut w =>
             try {
                 bwl.proto.wayland.encode_wl_data_device_manager_create_data_source(mut w, PEER_DATA_MANAGER, 40)?
                 bwl.proto.wayland.encode_wl_data_source_offer(mut w, 40, "image/png")?
-                bwl.proto.wayland.encode_wl_data_device_set_selection(mut w, PEER_DATA_DEVICE, .Some(40), 1)?
+                bwl.proto.wayland.encode_wl_data_device_set_selection(mut w, PEER_DATA_DEVICE, .Some(40), copy)?
             }
         }?
         peer_turn(mut c, mut poller, mut seen)?
@@ -364,11 +365,12 @@ test "worlds: a moved client keeps its windows and gets the new World's seat, cl
         let window = c.windows()[0].surface_id
         c.set_world_clipboard(HUMAN, TEXT, [1, 2, 3])
         // The client owns its World's selection, holds a key and a button, and is far ahead in serials.
+        let copy = peer_arg(a, PEER_KEYBOARD, bwl.proto.wayland.WL_KEYBOARD_EVT_ENTER, 0)?
         peer_send(a) { mut w =>
             try {
                 bwl.proto.wayland.encode_wl_data_device_manager_create_data_source(mut w, PEER_DATA_MANAGER, 40)?
                 bwl.proto.wayland.encode_wl_data_source_offer(mut w, 40, TEXT)?
-                bwl.proto.wayland.encode_wl_data_device_set_selection(mut w, PEER_DATA_DEVICE, .Some(40), 1)?
+                bwl.proto.wayland.encode_wl_data_device_set_selection(mut w, PEER_DATA_DEVICE, .Some(40), copy)?
             }
         }?
         peer_turn(mut c, mut poller, mut seen)?

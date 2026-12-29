@@ -46,9 +46,11 @@ priv fn seat_join(mut c: Compositor, mut poller: std.sys.Poller, world: WorldId,
         }
     }?
     seat_round(mut c, mut poller, mut p, mut seen)?
-    c.add_seat(world, SeatConfig { id: LEFT_SEAT, name: "left" })?
-    c.add_seat(world, SeatConfig { id: RIGHT_SEAT, name: "right" })?
-    seat_round(mut c, mut poller, mut p, mut seen)?
+    if c.world_seats(world).len() == 1 {
+        c.add_seat(world, SeatConfig { id: LEFT_SEAT, name: "left" })?
+        c.add_seat(world, SeatConfig { id: RIGHT_SEAT, name: "right" })?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+    }
     let base: u32 = 40
     for g in live_globals(p)? {
         if g.1 == "wl_seat" && g.0 != 5 {
@@ -181,12 +183,33 @@ test "seats: three keyboards hold independent keys, modifiers, keymaps and repea
             assert peer_arg(p, b.1, 1, 2)? == 4
             assert peer_arg(p, b.1, 1, 3)? == b.1
         }
+        for b in bindings { seat_press(mut c, b.0, surface)? }
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        let press = peer_arg(p, 42, 3, 0)?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_data_device_manager_create_data_source(mut w, PEER_DATA_MANAGER, 60)?
+                bwl.proto.wayland.encode_wl_data_source_offer(mut w, 60, TEXT)?
+                bwl.proto.wayland.encode_wl_data_device_set_selection(mut w, 43, .Some(60), press)?
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_manager_v1_create_source(mut w, D_PRIMARY, 61)?
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_source_v1_offer(mut w, 61, TEXT)?
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_set_selection(mut w, 45, .Some(61), press)?
+            }
+        }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.grabs.len() == 3 && c.seat_clipboard_mimes(DESK_WORLD, LEFT_SEAT) == [TEXT] && c.seat_primary_mimes(DESK_WORLD, LEFT_SEAT) == [TEXT]
         peer_close(mut p)
         for conn in c.server.clients.values_view() { std.sys.test_poll_ready(mut poller, conn.fd, std.sys.ReadySet.of(.Readable))? }
         peer_turn(mut c, mut poller, mut seen)?
         assert c.server.clients.len() == 0
         for w in c.worlds {
-            for s in w.seats { assert !s.seat.key_states.any({ k => !k.pressed.is_empty() }) }
+            assert c.grabs.is_empty() && c.popup_grabs.is_empty()
+            for s in w.seats {
+                assert !s.seat.key_states.any({ k => !k.pressed.is_empty() })
+                assert !s.seat.key_states.any({ k => k.mods != NO_MODIFIERS })
+                assert s.seat.keyboard_focus.is_empty() && s.seat.pointer_focus.is_empty() && s.seat.text_inputs.is_empty()
+                assert s.seat.client_selection().is_none() && s.primary.selection(w.config.id).is_none()
+            }
         }
     }
 }
@@ -211,6 +234,22 @@ test "seats: foreign serial cannot change either cursor, claim selections, drag 
         seat_round(mut c, mut poller, mut p, mut seen)?
         let a = peer_arg(p, 42, 3, 0)?
         let b = peer_arg(p, 52, 3, 0)?
+        seat_press(mut c, PRIMARY_SEAT, surface)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        let primary = peer_arg(p, PEER_POINTER, 3, 0)?
+        let q = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut q)
+        seat_press(mut c, PRIMARY_SEAT, last_window(c))?
+        seat_round(mut c, mut poller, mut q, mut seen)?
+        let foreign = peer_arg(q, PEER_POINTER, 3, 0)?
+        let issued = [(40u32, a), (50u32, b), (PEER_SEAT, primary)]
+        for d in issued {
+            for serial in [a, b, primary, foreign, 0, std.u32.MAX] {
+                if serial != d.1 { peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_toplevel_move(mut w, 22, d.0, serial) }? }
+            }
+        }
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert !c.take_desktop_events().any({ e => e is .MoveRequested { .. } })
         assert a != b
         let client = ClientId { raw: 1 }
         peer_send(p) { mut w =>
@@ -224,7 +263,7 @@ test "seats: foreign serial cannot change either cursor, claim selections, drag 
         seat_round(mut c, mut poller, mut p, mut seen)?
         let image = c.seat_cursor_image(DESK_WORLD, LEFT_SEAT, client)
         assert image is .Surface { hotspot_x, .. } && hotspot_x == 3
-        assert c.seat_cursor_image(DESK_WORLD, RIGHT_SEAT, client) is .Named { .. }
+        assert c.seat_cursor_image(DESK_WORLD, RIGHT_SEAT, client) == .Named { shape: .Text }
         peer_popup(p, 70, 71, 21, 1, 1)?
         peer_send(p) { mut w =>
             try {
@@ -253,6 +292,13 @@ test "seats: foreign serial cannot change either cursor, claim selections, drag 
         peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_toplevel_move(mut w, 22, 40, a) }?
         seat_round(mut c, mut poller, mut p, mut seen)?
         assert c.take_desktop_events().any({ e => e is .MoveRequested { seat, .. } && seat == LEFT_SEAT })
+        p.log.clear()
+        // A surface is not a primary source, even with a serial from the wrong seat.
+        peer_send(p) { mut w => try bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_set_selection(mut w, 45, .Some(20), b) }?
+        for conn in c.server.clients.values_view() { std.sys.test_poll_ready(mut poller, conn.fd, std.sys.ReadySet.of(.Readable))? }
+        peer_turn(mut c, mut poller, mut seen)?
+        assert_ended(mut p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_OBJECT)?
+        assert peer_count(p, 20, bwl.proto.wayland.WL_DATA_SOURCE_EVT_CANCELLED) == 0
     }
 }
 
@@ -318,9 +364,34 @@ test "seats: data control, clipboard, primary and text input route independently
         }?
         seat_round(mut c, mut poller, mut p, mut seen)?
         for seat in [LEFT_SEAT, RIGHT_SEAT] { assert c.seat_clipboard_mimes(DESK_WORLD, seat) == [TEXT] }
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_set_selection(mut w, 55, .Some(48), b)?
+                bwl.proto.wayland.encode_wl_data_device_set_selection(mut w, 43, .None, a)?
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_set_selection(mut w, 45, .None, a)?
+                bwl.proto.wayland.encode_wl_data_device_set_selection(mut w, 43, .Some(60), b)?
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_set_selection(mut w, 45, .Some(48), b)?
+            }
+        }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_count(p, 60, 2) == 0 && peer_count(p, 48, 1) == 0
+        assert c.seat_clipboard_mimes(DESK_WORLD, RIGHT_SEAT) == [TEXT] && c.seat_primary_mimes(DESK_WORLD, RIGHT_SEAT) == ["text/left"]
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_data_device_set_selection(mut w, 43, .Some(60), a)?
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_set_selection(mut w, 45, .Some(48), a)?
+            }
+        }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
         peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_data_source_destroy(mut w, 60) }?
         seat_round(mut c, mut poller, mut p, mut seen)?
         for seat in [LEFT_SEAT, RIGHT_SEAT] { assert c.seat_clipboard_mimes(DESK_WORLD, seat).is_empty() }
+        c.remove_seat(DESK_WORLD, LEFT_SEAT)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.seat_primary_mimes(DESK_WORLD, RIGHT_SEAT) == ["text/left"] && peer_count(p, 48, 1) == 0
+        c.remove_seat(DESK_WORLD, RIGHT_SEAT)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_count(p, 48, 1) == 1
     }
 }
 
@@ -435,15 +506,40 @@ test "seats: spoofed map enters primary only and rehome retires extra bindings" 
         assert c.inject_seat(LEFT_SEAT, surface, .Key { time_ms: 2, key: 31, pressed: true })?
         seat_round(mut c, mut poller, mut p, mut seen)?
         assert peer_count(p, 41, 3) == 1 && peer_count(p, 51, 3) == 0 && peer_count(p, PEER_KEYBOARD, 3) == 0
+        let primary = peer_arg(p, PEER_KEYBOARD, 1, 0)?
+        let extra = peer_arg(p, 41, 3, 0)?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 70)?
+                bwl.proto.keyboard_shortcuts_inhibit_v1.encode_zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(mut w, D_SHORTCUTS, 63, 20, PEER_SEAT)?
+            }
+        }?
+        peer_popup(p, 70, 71, 21, 1, 1)?
+        peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_popup_grab(mut w, 73, PEER_SEAT, primary) }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.popup_grabs.len() == 1 && peer_count(p, 63, 0) == 1
         c.add_seat(DESK_WORLD, SeatConfig { id: LEFT_SEAT, name: "replacement" })?
         c.rehome_client(ClientId { raw: 1 }, DESK_WORLD)?
         seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.popup_grabs.is_empty() && peer_count(p, 63, 1) == 1
+        assert peer_count(p, 73, bwl.proto.xdg_shell.XDG_POPUP_EVT_POPUP_DONE) == 1
         let seats = [g.0 for g in live_globals(p)? if g.1 == "wl_seat"]
         assert seats.len() == 2 && seats.contains(5)
         assert peer_count(p, 41, 2) == 1 && peer_count(p, 46, 2) == 1 && peer_count(p, 56, 2) == 1
         for name in seats { if name != 5 { bind_as(p, name, "wl_seat", 7, 80)? } }
         peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_seat_get_keyboard(mut w, 80, 81) }?
         seat_round(mut c, mut poller, mut p, mut seen)?
+        c.take_desktop_events()
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.xdg_shell.encode_xdg_toplevel_move(mut w, 22, PEER_SEAT, extra)?
+                bwl.proto.xdg_shell.encode_xdg_toplevel_move(mut w, 22, 80, extra)?
+                bwl.proto.xdg_shell.encode_xdg_toplevel_move(mut w, 22, 80, primary)?
+                bwl.proto.xdg_shell.encode_xdg_toplevel_move(mut w, 22, PEER_SEAT, primary)?
+            }
+        }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.take_desktop_events() == [.MoveRequested { seat: PRIMARY_SEAT, surface, serial: primary }]
         p.log.clear()
         for seat in [PRIMARY_SEAT, LEFT_SEAT] { assert c.inject_seat(seat, surface, .Key { time_ms: 4, key: 32, pressed: true })? }
         seat_round(mut c, mut poller, mut p, mut seen)?
@@ -590,7 +686,7 @@ test "seats: ordered retirement under load, inert objects and reuse of a seat ID
         assert peer_arg(p, 41, 3, 2)? == 33 && peer_arg(p, 41, 3, 3)? == 0
         assert peer_arg(p, 61, 2, 2)? == 1
         let order: Vec<(u32, u16)> = [
-            (41, 3), (61, 2), (62, 1), (63, 1), (41, 2), (44, 1), (42, 1), (42, 5), (64, 2), (65, 1), (46, 2), (PEER_REGISTRY, 1),
+            (41, 3), (41, 0), (41, 4), (61, 2), (62, 1), (63, 1), (41, 2), (44, 1), (42, 1), (42, 5), (64, 2), (65, 1), (46, 2), (PEER_REGISTRY, 1),
         ]
         assert peer_sequence(p, [41, 42, 44, 46, 51, 52, 54, 56, 61, 62, 63, 64, 65, PEER_REGISTRY]) == order
         assert c.grabs.len() == 1
@@ -598,6 +694,8 @@ test "seats: ordered retirement under load, inert objects and reuse of a seat ID
         seat_round(mut c, mut poller, mut p, mut seen)?
         let name = peer_arg(p, PEER_REGISTRY, 0, 0)?
         bind_as(p, name, "wl_seat", 7, 80)?
+        c.take_desktop_events()
+        peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_toplevel_move(mut w, 22, 80, serial) }?
         p.log.clear()
         peer_send(p) { mut w =>
             try {
@@ -618,6 +716,85 @@ test "seats: ordered retirement under load, inert objects and reuse of a seat ID
         assert c.inject_seat(RIGHT_SEAT, surface, .Key { time_ms: 7, key: 31, pressed: false })?
         seat_round(mut c, mut poller, mut p, mut seen)?
         assert peer_arg(p, 81, 1, 2)? == 0 && peer_arg(p, 51, 3, 3)? == 0
+        assert !c.take_desktop_events().any({ e => e is .MoveRequested { .. } })
         assert peer_sequence(p, [41, 42, 43, 44, 45, 46, 47, 60, 61, 62, 63]).is_empty()
+    }
+}
+
+
+test "seats: a staying borrower gets the World keymap back on retirement and lender rehome" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ms")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut p)
+        let surface = last_window(c)
+        let q = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut q)
+        c.set_world_keymap(DESK_WORLD, TEST_KEYMAP)?
+        let loans = [(LEFT_SEAT, 40u32, 41u32, 60u32), (PRIMARY_SEAT, PEER_SEAT, PEER_KEYBOARD, 61u32)]
+        for loan in loans {
+            assert c.inject_seat(loan.0, surface, .Focus)?
+            peer_send(q) { mut w => try bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(mut w, D_KEYBOARDS, loan.1, loan.3) }?
+            peer_keymap(q, loan.3, "xkb_keymap { }")?
+            seat_round(mut c, mut poller, mut p, mut seen)?
+            p.log.clear()
+            peer_send(q) { mut w => try bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_key(mut w, loan.3, 7, 31, 1) }?
+            seat_round(mut c, mut poller, mut p, mut seen)?
+            assert_keymap(p, loan.2, "xkb_keymap { }")?
+            p.log.clear()
+            if loan.0 == LEFT_SEAT { c.remove_seat(DESK_WORLD, LEFT_SEAT)? }
+            else { c.rehome_client(ClientId { raw: 2 }, HUMAN)? }
+            seat_round(mut c, mut poller, mut p, mut seen)?
+            assert peer_count(p, loan.2, 0) == 1 && peer_arg(p, loan.2, 3, 3)? == 0
+            assert_keymap(p, loan.2, TEST_KEYMAP)?
+        }
+        assert !c.desktop.keyboards.any({ k => k.lent.is_some() })
+    }
+}
+
+test "seats: unmapping with a primary heir leaves all extra keyboard and text targets" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ms")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, HUMAN, mut seen)?
+        defer peer_close(mut p)
+        let surface = last_window(c)
+        let win = peer_toplevel(p, 60, "second")?
+        peer_buffer(p, c"bwl-unmap", 70, 4, 4, 0xff10_2030)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        peer_show(p, win.surface, win.xdg, 71)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        let gone = last_window(c)
+        assert gone != surface
+        for seat in [LEFT_SEAT, RIGHT_SEAT] { assert c.inject_seat(seat, gone, .Focus)? }
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        p.log.clear()
+        peer_unmap(p, win.surface)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_arg(p, PEER_KEYBOARD, 1, 1)? == 20
+        for id in [40u32, 50] {
+            assert peer_arg(p, id + 1, 2, 1)? == win.surface && peer_arg(p, id + 4, 1, 0)? == win.surface
+        }
+        for seat in c.worlds[0].seats {
+            if seat.config.id == PRIMARY_SEAT { continue }
+            assert seat.seat.keyboard_focus.is_empty() && !seat.seat.text_inputs.any({ t => t.focused_surface.is_some() })
+        }
     }
 }
