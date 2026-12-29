@@ -2024,7 +2024,7 @@ test "desktop: a virtual keyboard types into the focus of its own World, with it
                 }?
             }
             peer_turn(mut c, mut poller, mut seen)?
-            assert_ended(mut p, 40, if early { bwl.proto.virtual_keyboard_v1.ZWP_VIRTUAL_KEYBOARD_V1_ERROR_NO_KEYMAP } else { bwl.proto.virtual_keyboard_v1.ZWP_VIRTUAL_KEYBOARD_V1_ERROR_INVALID_KEYMAP_FORMAT })?
+            assert_ended(mut p, 40, if early { bwl.proto.virtual_keyboard_v1.ZWP_VIRTUAL_KEYBOARD_V1_ERROR_NO_KEYMAP } else { bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_METHOD })?
         }
     }
 }

@@ -37,47 +37,9 @@ test "capture and input modules match a fresh generation from the pinned XMLs" {
     }
 }
 
-/// The devShell pins no copy of this XML, so the test carries the wlroots one without its prose.
 test "virtual_keyboard module matches a fresh generation from the wlroots XML" {
-    let xml_text = """
-        <protocol name="virtual_keyboard_unstable_v1">
-          <interface name="zwp_virtual_keyboard_v1" version="1">
-            <request name="keymap">
-              <arg name="format" type="uint" enum="wl_keyboard.keymap_format"/>
-              <arg name="fd" type="fd"/>
-              <arg name="size" type="uint"/>
-            </request>
-            <enum name="error">
-              <entry name="no_keymap" value="0"/>
-              <entry name="invalid_keymap_format" value="1"/>
-            </enum>
-            <request name="key">
-              <arg name="time" type="uint"/>
-              <arg name="key" type="uint"/>
-              <arg name="state" type="uint"/>
-            </request>
-            <request name="modifiers">
-              <arg name="mods_depressed" type="uint"/>
-              <arg name="mods_latched" type="uint"/>
-              <arg name="mods_locked" type="uint"/>
-              <arg name="group" type="uint"/>
-            </request>
-            <request name="destroy" type="destructor" since="1"/>
-          </interface>
-          <interface name="zwp_virtual_keyboard_manager_v1" version="1">
-            <enum name="error">
-              <entry name="unauthorized" value="0"/>
-            </enum>
-            <request name="create_virtual_keyboard">
-              <arg name="seat" type="object" interface="wl_seat"/>
-              <arg name="id" type="new_id" interface="zwp_virtual_keyboard_v1"/>
-            </request>
-          </interface>
-        </protocol>
-        """
-    let spec = parse_protocol_xml(xml_text)?
     provide { std.sys.Host } {
-        assert codegen_protocol(spec, "bwl.proto.virtual_keyboard_v1") == std.sys.Fs.read_text("proto/virtual_keyboard_v1.blood")?
+        assert_fresh("BWL_VIRTUAL_KEYBOARD_XML", "", "virtual_keyboard_v1")?
     }
 }
 

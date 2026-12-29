@@ -17,8 +17,6 @@ pub const ZWP_VIRTUAL_KEYBOARD_V1_REQ_DESTROY: u16 = 3u16
 
 /// `no_keymap` of enum `zwp_virtual_keyboard_v1.error`.
 pub const ZWP_VIRTUAL_KEYBOARD_V1_ERROR_NO_KEYMAP: u32 = 0u32
-/// `invalid_keymap_format` of enum `zwp_virtual_keyboard_v1.error`.
-pub const ZWP_VIRTUAL_KEYBOARD_V1_ERROR_INVALID_KEYMAP_FORMAT: u32 = 1u32
 
 /// Decoded `zwp_virtual_keyboard_v1` request.
 @derive(Copy, std.Eq, std.Show)

@@ -5,7 +5,7 @@
 
 Pure-[Blood](https://blood-lang.org/) Wayland wire protocol, XML code generator, multi-World `wl_shm` / `zwp_linux_dmabuf_v1` compositor library, and native Wayland client library (`namespace bwl`). Zero `libwayland-server`, zero `libwayland-client`, zero `wlroots`, and zero `unsafe` in `.blood` outside a small Linux C23 FFI shim for `SCM_RIGHTS` / `memfd_create` / `pread` (`c/scm_rights.c`).
 
-Status: **0.1.0**. Built and tested with Blood `0.0.24` on `x86_64` Linux (**369** uncached native tests, all passing under `BLOOD_RT_SCRUB=1`, **0** lint findings, **43** generated protocol modules in `proto/`).
+Status: **0.1.0**. Built and tested with Blood `0.0.26` (`5e39bf1df33b6f948a10ad29dc8060682bf0233d`) on `x86_64` Linux (**370** uncached tests, all passing under `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`, **0** lint findings, **43** deterministically generated protocol modules in `proto/` — see `proto/PROVENANCE.md`).
 
 ## Pure-Blood Wayland Stack
 
@@ -73,7 +73,7 @@ defer bwl.WaylandWindow.close(move win, mut poller)
 | Module | Responsibility |
 |---|---|
 | `wire.blood`, `transport.blood`, `object_map.blood` | Wayland binary wire framing (fixed-point, strings, arrays, `SCM_RIGHTS` fds), non-blocking Unix sockets, object ID tables |
-| `codegen.blood`, `gen_main.blood`, `proto_xml.blood` | XML scanner and Blood protocol code generator (enforcing `since` version guards) producing 43 `proto/*.blood` modules |
+| `codegen.blood`, `gen_main.blood`, `proto_xml.blood` | XML scanner and Blood protocol code generator (`bwl.gen_main`, enforcing `since` version guards) producing 43 `proto/*.blood` modules via `scripts/regen-proto.sh` |
 | `compositor.blood`, `compositor_*.blood` | Multi-World Wayland compositor (`WorldConfig`, `GlobalScopePolicy`, `desktop_protocols`), client rehoming, per-World XKB keymaps & key repeat (`set_world_keymap`, `set_world_repeat_info`), security contexts, workspaces, foreign toplevels, output management |
 | `seat.blood`, `surface.blood`, `shm.blood`, `dmabuf.blood` | `SingleActive` and `PerClientSpoofed` seats, dynamic Unicode XKB keymaps, `zwp_text_input_v3`, safe `pread` `wl_shm` + 8-wide SIMD blitting, `zwp_linux_dmabuf_v1` + `wp_linux_drm_syncobj_v1` explicit sync |
 | `client.blood`, `client_types.blood` | Pure-Blood `WaylandWindow` client talking directly to host compositors over `wl_shm` |

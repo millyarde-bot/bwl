@@ -1150,7 +1150,7 @@ priv fn compositor_on_virtual_keyboard(mut c: Compositor, at: Target, q: bwl.pro
         .Keymap { format, fd, size } => {
             defer SocketIo.close_fd(fd)
             if format != bwl.proto.wayland.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 {
-                fail fault(at.object, bwl.proto.virtual_keyboard_v1.ZWP_VIRTUAL_KEYBOARD_V1_ERROR_INVALID_KEYMAP_FORMAT, "invalid keymap format $format")
+                fail fault(at.object, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_METHOD, "invalid keymap format $format")
             }
             if size == 0 || size > MAX_KEYMAP_BYTES { fail no_memory("a keymap of $size bytes") }
             let text = Vec.filled<u8>(size.to_u64(), 0)

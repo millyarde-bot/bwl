@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   verify:
-    name: Check, test, scrub, lint
+    name: Check, regen, scrub test, lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -27,8 +27,6 @@ jobs:
         with:
           extra-conf: |
             accept-flake-config = true
-            extra-substituters = https://sakompella.cachix.org
-            extra-trusted-public-keys = sakompella.cachix.org-1:OjPugcb7pcTP4SjrmPXLV1TdP8v6XvoetfHnigyDtiA=
 
       - name: Cache Nix store
         uses: DeterminateSystems/magic-nix-cache-action@v11
@@ -41,8 +39,11 @@ jobs:
           restore-keys: |
             blood-pkg-${{ runner.os }}-
 
-      - name: Blood version
-        run: nix develop --accept-flake-config -c blood --version
+      - name: Blood version (0.0.26)
+        run: |
+          ver="$(nix develop --accept-flake-config -c blood --version)"
+          echo "$ver"
+          echo "$ver" | grep -q '^blood 0\.0\.26 '
 
       - name: Fetch Blood packages
         run: nix develop --accept-flake-config -c blood pkg fetch
@@ -50,15 +51,11 @@ jobs:
       - name: Check
         run: nix develop --accept-flake-config -c blood check
 
-      - name: Test
-        run: nix develop --accept-flake-config -c blood test
+      - name: Generator build & deterministic 2-pass protocol check
+        run: nix develop --accept-flake-config -c bash scripts/regen-proto.sh --check
 
-      - name: Memory-scrubbed native tests
-        run: |
-          nix develop --accept-flake-config -c bash -euo pipefail -c '
-            mapfile -t native_tests < <(blood test --list | sed -n "s/ (depth .* native$//p")
-            BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --engine native "${native_tests[@]}"
-          '
+      - name: Memory-scrubbed uncached tests
+        run: nix develop --accept-flake-config -c env BLOOD_NO_VERDICT_CACHE=1 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test
 
       - name: Lint
-        run: nix develop --accept-flake-config -c blood lint
+        run: nix develop --accept-flake-config -c blood lint bwl
