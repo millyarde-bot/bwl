@@ -25,5 +25,12 @@ xml="$BWL_WAYLAND_PROTOCOLS_DIR/unstable/text-input/text-input-unstable-v3.xml"
 wayland-scanner client-header "$xml" "$work/text-input.h"
 wayland-scanner private-code "$xml" "$work/text-input.c"
 clang -std=c17 -Wall -Werror -I"$work" "$src/seats_client.c" "$work/xdg-shell.c" "$work/text-input.c"     $(pkg-config --cflags --libs wayland-client) -o "$work/seats_client"
+cp "$src/recycle_server.blood.in" "$work/ws/interop.blood"
+(cd "$work/ws" && blood build --dev bwl.main -o "$work/recycle_server")
+xml="$BWL_WLR_PROTOCOLS_DIR/unstable/wlr-output-management-unstable-v1.xml"
+wayland-scanner client-header "$xml" "$work/output-management.h"
+wayland-scanner private-code "$xml" "$work/output-management.c"
+clang -std=c17 -Wall -Werror -I"$work" "$src/recycle_client.c" "$work/output-management.c" \
+    $(pkg-config --cflags --libs wayland-client) -o "$work/recycle_client"
 unset WAYLAND_SOCKET
 python3 -I -u "$src/matrix.py" "$work"

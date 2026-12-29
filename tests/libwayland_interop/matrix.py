@@ -230,4 +230,32 @@ with subprocess.Popen([work / 'seats_server', address], stdout=subprocess.PIPE) 
     finally:
         server.kill()
 
-print(f'{len(cases)+2}/{len(cases)+2} passed; server FD delta 0 after every case')
+recycling = [
+    (100000, 'selection churn, both MIME events and alternating IDs'),
+    (1000, 'destroy previous offer during data_offer, no discarded events'),
+    (0, 'output manager v2 hotplug, 16 distinct head and mode IDs'),
+]
+for i, (count, name) in enumerate(recycling, len(cases)+3):
+    address = str(work / f'recycle-{i}')
+    args = [address, str(count)]
+    with subprocess.Popen([work / 'recycle_server', *args], stdout=subprocess.PIPE) as server:
+        try:
+            assert select.select([server.stdout], [], [], 5)[0] and server.stdout.readline() == b'ready\n'
+            fd_dir = f'/proc/{server.pid}/fd'
+            baseline = len(os.listdir(fd_dir))
+            cmd = [work / 'recycle_client', *args]
+            if count == 1000:
+                result = subprocess.run(cmd, env=dict(os.environ, WAYLAND_DEBUG='client'),
+                                        stderr=subprocess.PIPE, timeout=10)
+                trace = result.stderr
+                assert result.returncode == 0 and trace.count(b'.data_offer(') == count, trace[-1024:]
+                assert b'discarded' not in trace.lower(), [line for line in trace.splitlines() if b"discarded" in line.lower()][:3]
+            else:
+                subprocess.run(cmd, check=True, timeout=60)
+            wait_fds(0)
+            print(f'PASS {i:02} stock: {name}')
+        finally:
+            server.kill()
+
+total = len(cases)+2+len(recycling)
+print(f'{total}/{total} passed; server FD delta 0 after every case')

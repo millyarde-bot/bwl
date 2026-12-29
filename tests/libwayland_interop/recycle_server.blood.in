@@ -1,0 +1,50 @@
+namespace bwl
+
+pub fn main() fails { std.sys.IoError, CompositorError, std.Malformed, std.Overflow } {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let args = std.os.args()
+        let count = std.num.parse_u64(args[1])?
+        let config = CompositorConfig { desktop_protocols: true }
+        let c = Compositor.new(config)?
+        defer Compositor.close(move c, mut poller)
+        c.add_world(mut poller, WorldConfig {
+            kind: .Human, globals: GlobalScopePolicy.human(), ..default_world(args[0], config)
+        })?
+        let heads = c.output_heads(DEFAULT_WORLD)
+        let events: Vec<CompositorEvent> = []
+        let sent: u64 = 0
+        std.os.print("ready
+") ?? ()
+        loop (tick: u32 = 0) {
+            c.step(mut poller, .Some(1000000), tick, mut events)?
+            // One fresh process per connection. The registry roundtrip precedes all binds.
+            if c.server.client_count() != 0 {
+                c.server.clients.with_value_mut(0) { mut conn => conn.objects.server_capacity = if count == 0 { 16 } else { 4 } }
+            }
+            if count == 0 && !c.desktop.output_managers.is_empty() && sent < 15 {
+                // Initial head + seven re-plugs, each with a single mode.
+                if sent % 2 == 0 { c.set_output_heads(DEFAULT_WORLD, [])? }
+                else { c.set_output_heads(DEFAULT_WORLD, heads)? }
+                sent += 1
+            } else if sent < count && !c.worlds[0].seats[0].seat.data_devices.is_empty() {
+                let device = c.worlds[0].seats[0].seat.data_devices[0]
+                let client = ClientId { raw: device.client_id }
+                // Keep two offers in flight. Only a real destroy enables the next one.
+                let next = SERVER_ID_MIN + (sent % 2).to_u32()
+                if c.server.client_view(client) is .Some(conn) && !conn.objects.contains(next) {
+                    let actions: Vec<SeatAction> = [.ClipboardOffer {
+                        client_id: client.raw, data_device_obj: device.obj, mime_types: ["text/plain", "text/html"],
+                    }]
+                    compositor_send_actions(mut c, actions)
+                    sent += 1
+                }
+            }
+            continue(tick + 1)
+        }
+    }
+}
