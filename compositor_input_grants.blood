@@ -1,0 +1,261 @@
+/// Input grants bind a seat incarnation, not just its reusable owner id.
+namespace bwl
+
+priv struct InputGrantRec {
+    id: InputGrantId
+    spec: InputGrantSpec
+    client: ClientId
+    seat_tag: u64
+    deadline_ms: Option<u64>
+    position: Option<(Fixed, Fixed, PointerAim, u32)> = .None
+    drag: Option<u64> = .None
+}
+
+/// Issue a grant or report the earliest live conflict. Both clock writers sweep before
+/// returning to the owner, so admission never has to perform socket I/O.
+pub fn Compositor.grant_input(mut c: Compositor, spec: InputGrantSpec) -> InputGrantOutcome fails { CompositorError } {
+    let at = compositor_known_world(c, spec.world)?
+    let si = world_known_seat(c.worlds[at], spec.seat)?
+    if c.worlds[at].suspended { fail .WorldFrozen { world: spec.world } }
+    if !input_grant_scope_valid(spec) { fail .InvalidInput { detail: "invalid input grant scope" } }
+    let surface = spec.root
+    let .Some(rec) = c.recs.lookup(surface.raw) else { fail .WindowNotFound { surface } }
+    let .Some(state) = c.surfaces.get_view(surface) else { fail .WindowNotFound { surface } }
+    if compositor_home(c, rec.client) != .Some(at) || c.server.client_view(rec.client).is_none() ||
+        !(rec.role == .Layer || (rec.role == .Toplevel && state.toplevel is .Some(top) && top.parent.is_none())) ||
+        compositor_root_of(c, surface) != surface { fail .InvalidInput { detail: "not a live root in this World" } }
+    if state.committed_buffer.is_none() { fail .NoCommittedBuffer { surface } }
+    for g in c.grants {
+        if input_grants_conflict(c.worlds[at].config.focus_policy, spec, rec.client, g.spec, g.client) { return .Conflict { with: g.id } }
+    }
+    let deadline_ms = spec.ttl_ms.map({ move ms => c.desktop.clock_ms + ms.to_u64() })
+    let id = InputGrantId { raw: compositor_take_tag(mut c) }
+    c.grants.push(InputGrantRec { id, spec, client: rec.client, seat_tag: c.worlds[at].seats[si].seat_tag, deadline_ms })
+    .Granted { id, deadline_ms }
+}
+
+/// Ownership is stored on the grab itself. Losing it or replacing it with an owner
+/// press of the same button cannot resurrect a stale press.
+priv fn grant_buttons(c: Compositor, g: InputGrantRec) -> Vec<u32> {
+    let .Some(grab) = c.grabs.get_view((g.spec.seat.raw, g.spec.root.raw)) else { return [] }
+    if grab.grant != .Some(g.id) { return [] }
+    [b for b in grab.granted_buttons if grab.pressed_buttons.contains(b)]
+}
+
+priv fn grant_snapshot(c: Compositor, g: InputGrantRec) -> Option<InputGrantSnapshot> {
+    let .Some(at) = compositor_world_at(c, g.spec.world) else { return .None }
+    let .Some(si) = compositor_bound_seat(c, g.client, g.seat_tag) else { return .None }
+    .Some(InputGrantSnapshot {
+        id: g.id, world: g.spec.world, seat: g.spec.seat, root: g.spec.root, classes: g.spec.classes,
+        r#region: g.spec.r#region, deadline_ms: g.deadline_ms, held_buttons: grant_buttons(c, g),
+        held_keys: seat_grant_keys(c.worlds[at].seats[si].seat, g.id),
+    })
+}
+
+/// Current scope and held input, or nothing after the grant ends.
+pub fn Compositor.input_grant(c: Compositor, grant: InputGrantId) -> Option<InputGrantSnapshot> {
+    let .Some(i) = c.grants.find_index({ g => g.id == grant }) else { return .None }
+    grant_snapshot(c, c.grants[i])
+}
+
+/// Live grants in issue order.
+pub fn Compositor.input_grants(c: Compositor, world: WorldId) -> Vec<InputGrantSnapshot> {
+    let result: Vec<InputGrantSnapshot> = []
+    for g in c.grants {
+        if g.spec.world == world && grant_snapshot(c, g) is .Some(snapshot) { result.push(move snapshot) }
+    }
+    result
+}
+
+/// End a grant once. A stale id is harmless.
+pub fn Compositor.revoke_input_grant(mut c: Compositor, grant: InputGrantId) -> bool needs { SocketIo } {
+    let .Some(i) = c.grants.find_index({ g => g.id == grant }) else { return false }
+    end_input_grant(mut c, i, .Revoked)
+    true
+}
+
+priv fn end_matching_grants(mut c: Compositor, reason: InputGrantEnd, matches: (InputGrantRec) -> bool) needs { SocketIo } {
+    while c.grants.find_index({ g => matches(g) }) is .Some(i) { end_input_grant(mut c, i, reason) }
+}
+
+priv fn end_root_grants(mut c: Compositor, root: SurfaceId) needs { SocketIo } {
+    end_matching_grants(mut c, .TargetGone) { g => g.spec.root == root }
+}
+
+priv fn expire_input_grants(mut c: Compositor) needs { SocketIo } {
+    let now = c.desktop.clock_ms
+    end_matching_grants(mut c, .Expired) { g => g.deadline_ms is .Some(d) && now >= d }
+}
+
+priv fn end_input_grant(mut c: Compositor, i: u64, reason: InputGrantEnd) needs { SocketIo } {
+    let .Some(g) = c.grants.try_remove(i) else { return }
+    release_granted_input(mut c, g)
+    c.backlog.push(.InputGrantEnded { id: g.id, world: g.spec.world, seat: g.spec.seat, root: g.spec.root, reason })
+}
+
+priv fn flush_world_grants(mut c: Compositor, at: u64) needs { SocketIo } {
+    let world = c.worlds[at].config.id
+    let grants = [g.clone() for g in c.grants if g.spec.world == world]
+    for g in grants { release_granted_input(mut c, g) }
+    for g in mut c.grants {
+        if g.spec.world == world { g.position = .None; g.drag = .None }
+    }
+    let actions: Vec<SeatAction> = []
+    for si in 0..c.worlds[at].seats.len() {
+        seat_flush_grants(mut c.worlds[at].seats[si].seat, mut c.worlds[at].serials, .None, c.now_ms, mut actions)
+    }
+    compositor_send_actions(mut c, actions)
+}
+
+priv fn release_granted_input(mut c: Compositor, g: InputGrantRec) needs { SocketIo } {
+    let .Some(at) = compositor_world_at(c, g.spec.world) else { return }
+    let .Some(si) = compositor_bound_seat(c, g.client, g.seat_tag) else { return }
+    if c.worlds[at].seats[si].gesture is .Some(active) && active.grant == .Some(g.id) { compositor_end_gesture(mut c, at, si, c.now_ms, true) }
+    if g.drag is .Some(tag) && c.desktop.drags.find_index({ d => d.tag == tag }) is .Some(i) { compositor_cancel_drag_at(mut c, i) }
+    for button in grant_buttons(c, g) { release_granted_button(mut c, at, si, g, button, c.now_ms) }
+    let actions: Vec<SeatAction> = []
+    seat_release_grant(mut c.worlds[at].seats[si].seat, mut c.worlds[at].serials, g.id, c.now_ms, mut actions)
+    compositor_send_actions(mut c, actions)
+    compositor_settle(mut c, at)
+}
+
+/// A button-up has no coordinates on the wire. Never re-enter or warp if the owner
+/// has moved the pointer since the last accepted grant position.
+priv fn release_granted_button(mut c: Compositor, at: u64, si: u64, g: InputGrantRec, button: u32, time_ms: u32) needs { SocketIo } {
+    let key = (g.spec.seat.raw, g.spec.root.raw)
+    let .Some(grab) = c.grabs.remove(key) else { return }
+    let target = grab.target
+    if grab.pressed_buttons[grab.pressed_buttons.len() - 1] == button { grab.serial = 0 }
+    grab.pressed_buttons.retain { b => b != button }
+    grab.granted_buttons.retain { b => b != button }
+    if !grab.pressed_buttons.is_empty() { c.grabs.insert(key, move grab) }
+    let client_id = g.client.raw
+    if !c.worlds[at].seats[si].seat.pointer_focus.any({ f => f.client_id == client_id && f.surface_id == target.raw }) { return }
+    let serial = input_serial(mut c.worlds[at].serials, g.seat_tag, client_id)
+    let actions: Vec<SeatAction> = []
+    for p in c.worlds[at].seats[si].seat.pointers {
+        if p.client_id == client_id {
+            actions.push(.PointerButton { client_id, pointer_obj: p.obj, serial, time_ms, button, state: bwl.proto.wayland.WL_POINTER_BUTTON_STATE_RELEASED })
+            actions.push(.PointerFrame { client_id, pointer_obj: p.obj })
+        }
+    }
+    compositor_send_actions(mut c, actions)
+}
+
+/// Resolve the committed tree before delivering any pointer action. A refusal does
+/// not settle the seat, advance its serial source or wake idle monitors.
+pub fn Compositor.inject_granted(mut c: Compositor, grant: InputGrantId, input: SeatInput) -> GrantedInput needs { SocketIo } fails { CompositorError } {
+    expire_input_grants(mut c)
+    let .Some(i) = c.grants.find_index({ g => g.id == grant }) else { return .NoGrant }
+    let g = c.grants[i].clone()
+    if !input_grant_allows(g.spec.classes, input) { return .ClassDenied }
+    let .Some(at) = compositor_world_at(c, g.spec.world) else { return .NoGrant }
+    let .Some(si) = compositor_bound_seat(c, g.client, g.seat_tag) else { return .NoGrant }
+    let _ = compositor_input_target(c, g.spec.root)?
+    if input is .Focus | .Key { .. } | .Modifiers { .. } | .Text { .. } {
+        return grant_keyboard(mut c, at, si, g, input)?
+    }
+    if compositor_active_drag(c, si, at).is_some() { return .Busy }
+    let key = (g.spec.seat.raw, g.spec.root.raw)
+    if input is .PointerButton { button, pressed: false, time_ms, .. } {
+        if !grant_buttons(c, g).contains(button) { return .NotHeld }
+        release_granted_button(mut c, at, si, g, button, time_ms)
+        return .Delivered
+    }
+    if c.grabs.get_view(key) is .Some(grab) && (grab.grant != .Some(grant) || grab.granted_buttons.len() != grab.pressed_buttons.len()) { return .Busy }
+    let (x, y) = match input {
+        .PointerButton { sx, sy, .. } => (sx, sy)
+        .PointerMove { sx, sy, .. } => (sx, sy)
+        .PointerScroll { sx, sy, .. } => (sx, sy)
+        _ => {
+            let .Some(pos) = g.position else { return .Miss }
+            (pos.0, pos.1)
+        }
+    }
+    if !input_grant_region_contains(g.spec.r#region, x, y) { return .OutOfRegion }
+    let .Some(aim) = grant_pointer_hit(c, g.spec.seat, g.spec.root, x, y) else { return .Miss }
+    if aim.client_id != g.client.raw || compositor_root_of(c, aim.target) != g.spec.root { return .Miss }
+    for r in c.desktop.constraints {
+        if r.seat_tag != g.seat_tag || !r.state.active { continue }
+        if r.of.client != g.client && c.worlds[at].config.focus_policy == .PerClientSpoofed { continue }
+        if r.state.surface != aim.target { return .Busy }
+        if r.state.kind == .Confined && !r.area.contains(aim.x, aim.y) { return .OutOfRegion }
+    }
+    let pinned = compositor_pin_aim(c, g.spec.seat, si, aim)
+    if pinned.x != aim.x || pinned.y != aim.y {
+        if input is .PointerMove { .. } { return .Delivered }
+        let .Some(pos) = g.position else { return .Miss }
+        let .Some(previous) = grant_pointer_hit(c, g.spec.seat, g.spec.root, pos.0, pos.1) else { return .Miss }
+        if previous.target != pinned.target || previous.x != pinned.x || previous.y != pinned.y { return .Miss }
+    }
+    if input is .RelativeMotion { .. } | .Gesture { .. } {
+        let .Some(pos) = g.position else { return .Miss }
+        if pos.2.target != aim.target || pos.2.x != aim.x || pos.2.y != aim.y ||
+            !c.worlds[at].seats[si].seat.pointer_focus.any({ f => f.surface_id == aim.target.raw && f.entered == pos.3 && f.sx == aim.x && f.sy == aim.y }) { return .Miss }
+        let heard = false
+        if input is .RelativeMotion { motion } { heard = dispatch_relative_motion(mut c, at, si, g.spec.root, g.client.raw, motion) }
+        if input is .Gesture { time_ms, gesture } {
+            if c.worlds[at].seats[si].gesture is .Some(active) && active.grant != .Some(grant) { return .Busy }
+            heard = dispatch_seat_gesture(mut c, at, si, g.client, time_ms, gesture)
+            if std.mem.replace(mut c.worlds[at].seats[si].gesture, .None) is .Some(active) {
+                active.grant = .Some(grant)
+                c.worlds[at].seats[si].gesture = .Some(move active)
+            }
+        }
+        return if heard { .Delivered } else { .Unheard }
+    }
+    if input is .PointerMove { .. } && compositor_is_pointer_locked(c, g.spec.seat, aim.target) { return .Delivered }
+    if input is .PointerButton { button, .. } {
+        if grant_buttons(c, g).contains(button) { return .NotHeld }
+        track_granted_button(mut c, g.spec, pinned, button, true)
+    }
+    let (raw, target, obj) = (pinned.client_id, pinned.target.raw, pinned.target_obj)
+    compositor_with_seat(mut c, si, g.client) { mut s, mut serials, mut out =>
+        seat_enter_granted_pointer(mut s, mut serials, grant, raw, target, obj, pinned.x, pinned.y, mut out)
+        match input {
+            .PointerMove { time_ms, .. } => s.send_pointer_move(mut serials, raw, target, obj, time_ms, pinned.x, pinned.y, mut out)
+            .PointerButton { time_ms, button, .. } => s.send_pointer_button(mut serials, raw, target, obj, time_ms, button, true, pinned.x, pinned.y, mut out)
+            .PointerScroll { time_ms, dx, dy, .. } => s.send_pointer_scroll(mut serials, raw, target, obj, time_ms, dx, dy, pinned.x, pinned.y, mut out)
+            _ => ()
+        }
+    }
+    if input is .PointerButton { button, .. } {
+        let serial = c.worlds[at].serials.last_serial
+        let _ = c.grabs.modify(key) { mut grab =>
+            grab.serial = serial
+            grab.grant = .Some(grant)
+            grab.granted_buttons.push(button)
+        }
+    }
+    for f in c.worlds[at].seats[si].seat.pointer_focus {
+        if f.surface_id == target && pinned.x == aim.x && pinned.y == aim.y { c.grants[i].position = .Some((x, y, pinned, f.entered)) }
+    }
+    .Delivered
+}
+
+priv fn grant_keyboard(mut c: Compositor, at: u64, si: u64, g: InputGrantRec, input: SeatInput) -> GrantedInput needs { SocketIo } fails { CompositorError } {
+    if input is .Text { text } && text.contains("\0") { fail .InvalidInput { detail: "text holds a NUL" } }
+    let target = g.spec.root
+    for (seat, popup) in c.popup_grabs {
+        if seat == g.spec.seat && compositor_root_of(c, popup) == g.spec.root && c.surfaces.get_view(popup) is .Some(state) && state.committed_buffer.is_some() { target = popup }
+    }
+    let (raw, obj) = compositor_input_target(c, target)?
+    if raw != g.client.raw { return .Miss }
+    let actions: Vec<SeatAction> = []
+    let heard = true
+    match input {
+        .Key { key, pressed, time_ms } => {
+            if !seat_send_granted_key(mut c.worlds[at].seats[si].seat, mut c.worlds[at].serials, g.id, raw, target.raw, obj, time_ms, key, pressed, mut actions) { return .NotHeld }
+        }
+        .Modifiers { mods } => {
+            if !seat_send_granted_modifiers(mut c.worlds[at].seats[si].seat, mut c.worlds[at].serials, g.id, raw, target.raw, obj, mods, mut actions) { return .NotHeld }
+        }
+        _ => {
+            seat_focus_granted(mut c.worlds[at].seats[si].seat, mut c.worlds[at].serials, g.id, raw, target.raw, obj, mut actions)
+            if input is .Text { text } { heard = c.worlds[at].seats[si].seat.inject_utf8_text(mut c.worlds[at].serials, raw, target.raw, obj, text, mut actions) }
+        }
+    }
+    compositor_send_actions(mut c, actions)
+    compositor_settle(mut c, at)
+    if heard { .Delivered } else { .Unheard }
+}

@@ -841,6 +841,10 @@ pub fn Compositor.inject_relative_motion(mut c: Compositor, surface: SurfaceId, 
 
 priv fn compositor_relative_motion(mut c: Compositor, at: u64, si: u64, surface: SurfaceId, raw: u64, motion: RelativePointerMotion) -> bool needs { SocketIo } {
     compositor_note_activity(mut c, si, raw)
+    dispatch_relative_motion(mut c, at, si, surface, raw, motion)
+}
+
+priv fn dispatch_relative_motion(mut c: Compositor, at: u64, si: u64, surface: SurfaceId, raw: u64, motion: RelativePointerMotion) -> bool needs { SocketIo } {
     let client = ClientId { raw }
     if !c.worlds[at].seats[si].seat.pointer_focus.any({ f => f.client_id == raw && compositor_root_of(c, SurfaceId { raw: f.surface_id }) == compositor_root_of(c, surface) }) { return false }
     let pointers = [p.obj for p in c.worlds[at].seats[si].seat.pointers if p.client_id == raw && compositor_object_version(c, client, p.obj) >= 5]
@@ -1347,6 +1351,7 @@ priv fn compositor_return_keymap(mut c: Compositor, i: u64) needs { SocketIo, Sc
 
 /// A gesture between its begin and its end.
 priv struct RunningGesture {
+    grant: Option<InputGrantId> = .None
     kind: SeatExtKind
     client: ClientId
     /// The surface that had the pointer when it began.
@@ -1392,6 +1397,10 @@ pub fn Compositor.inject_pointer_gesture(mut c: Compositor, surface: SurfaceId, 
 
 priv fn compositor_seat_gesture(mut c: Compositor, at: u64, si: u64, client: ClientId, time_ms: u32, gesture: PointerGesture) -> bool needs { SocketIo } {
     compositor_note_activity(mut c, si, client.raw)
+    dispatch_seat_gesture(mut c, at, si, client, time_ms, gesture)
+}
+
+priv fn dispatch_seat_gesture(mut c: Compositor, at: u64, si: u64, client: ClientId, time_ms: u32, gesture: PointerGesture) -> bool needs { SocketIo } {
     if compositor_active_drag(c, si, at).is_some() { return false }
     match gesture {
         .SwipeBegin { fingers } => c.begin_gesture(at, si, client, .Swipe, time_ms, fingers)

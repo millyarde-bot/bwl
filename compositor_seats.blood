@@ -103,6 +103,7 @@ pub fn Compositor.remove_seat(mut c: Compositor, world: WorldId, seat: SeatId) n
     if c.worlds[at].suspended { fail .WorldFrozen { world } }
     if seat == PRIMARY_SEAT { fail .InvalidInput { detail: "cannot remove the primary seat" } }
     let si = world_known_seat(c.worlds[at], seat)?
+    end_matching_grants(mut c, .SeatRemoved) { g => g.spec.world == world && g.spec.seat == seat }
     compositor_retire_seat(mut c, at, si, .None)
     let tag = c.worlds[at].seats[si].seat_tag
     for span in mut c.worlds[at].serials.ledger.spans { if span.seat_tag == tag { span.first = 0 } }
@@ -143,6 +144,9 @@ pub fn Compositor.inject_seat(mut c: Compositor, seat: SeatId, surface: SurfaceI
     let si = world_known_seat(c.worlds[at], seat)?
     if input is .Text { text } && text.contains("\0") { fail .InvalidInput { detail: "text holds a NUL" } }
     if input is .Focus | .Key { .. } | .Modifiers { .. } | .Text { .. } { compositor_note_typing(mut c, si, raw) }
+    if input is .PointerMove { .. } | .PointerScroll { .. } | .PointerButton { .. } {
+        for g in mut c.grants { if g.client == client && g.spec.seat == seat { g.position = .None } }
+    }
     let heard = true
     match input {
         .Focus => compositor_with_seat(mut c, si, client) { mut s, mut serials, mut out =>

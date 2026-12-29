@@ -664,6 +664,7 @@ priv fn compositor_renew_surface(mut c: Compositor, rec: SurfaceRec, mut out: Ve
         }
     }
     // The `wl_surface` lives on, so the client is told that the focus left it. A layer's own focus ends in retire_surface.
+    end_root_grants(mut c, rec.surface)
     if rec.role == .Layer {
         c.lease_leave(rec.surface)
     } else if compositor_home(c, rec.client) is .Some(at) {
@@ -1121,7 +1122,7 @@ priv fn compositor_on_importer(mut c: Compositor, at: Target, q: bwl.proto.xdg_f
     }
 }
 
-priv fn compositor_on_imported(mut c: Compositor, at: Target, q: bwl.proto.xdg_foreign_v2.ZxdgImportedV2Request) fails { Fault } {
+priv fn compositor_on_imported(mut c: Compositor, at: Target, q: bwl.proto.xdg_foreign_v2.ZxdgImportedV2Request) needs { SocketIo } fails { Fault } {
     let .Some(i) = c.desktop.imports.find_index({ m => is_target(m.of, at) }) else { fail bad_object(at.object) }
     match q {
         .Destroy => {
@@ -1135,6 +1136,7 @@ priv fn compositor_on_imported(mut c: Compositor, at: Target, q: bwl.proto.xdg_f
             let .Some(parent) = c.imported_window(i) else { return }
             // Two windows that would own each other stay as they are.
             if (try c.surfaces.toplevel_set_parent(child, .Some(parent))).is_err() { return }
+            end_root_grants(mut c, child)
             compositor_disown(mut c, child)
             c.desktop.imports[i].children.push(child)
             compositor_tell(mut c, .ForeignParentChanged { surface: child, parent: .Some(parent) })

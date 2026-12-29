@@ -227,6 +227,8 @@ priv struct PointerGrab {
     target: SurfaceId
     target_obj: u32
     client_id: u64
+    grant: Option<InputGrantId> = .None
+    granted_buttons: Vec<u32> = []
     /// Never empty.
     pressed_buttons: Vec<u32>
     /// The serial of the last press.
@@ -381,6 +383,7 @@ pub linear struct Compositor {
     priv zombies: Vec<u64>
     priv positioners: Map<u64, PositionerRec>
     priv regions: Map<u64, RegionRec>
+    priv grants: Vec<InputGrantRec>
     /// Running pointer grabs by the `SurfaceId` of their window. Each one's surface is shown in it.
     priv grabs: Map<(u32, u64), PointerGrab>
     priv sources: Map<u64, SourceRec>
@@ -461,6 +464,7 @@ priv fn Compositor.over(move server: Server, config: CompositorConfig) -> Compos
         zombies: [],
         positioners: Map.new(),
         regions: Map.new(),
+        grants: [],
         grabs: Map.new(),
         sources: Map.new(),
         outputs: [],
@@ -565,6 +569,7 @@ priv fn Compositor.push_world(mut c: Compositor, move config: WorldConfig) {
 /// what became of the clients and their windows. An unknown World is closed already.
 pub fn Compositor.remove_world(mut c: Compositor, mut poller: std.sys.Poller, world: WorldId)
     needs { std.sys.Poll, SocketIo, std.sys.Fs, DmabufBackend } {
+    end_matching_grants(mut c, .WorldRemoved) { g => g.spec.world == world }
     let paths = c.server.socket_paths(world)
     let gone = c.server.remove_world(mut poller, world)
     let seen = std.mem.replace(mut c.backlog, [])
@@ -700,6 +705,7 @@ priv fn Compositor.client_suspended(c: Compositor, client: ClientId) -> bool {
 pub fn Compositor.set_world_suspended(mut c: Compositor, world: WorldId, suspended: bool) -> bool needs { SocketIo } {
     let .Some(at) = compositor_world_at(c, world) else { return false }
     if c.worlds[at].suspended == suspended { return true }
+    if suspended { flush_world_grants(mut c, at) }
     c.worlds[at].suspended = suspended
     let homes = c.homes
     c.pings.for_each_mut { raw, mut ping => if homes.lookup(raw) == .Some(world) { ping.pending_serial = .None } }
@@ -734,6 +740,8 @@ pub fn Compositor.set_world_suspended(mut c: Compositor, world: WorldId, suspend
 /// Whether the client still has both objects a deferred leave names.
 priv fn Compositor.leave_stands(c: Compositor, at: u64, leave: SeatAction) -> bool {
     let (client, surface, bound) = match leave {
+        .PointerLeave { client_id, pointer_obj, surface_obj, .. } =>
+            (client_id, surface_obj, c.worlds[at].seats.any({ s => s.seat.pointers.any({ p => p.client_id == client_id && p.obj == pointer_obj }) }))
         .KeyboardLeave { client_id, keyboard_obj, surface_obj, .. } =>
             (client_id, surface_obj, c.worlds[at].seats.any({ s => s.seat.keyboards_of(client_id).contains(keyboard_obj) }))
         .TextInputLeave { client_id, text_input_obj, surface_obj } =>
@@ -890,11 +898,13 @@ pub fn Compositor.rehome_client(mut c: Compositor, client: ClientId, target: Wor
     }
     if c.server.client_view(client) is .None { fail .InvalidInput { detail: "client ${client.raw} is gone" } }
     if c.worlds[from].lock.owner() == .Some(client) { fail .InvalidInput { detail: "client ${client.raw} holds the session lock" } }
+    end_matching_grants(mut c, .ClientRehomed) { g => g.client == client }
     for si in 1..c.worlds[from].seats.len() { compositor_retire_seat(mut c, from, si, .Some(client)) }
     c.leave_world(client, from)
     let suspended = [rec.surface for rec in c.recs.values_view() if rec.client == client && c.is_suspended(rec)]
     let (old, new) = (compositor_globals_of(c, from, client), compositor_globals_of(c, to, client))
     let left: Vec<SeatAction> = []
+    seat_flush_grants(mut c.worlds[from].seats[0].seat, mut c.worlds[from].serials, .Some(client.raw), c.now_ms, mut left)
     let moved = seat_take_client(mut c.worlds[from].seats[0].seat, mut c.worlds[from].serials, client.raw, mut left)
     compositor_send_actions(mut c, left)
     compositor_rebind_primary(mut c, client, from, to)
@@ -1050,6 +1060,7 @@ priv fn Compositor.is_suspended(c: Compositor, rec: SurfaceRec) -> bool {
 pub fn Compositor.notify_vblank(mut c: Compositor, world: WorldId, now_ms: u32) needs { SocketIo } {
     c.advance_clock(now_ms)
     c.now_ms = now_ms
+    expire_input_grants(mut c)
     if c.world_suspended(world) { return }
     for rec in c.recs.values() {
         if c.homes.lookup(rec.client.raw) == .Some(world) && c.frame_wait_ms(rec.surface) is .None { c.send_frame_done(rec) }
@@ -1078,6 +1089,7 @@ priv fn Compositor.turn(mut c: Compositor, mut poller: std.sys.Poller, timeout_n
     needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError } {
     c.advance_clock(now_ms)
     c.now_ms = now_ms
+    expire_input_grants(mut c)
     c.drain_ready_commits(mut poller, mut out)
     for surface in std.mem.replace(mut c.frame_queue, []) {
         c.fire_surface_frames(surface)
@@ -1085,7 +1097,7 @@ priv fn Compositor.turn(mut c: Compositor, mut poller: std.sys.Poller, timeout_n
     // What the owner changed since goes out with this turn.
     compositor_refresh_managers(mut c, .None)
     let events = std.mem.replace(mut c.events, [])
-    let wait = c.until_next_frame(timeout_ns)
+    let wait = c.until_next_frame(if c.backlog.is_empty() { timeout_ns } else { .Some(0) })
     let stepped = provide { RearmedSocketIo } { try c.server.step(mut poller, wait, mut events) }
     for event in events {
         match event {
@@ -1111,6 +1123,7 @@ priv fn Compositor.turn(mut c: Compositor, mut poller: std.sys.Poller, timeout_n
     compositor_return_keymaps(mut c)
     compositor_tick_idle(mut c, .None)
     compositor_refresh_managers(mut c, .None)
+    out.append_move(std.mem.replace(mut c.backlog, []))
     if stepped is .Err(e) {
         fail e
     }
@@ -2634,6 +2647,7 @@ priv fn compositor_after_commit(mut c: Compositor, surface: SurfaceId, move outc
     let .Some(rec) = c.recs.lookup(surface.raw) else { return }
     c.release_buffers(outcome.released_buffers)
     compositor_release_points(mut c, surface, outcome.released_points)
+    if outcome.unmapped { end_root_grants(mut c, surface) }
     c.drop_dead_grabs()
     if outcome.needs_initial_configure {
         let _ = c.send_configure(surface, true)
@@ -3029,6 +3043,12 @@ priv fn Compositor.frame_wait_ms(c: Compositor, surface: SurfaceId) -> Option<u3
 /// `timeout_ns`, or less when a frame callback is due before.
 priv fn Compositor.until_next_frame(c: Compositor, timeout_ns: Option<u64>) -> Option<u64> {
     let wait = timeout_ns
+    for g in c.grants {
+        if g.deadline_ms is .Some(deadline) {
+            let delay = (std.num.max(deadline, c.desktop.clock_ms) - c.desktop.clock_ms) * NS_PER_MS
+            wait = .Some(std.num.min(wait ?? delay, delay))
+        }
+    }
     for surface in c.frame_queue {
         let .Some(delay_ms) = c.frame_wait_ms(surface) else { continue }
         let delay = delay_ms.to_u64() * NS_PER_MS
@@ -3189,6 +3209,7 @@ priv fn Compositor.on_decoration(mut c: Compositor, at: Target, q: bwl.proto.xdg
 /// reports the change.
 priv fn compositor_retire_surface(mut c: Compositor, surface: SurfaceId, mut out: Vec<CompositorEvent>) needs { SocketIo, std.sys.Fs, DmabufBackend } {
     let .Some(rec) = c.recs.lookup(surface.raw) else { return }
+    end_root_grants(mut c, surface)
     compositor_forget_family(mut c, surface)
     let bereft = rec.role == .Layer && compositor_home(c, rec.client) is .Some(home) && c.unfocus_tree(home, surface, true)
     let callbacks: Vec<u32> = []
@@ -3526,6 +3547,7 @@ priv fn Compositor.on_toplevel(mut c: Compositor, at: Target, q: bwl.proto.xdg_s
             if (try c.surfaces.toplevel_set_parent(surface, above)).is_err() {
                 fail fault(at.object, bwl.proto.xdg_shell.XDG_TOPLEVEL_ERROR_INVALID_PARENT, "invalid parent")
             }
+            if above.is_some() { end_root_grants(mut c, surface) }
             // It is no imported window's any more.
             if compositor_disown(mut c, surface) { compositor_tell(mut c, .ForeignParentChanged { surface, parent: above }) }
         }
@@ -3904,18 +3926,19 @@ priv fn Compositor.grab_aim(c: Compositor, seat: SeatId, root: SurfaceId, wx: Fi
 
 /// Notes a button going down or up at `aim`: the first one down starts `root`'s grab, the last one up ends it.
 priv fn Compositor.track_grab(mut c: Compositor, seat: SeatId, root: SurfaceId, aim: PointerAim, button: u32, pressed: bool) {
-    let held: Vec<u32> = match c.grabs.remove((seat.raw, root.raw)) {
-        .Some(grab) => grab.pressed_buttons
-        .None => []
+    let grab = c.grabs.remove((seat.raw, root.raw)) ?? PointerGrab {
+        seat, root, target: aim.target, target_obj: aim.target_obj, client_id: aim.client_id, pressed_buttons: [],
     }
+    grab.granted_buttons.retain { b => b != button }
+    let held = std.mem.replace(mut grab.pressed_buttons, [])
     held.retain { b => b != button }
     if pressed {
         held.push(button)
     }
     if !held.is_empty() {
-        c.grabs.insert((seat.raw, root.raw), PointerGrab {
-            seat, root, target: aim.target, target_obj: aim.target_obj, client_id: aim.client_id, pressed_buttons: move held,
-        })
+        grab.pressed_buttons = move held
+        grab.serial = 0
+        c.grabs.insert((seat.raw, root.raw), move grab)
     }
 }
 
@@ -4100,6 +4123,7 @@ priv fn Compositor.send_offer(mut c: Compositor, client: ClientId, device: u32, 
 /// Releases everything a disconnected client had.
 priv fn Compositor.forget_client(mut c: Compositor, mut poller: std.sys.Poller, client: ClientId, mut out: Vec<CompositorEvent>)
     needs { std.sys.Poll, SocketIo, std.sys.Fs, DmabufBackend } {
+    end_matching_grants(mut c, .ClientGone) { g => g.client == client }
     c.pings.remove(client.raw)
     let owned = [rec for rec in c.recs.values_view() if rec.client == client]
     c.grabs.retain { _, grab => grab.client_id != client.raw }
@@ -4974,6 +4998,7 @@ priv fn Compositor.on_lock_manager(mut c: Compositor, at: Target, q: bwl.proto.e
 
 /// Takes all input of a World from its surfaces.
 priv fn Compositor.grab_for_lock(mut c: Compositor, at: u64) needs { SocketIo } {
+    flush_world_grants(mut c, at)
     c.cancel_drag(c.worlds[at].config.id)
     c.dismiss_popups(c.worlds[at].config.id)
     for root in c.grabs.keys() {
@@ -5336,7 +5361,9 @@ priv fn Compositor.start_drag(mut c: Compositor, si: u64, at: Target, source: Op
         world, seat, tag: drag, source: tag, state: move state, button, target: .None, mime: .None, wanted: 0, preferred: 0, told: 0,
     })
     // The drag takes the place of the button's own grab.
-    c.grabs.remove((seat.raw, root.raw))
+    if c.grabs.remove((seat.raw, root.raw)) is .Some(grab) && grab.granted_buttons.contains(button) && grab.grant is .Some(id) {
+        if c.grants.find_index({ g => g.id == id }) is .Some(i) { c.grants[i].drag = .Some(drag) }
+    }
     compositor_with_seat(mut c, si, at.client) { mut seat, mut serials, mut out => seat.clear_pointer_focus(mut serials, .Some(at.client.raw), mut out) }
 }
 
@@ -6125,4 +6152,14 @@ priv fn put_capture_ready(mut w: WireWriter, f: CaptureFrame, tv_sec: u64, tv_ns
         bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_presentation_time(mut w, obj, hi, lo, tv_nsec)?
         bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_ready(mut w, obj)?
     }
+}
+
+priv fn grant_pointer_hit(c: Compositor, seat: SeatId, root: SurfaceId, x: Fixed, y: Fixed) -> Option<PointerAim> {
+    let .Some(hit) = c.pointer_hit(root, x, y) else { return .None }
+    if c.grabs.get_view((seat.raw, root.raw)).is_some() { return c.grab_aim(seat, root, x, y) }
+    .Some(hit)
+}
+
+priv fn track_granted_button(mut c: Compositor, spec: InputGrantSpec, aim: PointerAim, button: u32, pressed: bool) {
+    c.track_grab(spec.seat, spec.root, aim, button, pressed)
 }
