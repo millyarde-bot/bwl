@@ -36,8 +36,8 @@ priv const DMABUF_GLOBAL: u32 = 11
 priv struct RegistryRec {
     client: ClientId
     obj: u32
-    /// Outputs it was told are gone. The client may have asked for one before it knew.
-    stale: Vec<u32>
+    /// Outputs and seats it was told are gone. The client may have asked for one before it knew.
+    stale: Vec<Global>
 }
 
 /// A global as one World's registries show it.
@@ -56,7 +56,7 @@ priv fn output_global(name: u32) -> Global {
 priv fn compositor_announce_globals(mut c: Compositor, i: u64, added: Vec<Global>, removed: Vec<Global>) needs { SocketIo } {
     let (client, obj) = (c.registries[i].client, c.registries[i].obj)
     for g in removed {
-        if g.interface == bwl.proto.wayland.WL_OUTPUT_INTERFACE { c.registries[i].stale.push(g.name) }
+        if g.interface == bwl.proto.wayland.WL_OUTPUT_INTERFACE || g.interface == bwl.proto.wayland.WL_SEAT_INTERFACE { c.registries[i].stale.push(g.clone()) }
     }
     compositor_emit(mut c, client) { mut w =>
         try {
@@ -108,6 +108,11 @@ priv fn compositor_globals_of(c: Compositor, at: u64, client: ClientId) -> Vec<G
         let e = c.extensions[i]
         found.push(Global { name: EXTENSION_GLOBAL_BASE + i.to_u32(), interface: e.0.clone(), version: e.1, class: e.2 })
     }
+    for seat in c.worlds[at].seats {
+        if seat.config.id != PRIMARY_SEAT {
+            found.push(Global { name: seat.global_name, interface: bwl.proto.wayland.WL_SEAT_INTERFACE, version: 9, class: .Seat })
+        }
+    }
     for o in c.worlds[at].outputs {
         if !o.desc.capture_only || c.capture_clients.contains(client) { found.push(output_global(o.name)) }
     }
@@ -124,17 +129,22 @@ priv fn compositor_bind_global(mut c: Compositor, at: Target, name: u32, id: Unt
     let globals = compositor_globals_of(c, home, at.client)
     let found = globals.find_index({ g => g.name == name && g.interface == id.interface && version >= 1 && version <= g.version })
     let .Some(which) = found else {
-        let late = c.registries.any({ r => r.client == client && r.obj == at.object && r.stale.contains(name) })
-        if late && id.interface == bwl.proto.wayland.WL_OUTPUT_INTERFACE && version >= 1 && version <= OUTPUT_VERSION {
-            // The client asked before it learned that the output is gone. The object is inert.
-            compositor_add_object(mut c, client, obj, id.interface, version, 0)?
+        let late = c.registries.any({ r => r.client == client && r.obj == at.object && r.stale.any({ g => g.name == name && g.interface == id.interface && version >= 1 && version <= g.version }) })
+        if late {
+            // The client asked before it learned that the global is gone. The object is inert.
+            compositor_add_object(mut c, client, obj, id.interface, version, if id.interface == "wl_seat" { compositor_take_tag(mut c) } else { 0 })?
             return
         }
         // The same words whether there is no such global or this World may not have it.
         let invalid = bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_OBJECT
         fail fault(at.object, invalid, "invalid global ${id.interface} version $version ($name)")
     }
-    compositor_add_object(mut c, client, obj, id.interface, version, 0)?
+    let si = c.worlds[home].seats.find_index({ s => s.global_name == name })
+    let tag = match si {
+        .Some(i) => c.worlds[home].seats[i].seat_tag
+        .None => 0
+    }
+    compositor_add_object(mut c, client, obj, id.interface, version, tag)?
     if (id.interface == "wp_color_manager_v1" || !GlobalScopePolicy.agent().allows(globals[which].class)) && !c.privileged.contains(client) { c.privileged.push(client) }
     match id.interface {
         "zwlr_screencopy_manager_v1" | "ext_output_image_capture_source_manager_v1" | "ext_image_copy_capture_manager_v1" => {
@@ -157,7 +167,7 @@ priv fn compositor_bind_global(mut c: Compositor, at: Target, name: u32, id: Unt
             }
         }
         "wl_seat" => {
-            let seat_name = c.worlds[home].config.seat_name
+            let seat_name = c.worlds[home].seats[si ?? 0].config.name
             compositor_emit(mut c, client) { mut w =>
                 try {
                     let both = bwl.proto.wayland.WL_SEAT_CAPABILITY_POINTER | bwl.proto.wayland.WL_SEAT_CAPABILITY_KEYBOARD

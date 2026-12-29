@@ -467,7 +467,7 @@ test "lease: a window that is both leased and focused is left once when it unmap
         peer_unmap(b, 20)?
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut b)? && focus_events(b) == (0, 1, 0, 1)
-        assert !seat_leased(c.worlds[3].seat, 2, target.raw) && c.worlds[3].seat.keyboard_focus.is_empty()
+        assert !seat_leased(c.worlds[3].seats[0].seat, 2, target.raw) && c.worlds[3].seats[0].seat.keyboard_focus.is_empty()
     }
 }
 
@@ -547,7 +547,7 @@ test "freeze: lease_leave ends the lease without a byte, and the thaw tells the 
         assert c.set_world_suspended(DESK, true)
         c.lease_leave(target)
         c.lease_leave(target)
-        assert !seat_leased(c.worlds[3].seat, 2, target.raw) && !c.lease_has_text_input(target)
+        assert !seat_leased(c.worlds[3].seats[0].seat, 2, target.raw) && !c.lease_has_text_input(target)
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut b)? && b.log.is_empty() && b.rx.is_empty()
         assert peer_read(mut a)? && a.log.is_empty() && a.rx.is_empty()
@@ -606,7 +606,7 @@ test "freeze: a leased or focused window that unmaps is left at the thaw, then i
         peer_unmap(b, 20)?
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut b)? && focus_events(b) == (0, 0, 0, 0)
-        assert !seat_leased(c.worlds[3].seat, 2, target.raw)
+        assert !seat_leased(c.worlds[3].seats[0].seat, 2, target.raw)
         assert c.set_world_suspended(DESK, false)
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut b)? && focus_events(b) == (0, 1, 0, 1)

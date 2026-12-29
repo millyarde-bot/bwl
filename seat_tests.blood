@@ -766,14 +766,14 @@ test "seat extensions: an object is found by kind and client until it or its cli
     // Object numbers are each client's own.
     let kinds: [SeatExtKind; 3] = [.RelativePointer, .PrimaryDevice, .ControlDevice]
     for kind in kinds {
-        for client in [one, two] { seat_ext_attach(mut s, kind, ObjectRef { client, obj: 10 }) }
-        seat_ext_attach(mut s, kind, ObjectRef { client: one, obj: 11 })
-        assert [o.obj for o in seat_ext_of(s, kind, .Some(one))] == [10, 11]
-        assert seat_ext_of(s, kind, .Some(two)) == [ObjectRef { client: two, obj: 10 }]
-        assert seat_ext_of(s, kind, .None).len() == 3
+        for client in [one, two] { seat_ext_attach(mut s, 1, kind, ObjectRef { client, obj: 10 }) }
+        seat_ext_attach(mut s, 1, kind, ObjectRef { client: one, obj: 11 })
+        assert [o.obj for o in seat_ext_of(s, 1, kind, .Some(one))] == [10, 11]
+        assert seat_ext_of(s, 1, kind, .Some(two)) == [ObjectRef { client: two, obj: 10 }]
+        assert seat_ext_of(s, 1, kind, .None).len() == 3
         seat_ext_detach(mut s, Target { client: one, object: 10, version: 1, tag: 0 })
-        assert [o.obj for o in seat_ext_of(s, kind, .Some(one))] == [11] && seat_ext_of(s, kind, .Some(two)).len() == 1
-        for left in kinds { assert left == kind || seat_ext_of(s, left, .None).is_empty() }
+        assert [o.obj for o in seat_ext_of(s, 1, kind, .Some(one))] == [11] && seat_ext_of(s, 1, kind, .Some(two)).len() == 1
+        for left in kinds { assert left == kind || seat_ext_of(s, 1, left, .None).is_empty() }
         seat_ext_detach(mut s, Target { client: one, object: 11, version: 1, tag: 0 })
         seat_ext_detach(mut s, Target { client: two, object: 10, version: 1, tag: 0 })
         assert s.objects.is_empty()
@@ -790,4 +790,36 @@ test "seat extensions: each request is decoded by its own seam and by no other" 
     assert decode_seat_ext(interface, 1, r.header.opcode, mut r, data, [])? is .Some(.RelativeManager(.GetRelativePointer { id: 10, pointer: 11 }))
     let again = WireReader.begin(data, 0, 0)?
     assert decode_request(interface, 1, again.header.opcode, mut again, data, [])? is .Some(.SeatExt(.RelativeManager(.GetRelativePointer { .. })))
+}
+
+test "three seats share serials but never keys, modifiers or cursor authority" {
+    for policy in [FocusPolicy.SingleActive, FocusPolicy.PerClientSpoofed] {
+        let seats: Vec<SeatState> = []
+        let serials = SerialSource {}
+        let out: Vec<SeatAction> = []
+        let presses: Vec<u32> = []
+        for n in 0..3u32 {
+            let s = two_clients(policy)
+            s.id = SeatId { raw: n }
+            s.send_pointer_move(mut serials, 1, 100, 20, 1, at(0), at(0), mut out)
+            s.send_key(mut serials, 1, 100, 20, 2, KEY_A + n, true, mut out)
+            s.send_modifiers(mut serials, 1, ModifierState { depressed: 1 + n, ..NO_MODS }, mut out)
+            presses.push(serials.last_serial)
+            seats.push(move s)
+        }
+        for i in 0..seats.len() {
+            for j in 0..seats.len() {
+                assert seats[i].may_set_cursor(serials, 1, presses[j]) == (i == j)
+            }
+            out.clear()
+            seats[i].focus_keyboard(mut serials, 1, 101, 21, mut out)
+            assert out.any({ a => a is .KeyboardEnter { keys, .. } && keys.len() == 1 && keys[0] == KEY_A + i.to_u32() })
+            assert out.any({ a => a is .KeyboardModifiers { mods, .. } && mods.depressed == 1 + i.to_u32() })
+            let _ = seats[i].remove_client(1)
+            out.clear()
+            seats[i].focus_keyboard(mut serials, 2, 102, 22, mut out)
+            assert out.any({ a => a is .KeyboardEnter { keys, .. } && keys.is_empty() })
+            assert out.any({ a => a is .KeyboardModifiers { mods, .. } && mods == NO_MODS })
+        }
+    }
 }

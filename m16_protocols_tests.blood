@@ -1599,7 +1599,7 @@ test "pointer gestures: swipe, pinch and hold go to the surface under the pointe
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut q)?
         assert peer_sequence(q, [211]) == [(211, begin), (211, end)] && peer_arg(q, 211, end, 2)? == 1
-        for w in c.worlds { assert w.gesture.is_none() }
+        for w in c.worlds { assert w.seats.all({ s => s.gesture.is_none() }) }
         // Version 2 has no hold, and a gesture needs a pointer.
         bind_as(p, DESKTOP_GLOBAL_BASE + 35, "zwp_pointer_gestures_v1", 2, 210)?
         peer_send(p) { mut w =>
@@ -2056,7 +2056,7 @@ test "m16 fuzz: whatever clients and owner do, one client's end takes everything
             assert d.toplevel_managers.len() == 2 && d.workspace_managers.len() == 1 && d.output_managers.len() == 1 && !d.toplevel_managers.any({ m => !m.handles.is_empty() })
             assert d.output_configs.is_empty() && d.output_powers.is_empty() && d.exports.is_empty() && d.imports.is_empty() && d.dialogs.is_empty()
             assert d.seat_ext.objects.is_empty() && c.recs.is_empty() && c.sources.is_empty() && c.server.client_count() == 2
-            for w in c.worlds { assert w.gesture.is_none() }
+            for w in c.worlds { assert w.seats.all({ s => s.gesture.is_none() }) }
             assert std.sys.Fs.list("/proc/self/fd")?.len() == descriptors
             assert still_open(mut watcher)?
         }

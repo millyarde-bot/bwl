@@ -311,7 +311,13 @@ pub fn SeatState.remove_client(mut s: SeatState, client_id: u64) -> bool {
     s.keyboard_focus.retain({ f => f.client_id != client_id })
     s.leases.retain({ f => f.client_id != client_id })
     s.pointer_focus.retain({ f => f.client_id != client_id })
-    s.key_states.retain({ k => k.client_id != .Some(client_id) })
+    // A shared keyboard follows focus between live clients, but must not keep a
+    // disconnected client's held keys or modifiers for the next connection.
+    if s.policy == .SingleActive && s.keyboard_focus.is_empty() {
+        s.key_states.clear()
+    } else {
+        s.key_states.retain({ k => k.client_id != .Some(client_id) })
+    }
     let owned = match s.clipboard.source {
         .Some(source) => source.client_id == client_id
         .None => false

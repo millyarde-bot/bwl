@@ -1429,7 +1429,7 @@ test "desktop: on a desktop the primary selection follows the keyboard, and only
         assert peer_count(p, 40, selected) == 1 && peer_count(q, 40, selected) == 0
         c.focus_surface(other)?
         peer_turn(mut c, mut poller, mut seen)?
-        assert peer_read(mut q)? && peer_count(q, 40, selected) == 1 && c.worlds[3].primary_client == .Some(2)
+        assert peer_read(mut q)? && peer_count(q, 40, selected) == 1 && c.worlds[3].seats[0].primary_client == .Some(2)
     }
 }
 
@@ -2120,8 +2120,8 @@ priv fn peer_layer(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPee
 /// What has the keyboard of `client` in `world`.
 priv fn focus_of(c: Compositor, world: WorldId, client: u64) -> Option<SurfaceId> {
     let .Some(at) = c.worlds.find_index({ w => w.config.id == world }) else { return .None }
-    let .Some(i) = c.worlds[at].seat.keyboard_focus.find_index({ f => f.client_id == client }) else { return .None }
-    .Some(SurfaceId { raw: c.worlds[at].seat.keyboard_focus[i].surface_id })
+    let .Some(i) = c.worlds[at].seats[0].seat.keyboard_focus.find_index({ f => f.client_id == client }) else { return .None }
+    .Some(SurfaceId { raw: c.worlds[at].seats[0].seat.keyboard_focus[i].surface_id })
 }
 
 /// Asks for the bytes of an offer of the primary selection or of data control.
@@ -3279,7 +3279,7 @@ test "desktop fuzz: no request to any desktop object, however wrong, ends more t
             assert d.seat_ext.objects.is_empty() && d.contexts.is_empty() && d.shortcuts.is_empty() && d.idle_inhibitors.is_empty() && d.idles.is_empty() && d.xdg_outputs.is_empty()
             assert d.asked.is_empty() && d.awaited.is_empty()
             assert d.drags.is_empty() && d.toplevel_drags.is_empty() && d.keyboards.is_empty() && d.feedback.pending.is_empty()
-            for w in c.worlds { assert w.shortcuts.entries.is_empty() && w.primary.selection(w.config.id).is_none() }
+            for w in c.worlds { assert w.shortcuts.entries.is_empty() && w.seats.all({ s => s.primary.selection(w.config.id).is_none() }) }
             assert std.sys.Fs.list("/proc/self/fd")?.len() == descriptors
         }
         // Deep enough to matter: objects of every kind, and clients that lived for a while.
