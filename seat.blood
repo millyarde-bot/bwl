@@ -180,6 +180,7 @@ priv fn forget_serials(mut l: SerialLedger, client: u64) {
 
 /// One serial sequence per World, shared by every seat and by non-input events.
 pub struct SerialSource {
+    priv time_ms: u32 = 0
     priv last_serial: u32 = 0
     priv ledger: SerialLedger = SerialLedger {}
 }
@@ -412,10 +413,11 @@ pub fn SeatState.focus_keyboard(mut s: SeatState, mut serials: SerialSource, cli
     let gained = if previous is .Some(at) {
         let old = s.keyboard_focus[at]
         if old.client_id == client_id && old.surface_id == surface_id {
+            s.keyboard_focus[at].entered_by = .None
             return
         }
         if seat_leased(s, old.client_id, old.surface_id) {
-            seat_flush_grants(mut s, mut serials, .Some(old.client_id), 0, mut out)
+            seat_flush_grants(mut s, mut serials, .Some(old.client_id), serials.time_ms, mut out)
         } else {
             s.leave_keyboard(mut serials, old, mut out)
         }
@@ -544,6 +546,10 @@ priv fn SeatState.emit_modifiers(s: SeatState, mut serials: SerialSource, target
 /// Lets go of the modifiers of `client_id`'s keyboard, if they still are `mods`.
 pub fn SeatState.clear_modifiers(mut s: SeatState, mut serials: SerialSource, client_id: u64, mods: ModifierState, mut out: Vec<SeatAction>) {
     let owner = s.key_owner(client_id)
+    if s.key_states.find_index({ k => k.client_id == owner }) is .Some(i) && s.key_states[i].override_mods is .Some(saved) {
+        if saved.1 == mods { s.key_states[i].override_mods = .Some((saved.0, NO_MODIFIERS)) }
+        return
+    }
     if s.key_states.any({ k => k.client_id == owner && k.mods == mods }) { s.send_modifiers(mut serials, client_id, NO_MODIFIERS, mut out) }
 }
 
@@ -788,7 +794,7 @@ priv fn SeatState.enter_keyboard(mut s: SeatState, mut serials: SerialSource, ke
 
 /// Sends the leaves of `focus`; the caller replaces its entry.
 priv fn SeatState.leave_keyboard(mut s: SeatState, mut serials: SerialSource, focus: KeyboardFocus, mut out: Vec<SeatAction>) {
-    s.flush_grant_keys(mut serials, focus.client_id, .None, 0, mut out)
+    s.flush_grant_keys(mut serials, focus.client_id, .None, serials.time_ms, mut out)
     s.emit_leave(mut serials, focus, mut out)
 }
 
@@ -815,6 +821,7 @@ priv fn SeatState.enter_pointer(mut s: SeatState, mut serials: SerialSource, tar
     if s.pointer_focus.find_index({ f => s.shares_focus(f.client_id, client_id) }) is .Some(at) {
         let old = s.pointer_focus[at]
         if old.client_id == client_id && old.surface_id == target.surface_id {
+            if target.entered_by.is_none() { s.pointer_focus[at].entered_by = .None }
             return false
         }
         let serial = input_serial(mut serials, s.seat_tag, old.client_id)

@@ -13,22 +13,28 @@ priv struct InputGrantRec {
 
 /// Issue a grant or report the earliest live conflict. Both clock writers sweep before
 /// returning to the owner, so admission never has to perform socket I/O.
+/// Relative motion and gestures require an absolute class to establish a checked
+/// position. They never inherit a position from the owner or another grant.
 pub fn Compositor.grant_input(mut c: Compositor, spec: InputGrantSpec) -> InputGrantOutcome fails { CompositorError } {
     let at = compositor_known_world(c, spec.world)?
     let si = world_known_seat(c.worlds[at], spec.seat)?
     if c.worlds[at].suspended { fail .WorldFrozen { world: spec.world } }
     if !input_grant_scope_valid(spec) { fail .InvalidInput { detail: "invalid input grant scope" } }
+    let classes = spec.classes
+    if (classes.relative || classes.gestures) && !(classes.motion || classes.buttons || classes.scroll) {
+        fail .InvalidInput { detail: "relative motion and gestures need an absolute pointer class" }
+    }
     let surface = spec.root
     let .Some(rec) = c.recs.lookup(surface.raw) else { fail .WindowNotFound { surface } }
     let .Some(state) = c.surfaces.get_view(surface) else { fail .WindowNotFound { surface } }
     if compositor_home(c, rec.client) != .Some(at) || c.server.client_view(rec.client).is_none() ||
-        !(rec.role == .Layer || (rec.role == .Toplevel && state.toplevel is .Some(top) && top.parent.is_none())) ||
+        !((rec.role == .Layer && c.desktop.layers.any({ l => l.current.surface == surface && l.mapped && !l.closed })) || (rec.role == .Toplevel && state.toplevel is .Some(top) && top.parent.is_none())) ||
         compositor_root_of(c, surface) != surface { fail .InvalidInput { detail: "not a live root in this World" } }
     if state.committed_buffer.is_none() { fail .NoCommittedBuffer { surface } }
     for g in c.grants {
         if input_grants_conflict(c.worlds[at].config.focus_policy, spec, rec.client, g.spec, g.client) { return .Conflict { with: g.id } }
     }
-    let deadline_ms = spec.ttl_ms.map({ move ms => c.desktop.clock_ms + ms.to_u64() })
+    let deadline_ms = spec.ttl_ms.map({ move ms => c.desktop.clock_ms + std.num.min(ms.to_u64(), std.u64.MAX - c.desktop.clock_ms) })
     let id = InputGrantId { raw: compositor_take_tag(mut c) }
     c.grants.push(InputGrantRec { id, spec, client: rec.client, seat_tag: c.worlds[at].seats[si].seat_tag, deadline_ms })
     .Granted { id, deadline_ms }
@@ -111,7 +117,7 @@ priv fn release_granted_input(mut c: Compositor, g: InputGrantRec) needs { Socke
     let .Some(at) = compositor_world_at(c, g.spec.world) else { return }
     let .Some(si) = compositor_bound_seat(c, g.client, g.seat_tag) else { return }
     if c.worlds[at].seats[si].gesture is .Some(active) && active.grant == .Some(g.id) { compositor_end_gesture(mut c, at, si, c.now_ms, true) }
-    if g.drag is .Some(tag) && c.desktop.drags.find_index({ d => d.tag == tag }) is .Some(i) { compositor_cancel_drag_at(mut c, i) }
+    if g.drag is .Some(tag) && c.desktop.drags.find_index({ d => d.tag == tag && d.state.phase == .Dragging }) is .Some(i) { compositor_cancel_drag_at(mut c, i) }
     for button in grant_buttons(c, g) { release_granted_button(mut c, at, si, g, button, c.now_ms) }
     let actions: Vec<SeatAction> = []
     seat_release_grant(mut c.worlds[at].seats[si].seat, mut c.worlds[at].serials, g.id, c.now_ms, mut actions)
@@ -119,18 +125,27 @@ priv fn release_granted_input(mut c: Compositor, g: InputGrantRec) needs { Socke
     compositor_settle(mut c, at)
 }
 
+/// Balance every granted press before a child disappears or a drag takes over.
+priv fn retire_pointer_grab(mut c: Compositor, key: (u32, u64)) needs { SocketIo } {
+    if c.grabs.get_view(key) is .Some(grab) && grab.grant is .Some(id) && c.grants.find_index({ g => g.id == id }) is .Some(i) {
+        let g = c.grants[i].clone()
+        if compositor_world_at(c, g.spec.world) is .Some(at) && compositor_bound_seat(c, g.client, g.seat_tag) is .Some(si) {
+            for button in grant_buttons(c, g) { release_granted_button(mut c, at, si, g, button, c.now_ms) }
+        }
+    }
+    let _ = c.grabs.remove(key)
+}
+
 /// A button-up has no coordinates on the wire. Never re-enter or warp if the owner
 /// has moved the pointer since the last accepted grant position.
 priv fn release_granted_button(mut c: Compositor, at: u64, si: u64, g: InputGrantRec, button: u32, time_ms: u32) needs { SocketIo } {
     let key = (g.spec.seat.raw, g.spec.root.raw)
     let .Some(grab) = c.grabs.remove(key) else { return }
-    let target = grab.target
     if grab.pressed_buttons[grab.pressed_buttons.len() - 1] == button { grab.serial = 0 }
     grab.pressed_buttons.retain { b => b != button }
     grab.granted_buttons.retain { b => b != button }
     if !grab.pressed_buttons.is_empty() { c.grabs.insert(key, move grab) }
     let client_id = g.client.raw
-    if !c.worlds[at].seats[si].seat.pointer_focus.any({ f => f.client_id == client_id && f.surface_id == target.raw }) { return }
     let serial = input_serial(mut c.worlds[at].serials, g.seat_tag, client_id)
     let actions: Vec<SeatAction> = []
     for p in c.worlds[at].seats[si].seat.pointers {
@@ -212,12 +227,15 @@ pub fn Compositor.inject_granted(mut c: Compositor, grant: InputGrantId, input: 
     let (raw, target, obj) = (pinned.client_id, pinned.target.raw, pinned.target_obj)
     compositor_with_seat(mut c, si, g.client) { mut s, mut serials, mut out =>
         seat_enter_granted_pointer(mut s, mut serials, grant, raw, target, obj, pinned.x, pinned.y, mut out)
+        let entered = s.pointer_focus.any({ f => f.surface_id == target && f.entered_by == .Some(grant) })
         match input {
             .PointerMove { time_ms, .. } => s.send_pointer_move(mut serials, raw, target, obj, time_ms, pinned.x, pinned.y, mut out)
             .PointerButton { time_ms, button, .. } => s.send_pointer_button(mut serials, raw, target, obj, time_ms, button, true, pinned.x, pinned.y, mut out)
             .PointerScroll { time_ms, dx, dy, .. } => s.send_pointer_scroll(mut serials, raw, target, obj, time_ms, dx, dy, pinned.x, pinned.y, mut out)
             _ => ()
         }
+        // The ordinary send helpers adopt same-surface focus for the owner.
+        if entered && s.pointer_focus.find_index({ f => f.surface_id == target }) is .Some(j) { s.pointer_focus[j].entered_by = .Some(grant) }
     }
     if input is .PointerButton { button, .. } {
         let serial = c.worlds[at].serials.last_serial
@@ -252,7 +270,7 @@ priv fn grant_keyboard(mut c: Compositor, at: u64, si: u64, g: InputGrantRec, in
         }
         _ => {
             seat_focus_granted(mut c.worlds[at].seats[si].seat, mut c.worlds[at].serials, g.id, raw, target.raw, obj, mut actions)
-            if input is .Text { text } { heard = c.worlds[at].seats[si].seat.inject_utf8_text(mut c.worlds[at].serials, raw, target.raw, obj, text, mut actions) }
+            if input is .Text { text } { heard = c.worlds[at].seats[si].seat.lease_commit(raw, text, mut actions) }
         }
     }
     compositor_send_actions(mut c, actions)

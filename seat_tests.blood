@@ -934,3 +934,18 @@ test "grant state neither replays to nor gets released by a foreign text lease" 
     assert seat_grant_keys(s, GRANT_A).is_empty() && s.key_states[0].mods == NO_MODS
     assert out[0] == SeatAction.KeyboardKey { client_id: 1, keyboard_obj: 10, serial: 8, time_ms: 0, key: KEY_A, state: 0 }
 }
+
+test "grant override does not restore released owner modifiers on focus loss" {
+    let s = two_clients(.SingleActive)
+    let serials = SerialSource { time_ms: 872 }
+    let out: Vec<SeatAction> = []
+    s.focus_keyboard(mut serials, 1, 100, 20, mut out)
+    let owner = ModifierState { depressed: 8, ..NO_MODS }
+    s.send_modifiers(mut serials, 1, owner, mut out)
+    hold_grant(mut s, mut serials, mut out)
+    s.clear_modifiers(mut serials, 1, owner, mut out)
+    assert out.is_empty() && s.key_states[0].mods == GRANT_SHIFT
+    s.focus_keyboard(mut serials, 2, 200, 21, mut out)
+    assert out[0] is .KeyboardKey { time_ms, .. } && time_ms == 872
+    assert s.key_states[0].mods == NO_MODS
+}

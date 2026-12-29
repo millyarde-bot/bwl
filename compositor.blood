@@ -1059,7 +1059,6 @@ priv fn Compositor.is_suspended(c: Compositor, rec: SurfaceRec) -> bool {
 /// `now_ms`.
 pub fn Compositor.notify_vblank(mut c: Compositor, world: WorldId, now_ms: u32) needs { SocketIo } {
     c.advance_clock(now_ms)
-    c.now_ms = now_ms
     expire_input_grants(mut c)
     if c.world_suspended(world) { return }
     for rec in c.recs.values() {
@@ -3943,7 +3942,7 @@ priv fn Compositor.track_grab(mut c: Compositor, seat: SeatId, root: SurfaceId, 
 }
 
 /// Ends the grabs whose surface is no longer shown in its window.
-priv fn Compositor.drop_dead_grabs(mut c: Compositor) {
+priv fn Compositor.drop_dead_grabs(mut c: Compositor) needs { SocketIo } {
     let dead: Vec<(u32, u64)> = []
     for grab in c.grabs.values_view() {
         if !c.surfaces.collect_window_layers(grab.root).any({ layer => layer.surface == grab.target }) {
@@ -3951,7 +3950,7 @@ priv fn Compositor.drop_dead_grabs(mut c: Compositor) {
         }
     }
     for root in dead {
-        c.grabs.remove(root)
+        retire_pointer_grab(mut c, root)
     }
 }
 
@@ -4371,7 +4370,12 @@ priv fn compositor_tell(mut c: Compositor, move event: DesktopEvent) {
 priv fn Compositor.advance_clock(mut c: Compositor, now_ms: u32) {
     let passed = now_ms.wrapping_sub(c.now_ms)
     // A clock that went back stands still.
-    if c.desktop.started && passed < SERIAL_HALF_RANGE { c.desktop.clock_ms += passed.to_u64() }
+    if c.desktop.started {
+        if passed >= SERIAL_HALF_RANGE { return }
+        c.desktop.clock_ms += std.num.min(passed.to_u64(), std.u64.MAX - c.desktop.clock_ms)
+    }
+    c.now_ms = now_ms
+    for w in mut c.worlds { w.serials.time_ms = now_ms }
     c.desktop.started = true
 }
 
@@ -4841,6 +4845,7 @@ priv fn Compositor.arrange_output(mut c: Compositor, at: u64, output: u32) needs
 /// Tells a layer surface that it is not wanted any more.
 priv fn Compositor.shut_layer(mut c: Compositor, i: u64) needs { SocketIo } {
     if c.desktop.layers[i].closed { return }
+    end_root_grants(mut c, c.desktop.layers[i].current.surface)
     c.desktop.layers[i].closed = true
     let of = c.desktop.layers[i].of
     if c.desktop.layers[i].mapped { compositor_tell(mut c, .LayerUnmapped { surface: c.desktop.layers[i].current.surface, client: of.client }) }
@@ -5361,9 +5366,10 @@ priv fn Compositor.start_drag(mut c: Compositor, si: u64, at: Target, source: Op
         world, seat, tag: drag, source: tag, state: move state, button, target: .None, mime: .None, wanted: 0, preferred: 0, told: 0,
     })
     // The drag takes the place of the button's own grab.
-    if c.grabs.remove((seat.raw, root.raw)) is .Some(grab) && grab.granted_buttons.contains(button) && grab.grant is .Some(id) {
+    if c.grabs.get_view((seat.raw, root.raw)) is .Some(grab) && grab.granted_buttons.contains(button) && grab.grant is .Some(id) {
         if c.grants.find_index({ g => g.id == id }) is .Some(i) { c.grants[i].drag = .Some(drag) }
     }
+    retire_pointer_grab(mut c, (seat.raw, root.raw))
     compositor_with_seat(mut c, si, at.client) { mut seat, mut serials, mut out => seat.clear_pointer_focus(mut serials, .Some(at.client.raw), mut out) }
 }
 
@@ -6155,9 +6161,8 @@ priv fn put_capture_ready(mut w: WireWriter, f: CaptureFrame, tv_sec: u64, tv_ns
 }
 
 priv fn grant_pointer_hit(c: Compositor, seat: SeatId, root: SurfaceId, x: Fixed, y: Fixed) -> Option<PointerAim> {
-    let .Some(hit) = c.pointer_hit(root, x, y) else { return .None }
     if c.grabs.get_view((seat.raw, root.raw)).is_some() { return c.grab_aim(seat, root, x, y) }
-    .Some(hit)
+    c.pointer_hit(root, x, y)
 }
 
 priv fn track_granted_button(mut c: Compositor, spec: InputGrantSpec, aim: PointerAim, button: u32, pressed: bool) {
