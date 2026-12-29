@@ -1,0 +1,142 @@
+/// Input grant scope and deadline clock.
+namespace bwl
+
+priv fn grant_classes(mask: u32) -> InputClasses {
+    InputClasses {
+        focus: (mask & 1) != 0, keys: (mask & 2) != 0, text: (mask & 4) != 0,
+        motion: (mask & 8) != 0, buttons: (mask & 16) != 0, scroll: (mask & 32) != 0,
+        relative: (mask & 64) != 0, gestures: (mask & 128) != 0
+    }
+}
+
+priv fn grant_spec(classes: InputClasses) -> InputGrantSpec {
+    InputGrantSpec { world: HUMAN, seat: PRIMARY_SEAT, root: SurfaceId { raw: 7 }, classes }
+}
+
+test "input grants: every class mask authorizes only the selected seat inputs" {
+    let z = Fixed { raw: 0 }
+    let motion = RelativePointerMotion { time_us: 0, dx: z, dy: z, dx_unaccel: z, dy_unaccel: z }
+    let inputs: Vec<(u32, SeatInput)> = [
+        (1, .Focus), (2, .Key { time_ms: 0, key: 30, pressed: true }), (2, .Modifiers { mods: NO_MODIFIERS }),
+        (4, .Text { text: "A" }), (8, .PointerMove { time_ms: 0, sx: z, sy: z }),
+        (16, .PointerButton { time_ms: 0, button: 272, pressed: false, sx: z, sy: z }),
+        (32, .PointerScroll { time_ms: 0, dx: z, dy: z, sx: z, sy: z }),
+        (64, .RelativeMotion { motion }), (128, .Gesture { time_ms: 0, gesture: .SwipeEnd { cancelled: false } })
+    ]
+    assert InputClasses {} == grant_classes(0)
+    for mask in 0..256u32 {
+        let classes = grant_classes(mask)
+        for (bit, input) in inputs { assert input_grant_allows(classes, input) == ((mask & bit) != 0) }
+        assert input_grant_has_keyboard(classes) == ((mask & 7) != 0)
+        assert input_grant_has_pointer(classes) == ((mask & 248) != 0)
+        assert input_grant_scope_valid(grant_spec(classes)) == (mask != 0)
+    }
+}
+
+test "input grants: reject zero duration, empty rectangles and overflowing exclusive ends" {
+    let spec = grant_spec(InputClasses { keys: true })
+    assert spec.r#region.is_none() && spec.ttl_ms.is_none() && input_grant_scope_valid(spec)
+    assert !input_grant_scope_valid(InputGrantSpec { ttl_ms: .Some(0), ..spec })
+    assert input_grant_scope_valid(InputGrantSpec { ttl_ms: .Some(std.u32.MAX), ..spec })
+    let edge = Rect { x: std.i32.MAX - 1, y: std.i32.MAX - 1, width: 1, height: 1 }
+    assert input_grant_scope_valid(InputGrantSpec { r#region: .Some(edge), ..spec })
+    for r in [Rect { width: 0, ..edge }, Rect { height: 0, ..edge }, Rect { width: -1, ..edge },
+        Rect { height: -1, ..edge }, Rect { width: 2, ..edge }, Rect { height: 2, ..edge }] {
+        assert !input_grant_scope_valid(InputGrantSpec { r#region: .Some(r), ..spec })
+    }
+}
+
+test "input grants: half-open bounds compare the full signed 24.8 point without rounding" {
+    let bounds: Option<Rect> = .Some(Rect { x: -2, y: -1, width: 2, height: 3 })
+    for x in [-513i32, -512, -511, -1, 0, 1] {
+        for y in [-257i32, -256, -255, 511, 512, 513] {
+            let inside = x >= -512 && x < 0 && y >= -256 && y < 512
+            assert input_grant_region_contains(bounds, Fixed { raw: x }, Fixed { raw: y }) == inside
+        }
+    }
+    let lo = Fixed { raw: std.i32.MIN }
+    let hi = Fixed { raw: std.i32.MAX }
+    let large: Option<Rect> = .Some(Rect { x: std.i32.MIN, y: 1, width: std.i32.MAX, height: std.i32.MAX - 1 })
+    assert input_grant_region_contains(.None, hi, lo)
+    assert input_grant_region_contains(large, lo, hi)
+    assert !input_grant_region_contains(large, hi, lo)
+    assert !input_grant_region_contains(large, Fixed.from_int(-1), hi)
+}
+
+test "input grants: overlap is symmetric for unbounded, touching, nested and extreme regions" {
+    let r = Rect { x: -2, y: -1, width: 3, height: 5 }
+    assert input_grant_regions_overlap(.None, .None)
+    assert input_grant_regions_overlap(.None, .Some(r)) && input_grant_regions_overlap(.Some(r), .None)
+    for x in -5i32..=1 {
+        for y in -6i32..=4 {
+            let other = Rect { x, y, ..r }
+            let intersects = x > -5 && x < 1 && y > -6 && y < 4
+            assert input_grant_regions_overlap(.Some(r), .Some(other)) == intersects
+            assert input_grant_regions_overlap(.Some(other), .Some(r)) == intersects
+        }
+    }
+    let huge: Option<Rect> = .Some(Rect { x: std.i32.MIN, y: -3, width: std.i32.MAX, height: 6 })
+    let nested: Option<Rect> = .Some(Rect { x: -2, y: 0, width: 1, height: 1 })
+    let far: Option<Rect> = .Some(Rect { x: std.i32.MAX - 1, y: 0, width: 1, height: 1 })
+    assert input_grant_regions_overlap(huge, nested) && input_grant_regions_overlap(nested, huge)
+    assert !input_grant_regions_overlap(huge, far) && !input_grant_regions_overlap(far, huge)
+}
+
+test "input grants: one seat conflicts by focus domain, not by root or region" {
+    let client = ClientId { raw: 31 }
+    let other = ClientId { raw: 32 }
+    let a = grant_spec(InputClasses { focus: true, scroll: true })
+    for classes in [InputClasses { keys: true }, InputClasses { relative: true }] {
+        let b = InputGrantSpec { root: SurfaceId { raw: 8 }, classes, ..a }
+        assert input_grants_conflict(.SingleActive, a, client, b, other)
+        assert !input_grants_conflict(.PerClientSpoofed, a, client, b, other)
+        assert input_grants_conflict(.PerClientSpoofed, a, client, b, client)
+        let remote = InputGrantSpec { world: AGENT_A, ..b }
+        assert !input_grants_conflict(.SingleActive, a, client, remote, other)
+        let independent = InputGrantSpec { seat: SeatId { raw: 2 }, ..b }
+        assert !input_grants_conflict(.SingleActive, a, client, independent, client)
+    }
+}
+
+test "input grants: every class pair on one root, including disjoint regions across seats" {
+    let client = ClientId { raw: 31 }
+    let left = Rect { x: -10, y: 0, width: 10, height: 10 }
+    let right = Rect { x: 0, ..left }
+    for i in 1..256u32 {
+        let a = InputGrantSpec { r#region: .Some(left), ..grant_spec(grant_classes(i)) }
+        for j in 1..256u32 {
+            let b = InputGrantSpec { r#region: .Some(right), classes: grant_classes(j), ..a }
+            let keyboard = (i & 7) != 0 && (j & 7) != 0
+            let pointer = (i & 248) != 0 && (j & 248) != 0
+            assert input_grants_conflict(.PerClientSpoofed, a, client, b, client) == (keyboard || pointer)
+            let separate = InputGrantSpec { seat: SeatId { raw: 2 }, ..b }
+            assert input_grants_conflict(.SingleActive, a, client, separate, client) == keyboard
+            let common = InputGrantSpec { r#region: .Some(Rect { x: -1, ..right }), ..separate }
+            assert input_grants_conflict(.PerClientSpoofed, common, client, a, client) == (keyboard || pointer)
+            let entire = InputGrantSpec { r#region: .None, ..separate }
+            assert input_grants_conflict(.SingleActive, a, client, entire, client) == (keyboard || pointer)
+        }
+    }
+}
+
+test "input grants: vblanks between steps count once on the deadline clock, including across wrap" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ig")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        peer_turn_at(mut c, mut poller, std.u32.MAX - 31)?
+        peer_turn_at(mut c, mut poller, std.u32.MAX - 15)?
+        assert c.desktop.clock_ms == 16
+        c.notify_vblank(HUMAN, std.u32.MAX - 7)
+        c.notify_vblank(HUMAN, 0)
+        c.notify_vblank(AGENT_A, 0)
+        peer_turn_at(mut c, mut poller, 8)?
+        assert c.desktop.clock_ms == 40
+    }
+}

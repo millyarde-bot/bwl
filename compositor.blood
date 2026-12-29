@@ -1048,6 +1048,7 @@ priv fn Compositor.is_suspended(c: Compositor, rec: SurfaceRec) -> bool {
 /// Fires the frame callbacks of the windows of `world` whose pacing is `VblankDriven`: a frame was shown at
 /// `now_ms`.
 pub fn Compositor.notify_vblank(mut c: Compositor, world: WorldId, now_ms: u32) needs { SocketIo } {
+    c.advance_clock(now_ms)
     c.now_ms = now_ms
     if c.world_suspended(world) { return }
     for rec in c.recs.values() {

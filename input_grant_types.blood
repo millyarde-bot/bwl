@@ -1,0 +1,143 @@
+/// Seat input scoped to a live surface tree in one World.
+namespace bwl
+
+/// Server-issued and never reused. A stale id names nothing, even after seat or World id reuse.
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct InputGrantId { pub raw: u64 }
+
+/// No permissions by default. Focus, keys (including modifiers) and text share the keyboard;
+/// the other classes share the pointer. Sharing a family can conflict even without a common class.
+@derive(Copy, std.Eq, std.Show)
+pub struct InputClasses {
+    pub focus: bool = false
+    pub keys: bool = false
+    pub text: bool = false
+    pub motion: bool = false
+    pub buttons: bool = false
+    pub scroll: bool = false
+    pub relative: bool = false
+    pub gestures: bool = false
+}
+
+/// Granted input does not count as user activity for ext-idle-notify. A grant places no
+/// restriction on the owner's own [[Compositor.inject_seat]] calls on the same seat.
+@derive(Copy)
+pub struct InputGrantSpec {
+    pub world: WorldId
+    pub seat: SeatId
+    /// Mapped toplevel or layer surface. Its popups and sub-surfaces are in scope, child toplevels are not.
+    pub root: SurfaceId
+    /// At least one class. Keyboard grants on one root conflict even across seats and disjoint regions.
+    pub classes: InputClasses
+    /// Half-open pointer bounds in the root's logical surface coordinates, before any clamping.
+    /// Moving the window does not move these bounds within it. Content can move under them.
+    /// A finite region must be nonempty with both exclusive ends representable as i32.
+    pub r#region: Option<Rect> = .None
+    /// Positive duration from issue on the compositor clock. None means no time limit.
+    pub ttl_ms: Option<u32> = .None
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum InputGrantOutcome {
+    /// A finite deadline is exclusive.
+    Granted { id: InputGrantId, deadline_ms: Option<u64> }
+    /// The lowest live conflicting id. Nothing changed.
+    Conflict { with: InputGrantId }
+}
+
+/// Ending a grant leaves only focus that the grant itself entered and still holds.
+@derive(Copy, std.Eq, std.Show)
+pub enum InputGrantEnd {
+    Revoked
+    Expired
+    /// Root destroyed, renewed or unmapped. Remapping does not resume a grant.
+    TargetGone
+    ClientGone
+    ClientRehomed
+    SeatRemoved
+    WorldRemoved
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum GrantedInput {
+    Delivered
+    /// In scope, but no client object heard it (as when [[Compositor.inject_seat]] returns false).
+    Unheard
+    ClassDenied
+    OutOfRegion
+    /// In bounds, but no surface in the tree takes input there. No fallback to the root.
+    Miss
+    /// Release of an input this grant does not hold, or press of one held by another source.
+    NotHeld
+    /// A drag or an implicit grab the grant did not start owns the pointer.
+    Busy
+    NoGrant
+}
+
+/// One live grant and the keys and buttons it still holds, not the seat's full pressed state.
+pub struct InputGrantSnapshot {
+    pub id: InputGrantId
+    pub world: WorldId
+    pub seat: SeatId
+    pub root: SurfaceId
+    pub classes: InputClasses
+    pub r#region: Option<Rect>
+    pub deadline_ms: Option<u64>
+    pub held_keys: Vec<u32>
+    pub held_buttons: Vec<u32>
+}
+
+priv fn input_grant_allows(classes: InputClasses, input: SeatInput) -> bool {
+    match input {
+        .Focus => classes.focus
+        .Key { .. } | .Modifiers { .. } => classes.keys
+        .Text { .. } => classes.text
+        .PointerMove { .. } => classes.motion
+        .PointerButton { .. } => classes.buttons
+        .PointerScroll { .. } => classes.scroll
+        .RelativeMotion { .. } => classes.relative
+        .Gesture { .. } => classes.gestures
+    }
+}
+
+priv fn input_grant_has_keyboard(classes: InputClasses) -> bool {
+    classes.focus || classes.keys || classes.text
+}
+
+priv fn input_grant_has_pointer(classes: InputClasses) -> bool {
+    classes.motion || classes.buttons || classes.scroll || classes.relative || classes.gestures
+}
+
+/// Structural checks only. The compositor must also validate the World, seat and mapped root.
+priv fn input_grant_scope_valid(spec: InputGrantSpec) -> bool {
+    if !(input_grant_has_keyboard(spec.classes) || input_grant_has_pointer(spec.classes)) || spec.ttl_ms == .Some(0) { return false }
+    let .Some(r) = spec.r#region else { return true }
+    r.width > 0 && r.height > 0 && r.x.to_i64() + r.width.to_i64() <= std.i32.MAX.to_i64()
+        && r.y.to_i64() + r.height.to_i64() <= std.i32.MAX.to_i64()
+}
+
+/// Test the raw 24.8 point against a validated grant using the same i64 arithmetic as [[InputRegion]].
+priv fn input_grant_region_contains(bounds: Option<Rect>, sx: Fixed, sy: Fixed) -> bool {
+    let .Some(r) = bounds else { return true }
+    region_spans(r.x, r.width, sx) && region_spans(r.y, r.height, sy)
+}
+
+/// None covers all points. Validated rectangles that only touch at an edge or corner are disjoint.
+priv fn input_grant_regions_overlap(a: Option<Rect>, b: Option<Rect>) -> bool {
+    let .Some(left) = a else { return true }
+    let .Some(right) = b else { return true }
+    left.x.to_i64() < right.x.to_i64() + right.width.to_i64() && right.x.to_i64() < left.x.to_i64() + left.width.to_i64()
+        && left.y.to_i64() < right.y.to_i64() + right.height.to_i64() && right.y.to_i64() < left.y.to_i64() + left.height.to_i64()
+}
+
+/// Compare validated grants. A seat shares each focus family across its whole focus domain
+/// (as in SeatState.shares_focus). Across seats only the same root can conflict.
+priv fn input_grants_conflict(policy: FocusPolicy, a: InputGrantSpec, a_client: ClientId, b: InputGrantSpec, b_client: ClientId) -> bool {
+    if a.world != b.world { return false }
+    let keyboard = input_grant_has_keyboard(a.classes) && input_grant_has_keyboard(b.classes)
+    let pointer = input_grant_has_pointer(a.classes) && input_grant_has_pointer(b.classes)
+    if a.seat == b.seat {
+        return (keyboard || pointer) && (policy == .SingleActive || a_client == b_client)
+    }
+    a.root == b.root && (keyboard || (pointer && input_grant_regions_overlap(a.r#region, b.r#region)))
+}

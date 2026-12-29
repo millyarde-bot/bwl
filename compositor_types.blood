@@ -77,6 +77,8 @@ pub struct WindowSnapshot {
 pub enum CompositorEvent {
     ClientConnected { client: ClientId }
     ClientDisconnected { client: ClientId }
+    /// Once per granted id, after releasing its held input. The original seat or World may already be gone.
+    InputGrantEnded { id: InputGrantId, world: WorldId, seat: SeatId, root: SurfaceId, reason: InputGrantEnd }
     WindowMapped { surface: SurfaceId, client: ClientId, app_id: str, title: str }
     WindowUnmapped { surface: SurfaceId, client: ClientId }
     WindowTitleChanged { surface: SurfaceId, title: str }
