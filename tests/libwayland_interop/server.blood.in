@@ -1,0 +1,35 @@
+namespace bwl
+
+// Exercise the real transport's short-write cursor on every event. No mock codec.
+priv layer ShortWrites: SocketIo needs { SocketIo } {
+    fn listen(path: str, backlog: i32) -> i32 fails { std.sys.IoError } { SocketIo.listen(path, backlog)? }
+    fn accept(listener: i32) -> Option<i32> fails { std.sys.IoError } { SocketIo.accept(listener)? }
+    fn recv_scm(fd: i32, mut buf: [u8], mut fds: [i32]) -> ScmRecvStep fails { std.sys.IoError } {
+        SocketIo.recv_scm(fd, mut buf, mut fds)?
+    }
+    fn send_scm(fd: i32, data: [u8], fds: [i32]) -> ScmSendStep fails { std.sys.IoError } {
+        SocketIo.send_scm(fd, data[..std.num.min(data.len(), 5)], fds)?
+    }
+    fn peer_pid(fd: i32) -> i32 { SocketIo.peer_pid(fd) }
+    fn close_fd(fd: i32) { SocketIo.close_fd(fd) }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = Compositor.bind(std.os.args()[0], CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let events: Vec<CompositorEvent> = []
+        std.os.print("ready\n") ?? ()
+        provide { ShortWrites } {
+            loop (tick: u32 = 0) {
+                c.step(mut poller, .Some(16000000), tick, mut events)?
+                continue(tick + 16)
+            }
+        }
+    }
+}
