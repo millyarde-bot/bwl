@@ -86,6 +86,7 @@ priv struct SeatObject {
 
 @derive(Copy)
 priv struct KeyboardFocus {
+    entered_by: Option<InputGrantId> = .None
     client_id: u64
     surface_id: u64
     surface_obj: u32
@@ -94,6 +95,7 @@ priv struct KeyboardFocus {
 /// Pointer focus and the last position sent to it.
 @derive(Copy)
 priv struct PointerFocus {
+    entered_by: Option<InputGrantId> = .None
     client_id: u64
     surface_id: u64
     surface_obj: u32
@@ -103,12 +105,20 @@ priv struct PointerFocus {
     entered: u32 = 0
 }
 
+@derive(Copy)
+priv struct PressedKey {
+    code: u32
+    grant: Option<InputGrantId>
+}
+
 /// Pressed keys and modifiers of one virtual keyboard.
 priv struct KeyState {
     /// The client it belongs to; `.None` for the seat-wide one of `SingleActive`.
     client_id: Option<u64>
-    pressed: Vec<u32>
+    pressed: Vec<PressedKey>
     mods: ModifierState
+    /// Temporary replacement of the owner's masks, superseded by any owner write.
+    override_mods: Option<(InputGrantId, ModifierState)> = .None
 }
 
 @derive(Copy)
@@ -334,6 +344,16 @@ pub fn SeatState.remove_client(mut s: SeatState, client_id: u64) -> bool {
 /// Forgets a destroyed surface. No `leave` is sent: the client destroyed the object it would name. For one that
 /// only lost its content, call [[SeatState.leave_surface]] first.
 pub fn SeatState.remove_surface(mut s: SeatState, surface_id: u64) {
+    if s.keyboard_focus.find_index({ f => f.surface_id == surface_id }) is .Some(i) {
+        let owner = s.key_owner(s.keyboard_focus[i].client_id)
+        for k in mut s.key_states {
+            if k.client_id == owner {
+                k.pressed.retain({ key => key.grant.is_none() })
+                if k.override_mods is .Some(saved) { k.mods = saved.1 }
+                k.override_mods = .None
+            }
+        }
+    }
     s.keyboard_focus.retain({ f => f.surface_id != surface_id })
     s.leases.retain({ f => f.surface_id != surface_id })
     s.pointer_focus.retain({ f => f.surface_id != surface_id })
@@ -374,7 +394,7 @@ pub fn SeatState.lease_unfocus(mut s: SeatState, mut serials: SerialSource, clie
     if !seat_leased(s, client_id, surface_id) { return }
     s.leases.retain({ f => f.client_id != client_id })
     if s.keyboard_focus.any({ f => f.client_id == client_id && f.surface_id == surface_id }) { return }
-    s.leave_keyboard(mut serials, KeyboardFocus { client_id, surface_id, surface_obj }, mut out)
+    s.emit_leave(mut serials, KeyboardFocus { client_id, surface_id, surface_obj }, mut out)
     if seat_wire_focus(s, client_id) is .Some(real) { s.enter_target(mut serials, client_id, real.surface_id, real.surface_obj, mut out) }
 }
 
@@ -394,7 +414,11 @@ pub fn SeatState.focus_keyboard(mut s: SeatState, mut serials: SerialSource, cli
         if old.client_id == client_id && old.surface_id == surface_id {
             return
         }
-        if !seat_leased(s, old.client_id, old.surface_id) { s.leave_keyboard(mut serials, old, mut out) }
+        if seat_leased(s, old.client_id, old.surface_id) {
+            seat_flush_grants(mut s, mut serials, .Some(old.client_id), 0, mut out)
+        } else {
+            s.leave_keyboard(mut serials, old, mut out)
+        }
         s.keyboard_focus[at] = KeyboardFocus { client_id, surface_id, surface_obj }
         old.client_id != client_id
     } else {
@@ -421,7 +445,7 @@ priv fn SeatState.enter_target(mut s: SeatState, mut serials: SerialSource, clie
     }
 }
 
-/// Takes the keyboard and text-input focus from everyone. Pressed keys and modifiers stay what they are.
+/// Takes the keyboard and text-input focus from everyone. Owner keys and modifiers stay what they are.
 pub fn SeatState.clear_keyboard_focus(mut s: SeatState, mut serials: SerialSource, mut out: Vec<SeatAction>) {
     for lease in s.leases.clone() { s.lease_unfocus(mut serials, lease.client_id, lease.surface_id, lease.surface_obj, mut out) }
     for focus in std.mem.replace(mut s.keyboard_focus, []) { s.leave_keyboard(mut serials, focus, mut out) }
@@ -468,7 +492,13 @@ pub fn SeatState.may_set_cursor(s: SeatState, serials: SerialSource, client_id: 
 pub fn SeatState.send_key(mut s: SeatState, mut serials: SerialSource, client_id: u64, surface_id: u64, surface_obj: u32, time_ms: u32, key: u32, pressed: bool, mut out: Vec<SeatAction>) {
     s.focus_keyboard(mut serials, client_id, surface_id, surface_obj, mut out)
     let at = seat_key_state_at(mut s, client_id)
-    let held = s.key_states[at].pressed.find_index({ k => k == key })
+    s.update_key(mut serials, at, client_id, .None, time_ms, key, pressed, mut out)
+}
+
+priv fn SeatState.update_key(mut s: SeatState, mut serials: SerialSource, at: u64, client_id: u64, grant: Option<InputGrantId>, time_ms: u32, key: u32, pressed: bool, mut out: Vec<SeatAction>) {
+    let held = s.key_states[at].pressed.find_index({ k => k.code == key })
+    // A physical press takes over a down key without a duplicate wire press.
+    if pressed && grant.is_none() && held is .Some(i) { s.key_states[at].pressed[i].grant = .None }
     if held.is_some() == pressed {
         return
     }
@@ -476,7 +506,7 @@ pub fn SeatState.send_key(mut s: SeatState, mut serials: SerialSource, client_id
         let _ = s.key_states[at].pressed.try_remove(held_at)
         bwl.proto.wayland.WL_KEYBOARD_KEY_STATE_RELEASED
     } else {
-        s.key_states[at].pressed.push(key)
+        s.key_states[at].pressed.push(PressedKey { code: key, grant })
         bwl.proto.wayland.WL_KEYBOARD_KEY_STATE_PRESSED
     }
     let serial = input_serial(mut serials, s.seat_tag, client_id)
@@ -491,9 +521,18 @@ pub fn SeatState.send_key(mut s: SeatState, mut serials: SerialSource, client_id
 /// tells whoever has that keyboard's focus. An unfocused client learns them when it is entered.
 pub fn SeatState.send_modifiers(mut s: SeatState, mut serials: SerialSource, client_id: u64, mods: ModifierState, mut out: Vec<SeatAction>) {
     let at = seat_key_state_at(mut s, client_id)
+    s.key_states[at].override_mods = .None
     s.key_states[at].mods = mods
+    s.repeat_modifiers(mut serials, client_id, mut out)
+}
+
+priv fn SeatState.notify_modifiers(s: SeatState, mut serials: SerialSource, client_id: u64, mods: ModifierState, mut out: Vec<SeatAction>) {
     let .Some(focus_at) = s.keyboard_focus.find_index({ f => s.shares_focus(f.client_id, client_id) }) else { return }
     let target = s.keyboard_focus[focus_at].client_id
+    s.emit_modifiers(mut serials, target, mods, mut out)
+}
+
+priv fn SeatState.emit_modifiers(s: SeatState, mut serials: SerialSource, target: u64, mods: ModifierState, mut out: Vec<SeatAction>) {
     let serial = input_serial(mut serials, s.seat_tag, target)
     for k in s.keyboards {
         if k.client_id == target {
@@ -511,7 +550,7 @@ pub fn SeatState.clear_modifiers(mut s: SeatState, mut serials: SerialSource, cl
 /// Tells `client_id` its modifiers again, as after a new keymap.
 pub fn SeatState.repeat_modifiers(mut s: SeatState, mut serials: SerialSource, client_id: u64, mut out: Vec<SeatAction>) {
     let at = seat_key_state_at(mut s, client_id)
-    s.send_modifiers(mut serials, client_id, s.key_states[at].mods, mut out)
+    s.notify_modifiers(mut serials, client_id, s.key_states[at].mods, mut out)
 }
 
 /// Moves the pointer to `(sx, sy)` of a surface, entering it first.
@@ -733,8 +772,14 @@ priv fn SeatState.enter_keyboard(mut s: SeatState, mut serials: SerialSource, ke
     let client_id = keyboard.client_id
     let keyboard_obj = keyboard.obj
     let at = seat_key_state_at(mut s, client_id)
-    let keys = s.key_states[at].pressed.clone()
+    // A spoofed text lease on another connection can share the SingleActive state.
+    let real = s.keyboard_focus.any({ f => f.client_id == client_id && f.surface_obj == surface_obj })
+    let keys: Vec<u32> = []
+    for key in s.key_states[at].pressed {
+        if real || key.grant.is_none() { keys.push(key.code) }
+    }
     let mods = s.key_states[at].mods
+    if !real && s.key_states[at].override_mods is .Some(saved) { mods = saved.1 }
     let entered = input_serial(mut serials, s.seat_tag, client_id)
     out.push(.KeyboardEnter { client_id, keyboard_obj, serial: entered, surface_obj, keys: move keys })
     let serial = input_serial(mut serials, s.seat_tag, client_id)
@@ -743,6 +788,11 @@ priv fn SeatState.enter_keyboard(mut s: SeatState, mut serials: SerialSource, ke
 
 /// Sends the leaves of `focus`; the caller replaces its entry.
 priv fn SeatState.leave_keyboard(mut s: SeatState, mut serials: SerialSource, focus: KeyboardFocus, mut out: Vec<SeatAction>) {
+    s.flush_grant_keys(mut serials, focus.client_id, .None, 0, mut out)
+    s.emit_leave(mut serials, focus, mut out)
+}
+
+priv fn SeatState.emit_leave(mut s: SeatState, mut serials: SerialSource, focus: KeyboardFocus, mut out: Vec<SeatAction>) {
     let client_id = focus.client_id
     let surface_obj = focus.surface_obj
     let serial = input_serial(mut serials, s.seat_tag, client_id)
@@ -1288,4 +1338,95 @@ priv fn unicode_keysym(codepoint: u32) -> str {
         name.push(HEX_DIGITS[digit..digit + 1])
     }
     name
+}
+
+/// Borrowing existing focus does not confer the right to leave it.
+priv fn seat_focus_granted(mut s: SeatState, mut serials: SerialSource, id: InputGrantId, client_id: u64, surface_id: u64, surface_obj: u32, mut out: Vec<SeatAction>) {
+    if s.keyboard_focus.any({ f => f.client_id == client_id && f.surface_id == surface_id }) { return }
+    s.focus_keyboard(mut serials, client_id, surface_id, surface_obj, mut out)
+    if s.keyboard_focus.find_index({ f => f.client_id == client_id }) is .Some(i) { s.keyboard_focus[i].entered_by = .Some(id) }
+}
+
+/// Call before the usual pointer move/button/scroll. Same-target enters are no-ops.
+priv fn seat_enter_granted_pointer(mut s: SeatState, mut serials: SerialSource, id: InputGrantId, client_id: u64, surface_id: u64, surface_obj: u32, sx: Fixed, sy: Fixed, mut out: Vec<SeatAction>) {
+    let _ = s.enter_pointer(mut serials, PointerFocus { client_id, surface_id, surface_obj, sx, sy, entered_by: .Some(id) }, mut out)
+}
+
+priv fn seat_grant_keys(s: SeatState, id: InputGrantId) -> Vec<u32> {
+    let keys: Vec<u32> = []
+    for k in s.key_states {
+        for key in k.pressed {
+            if key.grant == .Some(id) { keys.push(key.code) }
+        }
+    }
+    keys
+}
+
+/// False means NotHeld before any focus or serial change. Releases stay on the original
+/// focus even if a popup has since become the preferred keyboard target.
+priv fn seat_send_granted_key(mut s: SeatState, mut serials: SerialSource, id: InputGrantId, client_id: u64, surface_id: u64, surface_obj: u32, time_ms: u32, key: u32, pressed: bool, mut out: Vec<SeatAction>) -> bool {
+    let owner = s.key_owner(client_id)
+    if s.key_states.find_index({ k => k.client_id == owner }) is .Some(i) {
+        if s.key_states[i].pressed.find_index({ k => k.code == key }) is .Some(j) {
+            if s.key_states[i].pressed[j].grant != .Some(id) || !s.keyboard_focus.any({ f => f.client_id == client_id }) { return false }
+            if !pressed { s.update_key(mut serials, i, client_id, .Some(id), time_ms, key, false, mut out) }
+            return true
+        }
+    }
+    if !pressed { return false }
+    seat_focus_granted(mut s, mut serials, id, client_id, surface_id, surface_obj, mut out)
+    let at = seat_key_state_at(mut s, client_id)
+    s.update_key(mut serials, at, client_id, .Some(id), time_ms, key, true, mut out)
+    true
+}
+
+priv fn seat_send_granted_modifiers(mut s: SeatState, mut serials: SerialSource, id: InputGrantId, client_id: u64, surface_id: u64, surface_obj: u32, mods: ModifierState, mut out: Vec<SeatAction>) -> bool {
+    let owner = s.key_owner(client_id)
+    if s.key_states.find_index({ k => k.client_id == owner }) is .Some(i) {
+        if s.key_states[i].override_mods is .Some(saved) && saved.0 != id { return false }
+    }
+    seat_focus_granted(mut s, mut serials, id, client_id, surface_id, surface_obj, mut out)
+    let at = seat_key_state_at(mut s, client_id)
+    let saved = s.key_states[at].override_mods ?? (id, s.key_states[at].mods)
+    s.key_states[at].override_mods = .Some(saved)
+    s.key_states[at].mods = mods
+    s.emit_modifiers(mut serials, client_id, mods, mut out)
+    true
+}
+
+/// Also works after the caller has detached the focus record. Never focuses or creates state.
+priv fn SeatState.flush_grant_keys(mut s: SeatState, mut serials: SerialSource, client_id: u64, only: Option<InputGrantId>, time_ms: u32, mut out: Vec<SeatAction>) {
+    let owner = s.key_owner(client_id)
+    let .Some(i) = s.key_states.find_index({ k => k.client_id == owner }) else { return }
+    for key in s.key_states[i].pressed.clone() {
+        if key.grant.is_some() && (only.is_none() || only == key.grant) {
+            s.update_key(mut serials, i, client_id, key.grant, time_ms, key.code, false, mut out)
+        }
+    }
+    if s.key_states[i].override_mods is .Some(saved) && (only.is_none() || only == .Some(saved.0)) {
+        s.key_states[i].override_mods = .None
+        s.key_states[i].mods = saved.1
+        s.emit_modifiers(mut serials, client_id, saved.1, mut out)
+    }
+}
+
+/// Flush before detaching a client, or all focused clients before suspension.
+priv fn seat_flush_grants(mut s: SeatState, mut serials: SerialSource, only: Option<u64>, time_ms: u32, mut out: Vec<SeatAction>) {
+    for f in s.keyboard_focus.clone() {
+        if only.is_none() || only == .Some(f.client_id) { s.flush_grant_keys(mut serials, f.client_id, .None, time_ms, mut out) }
+    }
+}
+
+priv fn seat_release_grant(mut s: SeatState, mut serials: SerialSource, id: InputGrantId, time_ms: u32, mut out: Vec<SeatAction>) {
+    for f in s.keyboard_focus.clone() {
+        s.flush_grant_keys(mut serials, f.client_id, .Some(id), time_ms, mut out)
+        if f.entered_by == .Some(id) {
+            s.keyboard_focus.retain({ current => current.client_id != f.client_id })
+            if !seat_leased(s, f.client_id, f.surface_id) { s.emit_leave(mut serials, f, mut out) }
+        }
+    }
+    if s.pointer_focus.find_index({ f => f.entered_by == .Some(id) }) is .Some(i) {
+        let client_id = s.pointer_focus[i].client_id
+        s.clear_pointer_focus(mut serials, .Some(client_id), mut out)
+    }
 }

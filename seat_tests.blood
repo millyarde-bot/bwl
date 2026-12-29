@@ -823,3 +823,114 @@ test "three seats share serials but never keys, modifiers or cursor authority" {
         }
     }
 }
+
+priv const GRANT_A: InputGrantId = InputGrantId { raw: 7 }
+priv const GRANT_B: InputGrantId = InputGrantId { raw: 8 }
+priv const GRANT_SHIFT: ModifierState = ModifierState { depressed: 1, latched: 0, locked: 0, group: 0 }
+
+priv fn hold_grant(mut s: SeatState, mut serials: SerialSource, mut out: Vec<SeatAction>) {
+    assert seat_send_granted_key(mut s, mut serials, GRANT_A, 1, 100, 20, 1, KEY_A, true, mut out)
+    assert seat_send_granted_modifiers(mut s, mut serials, GRANT_A, 1, 100, 20, GRANT_SHIFT, mut out)
+    out.clear()
+}
+
+test "grant replay: release before leave, replay only owner state across both focus domains" {
+    for policy in [FocusPolicy.SingleActive, FocusPolicy.PerClientSpoofed] {
+        let s = two_clients(policy)
+        let serials = SerialSource {}
+        let out: Vec<SeatAction> = []
+        s.send_key(mut serials, 1, 100, 20, 0, KEY_B, true, mut out)
+        hold_grant(mut s, mut serials, mut out)
+        let next = if policy == .SingleActive { 2u64 } else { 1u64 }
+        s.focus_keyboard(mut serials, next, 200, 21, mut out)
+        assert out[0] == SeatAction.KeyboardKey { client_id: 1, keyboard_obj: 10, serial: 6, time_ms: 0, key: KEY_A, state: 0 }
+        assert out[1] == SeatAction.KeyboardModifiers { client_id: 1, keyboard_obj: 10, serial: 7, mods: NO_MODS }
+        assert out[2] == SeatAction.KeyboardLeave { client_id: 1, keyboard_obj: 10, serial: 8, surface_obj: 20 }
+        assert out[out.len() - 3] == SeatAction.KeyboardEnter { client_id: next, keyboard_obj: 10, serial: 9, surface_obj: 21, keys: [KEY_B] }
+        assert out[out.len() - 2] == SeatAction.KeyboardModifiers { client_id: next, keyboard_obj: 10, serial: 10, mods: NO_MODS }
+        out.clear()
+        seat_release_grant(mut s, mut serials, GRANT_A, 5, mut out)
+        assert out.is_empty() && seat_grant_keys(s, GRANT_A).is_empty()
+    }
+}
+
+test "grant release never focuses a changed popup or releases owner input" {
+    let s = two_clients(.SingleActive)
+    let serials = SerialSource {}
+    let out: Vec<SeatAction> = []
+    s.send_key(mut serials, 1, 100, 20, 0, KEY_B, true, mut out)
+    hold_grant(mut s, mut serials, mut out)
+    let before = serials.last_serial
+    assert !seat_send_granted_key(mut s, mut serials, GRANT_B, 1, 101, 21, 2, KEY_A, false, mut out)
+    assert !seat_send_granted_key(mut s, mut serials, GRANT_A, 1, 101, 21, 2, KEY_B, false, mut out)
+    assert !seat_send_granted_key(mut s, mut serials, GRANT_A, 1, 101, 21, 2, KEY_B, true, mut out)
+    assert !seat_send_granted_modifiers(mut s, mut serials, GRANT_B, 1, 101, 21, NO_MODS, mut out)
+    assert serials.last_serial == before && out.is_empty()
+    assert seat_grant_keys(s, GRANT_A) == [KEY_A]
+    assert seat_send_granted_key(mut s, mut serials, GRANT_A, 1, 101, 21, 2, KEY_A, false, mut out)
+    assert out.len() == 1 && s.keyboard_focus[0].surface_id == 100
+    s.send_modifiers(mut serials, 1, GRANT_SHIFT, mut out)
+    out.clear()
+    seat_release_grant(mut s, mut serials, GRANT_A, 5, mut out)
+    assert out.is_empty() && s.keyboard_focus.len() == 1
+    hold_grant(mut s, mut serials, mut out)
+    s.send_key(mut serials, 1, 100, 20, 3, KEY_A, true, mut out)
+    assert seat_grant_keys(s, GRANT_A).is_empty()
+    seat_release_grant(mut s, mut serials, GRANT_A, 5, mut out)
+    assert s.key_states[0].pressed.len() == 2 && s.key_states[0].mods == GRANT_SHIFT
+}
+
+test "grant teardown leaves only its own enters once" {
+    let s = two_clients(.PerClientSpoofed)
+    let serials = SerialSource {}
+    let out: Vec<SeatAction> = []
+    s.send_pointer_move(mut serials, 2, 200, 21, 0, at(1), at(2), mut out)
+    seat_enter_granted_pointer(mut s, mut serials, GRANT_B, 2, 200, 21, at(1), at(2), mut out)
+    seat_enter_granted_pointer(mut s, mut serials, GRANT_A, 1, 100, 20, at(1), at(2), mut out)
+    hold_grant(mut s, mut serials, mut out)
+    seat_release_grant(mut s, mut serials, GRANT_A, 5, mut out)
+    assert out.len() == 6 && s.keyboard_focus.is_empty()
+    assert out[0] == SeatAction.KeyboardKey { client_id: 1, keyboard_obj: 10, serial: 7, time_ms: 5, key: KEY_A, state: 0 }
+    out.clear()
+    seat_release_grant(mut s, mut serials, GRANT_A, 6, mut out)
+    seat_release_grant(mut s, mut serials, GRANT_B, 6, mut out)
+    assert out.is_empty() && s.pointer_focus[0].client_id == 2
+}
+
+test "grant loss: clear, unmap, destroy, disconnect, rehome and suspend" {
+    for path in 0..6 {
+        let s = two_clients(.SingleActive)
+        let serials = SerialSource {}
+        let out: Vec<SeatAction> = []
+        hold_grant(mut s, mut serials, mut out)
+        if path == 0 { s.clear_keyboard_focus(mut serials, mut out) }
+        if path == 1 { s.leave_surface(mut serials, 100, mut out) }
+        if path == 2 { s.remove_surface(100) }
+        if path == 3 { let _ = s.remove_client(1) }
+        if path == 4 { seat_flush_grants(mut s, mut serials, .Some(1), 8, mut out) }
+        if path == 5 { seat_flush_grants(mut s, mut serials, .None, 8, mut out) }
+        if path < 2 { assert out.len() == 4 }
+        if path == 2 || path == 3 { assert out.is_empty() }
+        if path >= 4 { assert out.len() == 2 }
+        assert seat_grant_keys(s, GRANT_A).is_empty()
+        s.focus_keyboard(mut serials, 2, 200, 21, mut out)
+        assert s.key_states[0].mods == NO_MODS && s.key_states[0].pressed.is_empty()
+    }
+}
+
+test "grant state neither replays to nor gets released by a foreign text lease" {
+    let s = two_clients(.SingleActive)
+    let serials = SerialSource {}
+    let out: Vec<SeatAction> = []
+    hold_grant(mut s, mut serials, mut out)
+    assert s.lease_focus(mut serials, 2, 200, 21, mut out)
+    assert out[0] == SeatAction.KeyboardEnter { client_id: 2, keyboard_obj: 10, serial: 5, surface_obj: 21, keys: [] }
+    assert out[1] == SeatAction.KeyboardModifiers { client_id: 2, keyboard_obj: 10, serial: 6, mods: NO_MODS }
+    s.lease_unfocus(mut serials, 2, 200, 21, mut out)
+    assert seat_grant_keys(s, GRANT_A) == [KEY_A]
+    assert s.lease_focus(mut serials, 1, 100, 20, mut out)
+    out.clear()
+    s.focus_keyboard(mut serials, 2, 200, 21, mut out)
+    assert seat_grant_keys(s, GRANT_A).is_empty() && s.key_states[0].mods == NO_MODS
+    assert out[0] == SeatAction.KeyboardKey { client_id: 1, keyboard_obj: 10, serial: 8, time_ms: 0, key: KEY_A, state: 0 }
+}
