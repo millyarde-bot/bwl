@@ -154,7 +154,7 @@ test "object map: wl_display is preallocated and can't be destroyed" {
         assert m.contains(WL_DISPLAY_ID)
         let .Some(display) = m.get_view(WL_DISPLAY_ID) else { fail ObjectMapError.NotFound }
         assert display.interface == "wl_display" && display.version == 1
-        assert (try m.remove(WL_DISPLAY_ID)).err() == .Some(ObjectMapError.CannotDestroyDisplay)
+        assert (try m.remove(WL_DISPLAY_ID, .ByClient)).err() == .Some(ObjectMapError.CannotDestroyDisplay)
         assert (try m.insert_client(WL_DISPLAY_ID, entry("wl_display"))).err() == .Some(ObjectMapError.AlreadyAllocated)
         assert m.contains(WL_DISPLAY_ID)
     }
@@ -172,22 +172,132 @@ test "object map: client IDs are bounded, unique and reusable after removal" {
     assert ObjectMap.is_client_id(2) && ObjectMap.is_client_id(CLIENT_ID_MAX)
     assert m.len() == 3
 
-    assert m.remove(2)? == entry("wl_registry")
+    assert m.remove(2, .ByClient)? == entry("wl_registry")
     assert !m.contains(2) && m.get_view(2) is .None
-    assert (try m.remove(2)).err() == .Some(ObjectMapError.NotFound)
+    assert (try m.remove(2, .ByClient)).err() == .Some(ObjectMapError.NotFound)
     m.insert_client(2, entry("wl_shm"))?
-    assert m.remove(2)?.interface == "wl_shm"
+    assert m.remove(2, .ByServer)?.interface == "wl_shm"
+    assert m.server_free.is_empty() && m.server_retired == 0
 }
 
-test "object map: server IDs are dense from 0xFF000000 until they run out" {
+priv fn small_object_map(capacity: u32) -> ObjectMap {
     let m = ObjectMap.with_key(std.crypto.SipKey.from_bytes([7; 16]))
-    assert m.alloc_server(entry("wl_data_offer"))? == 0xFF00_0000u32
-    assert m.alloc_server(entry("wl_data_offer"))? == 0xFF00_0001u32
-    let _ = m.remove(0xFF00_0000u32)?
-    m.next_server_id = SERVER_ID_MAX
+    m.server_capacity = capacity
+    m
+}
+
+test "object map: client releases are reused last first, fresh IDs stay dense" {
+    let m = small_object_map(4)
+    let a = m.alloc_server(entry("wl_buffer"))?
+    let b = m.alloc_server(entry("wl_data_offer"))?
+    let c = m.alloc_server(entry("wl_buffer"))?
+    assert a == 0xFF00_0000u32 && b == a + 1 && c == a + 2
+    assert m.remove(a, .ByClient)? == entry("wl_buffer")
+    assert m.remove(b, .ByClient)? == entry("wl_data_offer")
+    assert m.was_server_issued(b) && !m.contains(b)
+    assert m.alloc_server(entry("wl_buffer"))? == b
+    assert m.alloc_server(entry("wl_data_offer"))? == a
+    assert m.alloc_server(entry("wl_buffer"))? == a + 3
+    assert m.remove(b, .ByClient)? == entry("wl_buffer")
+}
+
+test "object map: the highest libwayland server index is inclusive" {
+    let m = ObjectMap.with_key(std.crypto.SipKey.from_bytes([7; 16]))
+    assert m.server_capacity == 0x00F0_0001u32
+    m.server_issued = m.server_capacity - 1
+    m.server_retired = m.server_issued
     assert m.alloc_server(entry("wl_data_offer"))? == SERVER_ID_MAX
     assert (try m.alloc_server(entry("wl_data_offer"))).err() == .Some(ObjectMapError.ServerIdsExhausted)
-    assert m.len() == 3
+    assert m.was_server_issued(SERVER_ID_MAX) && !m.was_server_issued(SERVER_ID_MAX + 1)
+    assert !m.was_server_issued(CLIENT_ID_MAX)
+}
+
+test "object map: a server-ended ID stays retired through churn" {
+    let m = small_object_map(2)
+    let old = m.alloc_server(entry("zwlr_output_head_v1"))?
+    let _ = m.remove(old, .ByServer)?
+    for _ in 0..1000 {
+        let id = m.alloc_server(entry("wl_buffer"))?
+        assert id == old + 1
+        let _ = m.remove(id, .ByClient)?
+    }
+    assert m.was_server_issued(old) && !m.contains(old)
+    assert m.server_retired == 1 && m.len() == 1
+}
+
+test "object map: exhaustion is reversible only while a client can still release an ID" {
+    let m = small_object_map(4)
+    for i in 0..4u32 { assert m.alloc_server(entry("wl_buffer"))? == SERVER_ID_MIN + i }
+    assert (try m.alloc_server(entry("wl_data_offer"))).err() == .Some(ObjectMapError.ServerIdsExhausted)
+    assert m.len() == 5 && m.server_issued == 4 && m.server_free.is_empty() && m.server_retired == 0
+    let id = SERVER_ID_MIN + 2
+    assert m.remove(id, .ByClient)? == entry("wl_buffer")
+    assert m.alloc_server(entry("wl_buffer"))? == id
+    assert (try m.alloc_server(entry("wl_buffer"))).err() == .Some(ObjectMapError.ServerIdsExhausted)
+    for i in 0..4u32 { assert m.remove(SERVER_ID_MIN + i, .ByServer)? == entry("wl_buffer") }
+    assert (try m.alloc_server(entry("wl_buffer"))).err() == .Some(ObjectMapError.ServerIdsExhausted)
+    assert m.len() == 1 && m.server_retired == 4 && m.server_free.is_empty()
+}
+
+test "object map: failed destruction cannot seed or duplicate a free ID" {
+    let m = small_object_map(2)
+    let id = m.alloc_server(entry("wl_buffer"))?
+    let _ = m.remove(id, .ByClient)?
+    for end in [ObjectEnd.ByClient, ObjectEnd.ByServer] {
+        assert (try m.remove(id, end)).err() == .Some(ObjectMapError.NotFound)
+        assert (try m.remove(id + 1, end)).err() == .Some(ObjectMapError.NotFound)
+        assert (try m.remove(WL_DISPLAY_ID, end)).err() == .Some(ObjectMapError.CannotDestroyDisplay)
+    }
+    assert m.server_free == [id] && m.server_retired == 0 && !m.was_server_issued(id + 1)
+    assert m.alloc_server(entry("wl_buffer"))? == id
+    assert m.alloc_server(entry("wl_buffer"))? == id + 1
+}
+
+/// Compare each transition to independent sets of live and permanently retired IDs.
+priv fn churn_server_ids(seed: u64, steps: u64, retire: bool) fails { ObjectMapError } {
+    let rng = std.rand.seeded(seed)
+    let m = small_object_map(8)
+    let live: Vec<u32> = []
+    let retired: Vec<u32> = []
+    let peak: u64 = 0
+    let warm_bytes: u64 = 0
+    for step in 0..steps {
+        if step == 10_000 { warm_bytes = std.perf.heap_bytes() }
+        if live.is_empty() || (live.len() + retired.len() < 8 && rng.below(2) == 0) {
+            if retired.len() == 8 {
+                assert (try m.alloc_server(entry("wl_buffer"))).err() == .Some(ObjectMapError.ServerIdsExhausted)
+                break
+            }
+            let id = m.alloc_server(entry("wl_buffer"))?
+            assert id >= SERVER_ID_MIN && id < SERVER_ID_MIN + 8
+            assert !live.contains(id) && !retired.contains(id) && m.contains(id)
+            live.push(id)
+            peak = std.num.max(peak, live.len())
+        } else {
+            let .Some(id) = live.try_remove(rng.below(live.len())) else { fail .NotFound }
+            let end = if retire && rng.below(4) == 0 { ObjectEnd.ByServer } else { ObjectEnd.ByClient }
+            if end == .ByServer { retired.push(id) }
+            assert m.remove(id, end)? == entry("wl_buffer") && !m.contains(id)
+        }
+        assert m.len() == live.len() + 1 && m.len() <= 9
+        assert m.server_issued <= 8 && m.server_retired.to_u64() == retired.len()
+        assert live.len() + m.server_free.len() + retired.len() == m.server_issued.to_u64()
+        assert m.server_free.len() <= peak
+        for id in m.server_free {
+            assert m.was_server_issued(id) && !m.contains(id) && !retired.contains(id)
+            assert m.server_free.count({ free => free == id }) == 1
+        }
+    }
+    // This counter is cumulative: after warm-up even transient heap allocations would count.
+    if !retire && steps > 10_000 { assert std.perf.heap_bytes() == warm_bytes }
+}
+
+test "object map: one million seeded steps stay bounded in eight IDs" {
+    churn_server_ids(42, 1_000_000, false)?
+}
+
+test "object map property: any mix of releases and retirements preserves the partition" (seed: u64) {
+    churn_server_ids(seed, 256, true)?
 }
 
 test "conn buffer: messages reassemble from one byte at a time" {
@@ -616,17 +726,51 @@ test "server: objects live per client, and destroying a client's object queues d
         s.insert_object(b, 2, entry("wl_callback"))?
         assert (try s.insert_object(a, 2, entry("wl_shm"))).is_err()
         let offer = s.alloc_object(a, entry("wl_data_offer"))?
-        assert s.destroy_object(a, offer)?.interface == "wl_data_offer"
-        assert s.destroy_object(a, 2)?.interface == "wl_registry"
-        assert (try s.destroy_object(a, 2)).is_err()
-        assert (try s.destroy_object(ClientId { raw: 9 }, 2)).is_err()
+        assert s.destroy_object(a, offer, .ByClient)?.interface == "wl_data_offer"
+        let head = s.alloc_object(a, entry("zwlr_output_head_v1"))?
+        assert head == offer
+        assert s.destroy_object(a, head, .ByServer)?.interface == "zwlr_output_head_v1"
+        assert s.alloc_object(a, entry("wl_buffer"))? == head + 1
+        assert s.destroy_object(a, 2, .ByClient)?.interface == "wl_registry"
+        assert (try s.destroy_object(a, 2, .ByClient)).is_err()
+        assert (try s.destroy_object(ClientId { raw: 9 }, 2, .ByClient)).is_err()
+        s.insert_object(a, 3, entry("wl_callback"))?
+        assert s.destroy_object(a, 3, .ByServer)?.interface == "wl_callback"
         let .Some(conn) = s.client_view(b) else { fail ObjectMapError.NotFound }
         assert conn.objects.contains(2)
 
         s.step(mut poller, .Some(0), mut out)?
-        // Only the client-allocated ID is announced.
-        assert sent_on(io, 10) == uint_msg(WL_DISPLAY_ID, 1, 2)?
+        // Only client-allocated IDs are announced, regardless of who ended the object.
+        let expected = uint_msg(WL_DISPLAY_ID, 1, 2)?
+        expected.push_bytes(uint_msg(WL_DISPLAY_ID, 1, 3)?)
+        assert sent_on(io, 10) == expected
         assert sent_on(io, 11).is_empty()
+    }
+}
+
+test "server: one million client destroys reuse one server ID without traffic or growth" {
+    let io = mock_new()
+    defer std.sync.Shared.release_mutex(move io)
+    provide { std.sys.Poll.Test, std.sys.Random.Fixed, MockSocketIo(io) } {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let s = Server.bind("/run/mock", mut poller)?
+        defer s.close(mut poller)
+        let out: Vec<ServerEvent> = []
+        let a = ClientId { raw: 1 }
+        dial(io, mut poller, [10])?
+        s.step(mut poller, .None, mut out)?
+        assert out == [ServerEvent.ClientConnected(a)]
+        s.clients.with_value_mut(0) { mut conn => conn.objects.server_capacity = 1 }
+        for _ in 0..1_000_000 {
+            let id = s.alloc_object(a, entry("wl_data_offer"))?
+            assert id == SERVER_ID_MIN
+            let _ = s.destroy_object(a, id, .ByClient)?
+            let .Some(conn) = s.client_view(a) else { fail ObjectMapError.NotFound }
+            assert conn.objects.len() == 1 && !conn.closing && !conn.buf.has_pending_tx()
+        }
+        s.step(mut poller, .Some(0), mut out)?
+        assert s.client_count() == 1 && sent_on(io, 10).is_empty()
     }
 }
 

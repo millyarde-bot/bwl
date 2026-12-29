@@ -383,8 +383,8 @@ pub fn Server.insert_object(mut s: Server, client: ClientId, id: u32, move entry
     if done is .Err(e) { fail e }
 }
 
-/// Registers an object the server creates for `client` and returns its ID. A client that lets such objects
-/// pile up beyond its quota is disconnected by the next `step`.
+/// Registers an object the server creates for `client`. Announce IDs in allocation order, before
+/// any other event names them. The next `step` disconnects a client exceeding its object quota.
 pub fn Server.alloc_object(mut s: Server, client: ClientId, move entry: ObjectEntry) -> u32 fails { ObjectMapError } {
     let .Some(conn) = s.clients.remove(client.raw) else { fail .NotFound }
     let done = try conn.objects.alloc_server(move entry)
@@ -397,10 +397,11 @@ pub fn Server.alloc_object(mut s: Server, client: ClientId, move entry: ObjectEn
 }
 
 /// Forgets an object, returns what it was, and queues `wl_display.delete_id` when the client
-/// allocated the ID and so waits to reuse it.
-pub fn Server.destroy_object(mut s: Server, client: ClientId, id: u32) -> ObjectEntry fails { ObjectMapError } {
+/// allocated the ID and so waits to reuse it. Only pass `ByClient` for the target of the
+/// client's destructor request: this makes a server ID immediately reusable.
+pub fn Server.destroy_object(mut s: Server, client: ClientId, id: u32, end: ObjectEnd) -> ObjectEntry fails { ObjectMapError } {
     let .Some(conn) = s.clients.remove(client.raw) else { fail .NotFound }
-    let done = try conn.objects.remove(id)
+    let done = try conn.objects.remove(id, end)
     if done is .Ok(_) && ObjectMap.is_client_id(id) && !conn.closing {
         conn.buf.queue_tx(delete_id_frame(id), [])
         conn.closing = tx_overrun(conn.buf, s.quota)

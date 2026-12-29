@@ -185,8 +185,9 @@ test "workspaces: a pager is told what there is, then only what changes, and its
         peer_turn(mut c, mut poller, mut seen)?
         assert peer_read(mut p)?
         let again = peer_words(p, D_WORKSPACES, made)?
+        let reused_at = p.log.find_index({ e => e.obj == D_WORKSPACES && e.opcode == made && e.frame.len() >= 12 && read_u32_le(e.frame, 8) == h[1] }) ?? p.log.len()
         assert again.len() == 2 && peer_strings(p, again[0], id)? == ["mail"] && peer_strings(p, again[1], id)? == ["post"]
-        assert peer_count(p, again[0], gone) == 1 && !p.log.any({ e => e.obj == h[1] }) && peer_words(p, g[0], enter)? == again
+        assert peer_count(p, again[0], gone) == 1 && !p.log[0..reused_at].any({ e => e.obj == h[1] }) && !peer_strings(p, h[1], name)?.any({ s => s == "quiet" || s == "quieter" }) && peer_words(p, g[0], enter)? == again
 
         // It has the workspaces of the World it is in, and of no other.
         c.set_workspaces(DESK, [WorkspaceGroup { id: 1, outputs: [1] }], [Workspace { id: 10, group: .Some(1), name: "desk" }])?

@@ -235,13 +235,12 @@ priv fn forget_output_objects(mut c: Compositor, of: ObjectRef, gone: Vec<u32>) 
     for obj in gone { if obj != 0 { compositor_forget_object(mut c, of.client, obj) } }
 }
 
-/// Whether `obj` was a head or mode that [[forget_output_objects]] forgot, which a client can name before it hears of it. The
-/// server gives no ID twice.
+/// Older clients may still name a head or mode before hearing it finished. Such IDs are
+/// retired, never recycled, so an issued but absent ID can be treated as forgotten.
 priv fn was_forgotten(c: Compositor, at: Target, obj: u32) -> bool {
-    if at.version >= OUTPUT_RELEASE_SINCE || obj < SERVER_ID_MIN { return false }
+    if at.version >= OUTPUT_RELEASE_SINCE { return false }
     let .Some(conn) = c.server.client_view(at.client) else { return false }
-    let next = conn.objects.next_server_id
-    (next == 0 || obj < next) && !conn.objects.contains(obj)
+    conn.objects.was_server_issued(obj) && !conn.objects.contains(obj)
 }
 
 /// Makes the server's end of a new head or mode, or returns `0` when the client can have none.

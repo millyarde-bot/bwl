@@ -2077,12 +2077,12 @@ priv fn compositor_add_object(mut c: Compositor, client: ClientId, id: u32, inte
 
 /// Forgets the target of a destructor request.
 priv fn compositor_drop_object(mut c: Compositor, at: Target) {
-    compositor_forget_object(mut c, at.client, at.object)
+    let _ = (try c.server.destroy_object(at.client, at.object, .ByClient)).ok()
 }
 
+/// A server-side removal cannot release a server ID: the client's proxy may still be live.
 priv fn compositor_forget_object(mut c: Compositor, client: ClientId, id: u32) {
-    // Fails only when the client is gone, and the object with it.
-    let _ = (try c.server.destroy_object(client, id)).ok()
+    let _ = (try c.server.destroy_object(client, id, .ByServer)).ok()
 }
 
 /// The tag of the object an argument names, which must be of `interface`.
@@ -4106,14 +4106,14 @@ priv fn Compositor.send_offer(mut c: Compositor, client: ClientId, device: u32, 
         let entry = ObjectEntry {
             interface: bwl.proto.wayland.WL_DATA_OFFER_INTERFACE, version: compositor_object_version(c, client, device), tag: c.worlds[home].seats[si].selection_gen,
         }
-        // Without an ID for the offer, or without the client, the selection stays unannounced.
-        let made = try c.server.alloc_object(client, move entry)
-        let .Ok(id) = made else { return }
-        offer = .Some(id)
-        compositor_emit(mut c, client) { mut w => try bwl.proto.wayland.encode_wl_data_device_data_offer(mut w, device, id) }
-        for mime in mimes {
-            // One at a time: a type that cannot be sent back does not cost the others.
-            compositor_emit(mut c, client) { mut w => try bwl.proto.wayland.encode_wl_data_offer_offer(mut w, id, mime) }
+        // On ID exhaustion send selection(null) below rather than leave a stale offer selected.
+        if (try c.server.alloc_object(client, move entry)) is .Ok(id) {
+            offer = .Some(id)
+            compositor_emit(mut c, client) { mut w => try bwl.proto.wayland.encode_wl_data_device_data_offer(mut w, device, id) }
+            for mime in mimes {
+                // One at a time: a type that cannot be sent back does not cost the others.
+                compositor_emit(mut c, client) { mut w => try bwl.proto.wayland.encode_wl_data_offer_offer(mut w, id, mime) }
+            }
         }
     }
     compositor_emit(mut c, client) { mut w => try bwl.proto.wayland.encode_wl_data_device_selection(mut w, device, offer) }
