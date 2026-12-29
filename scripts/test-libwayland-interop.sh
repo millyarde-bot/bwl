@@ -19,5 +19,11 @@ wayland-scanner client-header "$xml" "$work/xdg-shell.h"
 wayland-scanner private-code "$xml" "$work/xdg-shell.c"
 clang -std=c17 -Wall -Werror -I"$work" "$src/client.c" "$work/xdg-shell.c" \
     $(pkg-config --cflags --libs wayland-client) -o "$work/client"
+cp "$src/seats_server.blood.in" "$work/ws/interop.blood"
+(cd "$work/ws" && blood build --dev bwl.main -o "$work/seats_server")
+xml="$BWL_WAYLAND_PROTOCOLS_DIR/unstable/text-input/text-input-unstable-v3.xml"
+wayland-scanner client-header "$xml" "$work/text-input.h"
+wayland-scanner private-code "$xml" "$work/text-input.c"
+clang -std=c17 -Wall -Werror -I"$work" "$src/seats_client.c" "$work/xdg-shell.c" "$work/text-input.c"     $(pkg-config --cflags --libs wayland-client) -o "$work/seats_client"
 unset WAYLAND_SOCKET
 python3 -I -u "$src/matrix.py" "$work"

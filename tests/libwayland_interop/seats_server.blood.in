@@ -1,0 +1,88 @@
+namespace bwl
+
+priv fn seat_two() -> SeatConfig { SeatConfig { id: SeatId { raw: 2 }, name: "seat2" } }
+
+priv fn phase(mut c: Compositor, title: str, windows: Vec<SurfaceId>, client: ClientId)
+    needs { SocketIo } fails { CompositorError } {
+    if windows.len() != 3 { fail .InvalidInput { detail: "expected three mapped windows" } }
+    let point = Fixed { raw: 256 }
+    for i in 0..3 {
+        let id = SeatId { raw: i.to_u32() }
+        let surface = windows[i]
+        let key = 30 + id.raw
+        match title {
+            "phase:1" => {
+                let _ = c.inject_seat(id, surface, .Key { time_ms: 10, key, pressed: true })?
+                let mods = ModifierState { depressed: 1 << id.raw, latched: 0, locked: 0, group: 0 }
+                let _ = c.inject_seat(id, surface, .Modifiers { mods })?
+            }
+            "phase:2" | "phase:8" => { let _ = c.inject_seat(id, windows[2], .Focus)? }
+            "phase:3" => {
+                let _ = c.inject_seat(id, surface, .PointerButton { time_ms: 30, button: 272 + id.raw, pressed: true, sx: point, sy: point })?
+            }
+            "phase:4" => {
+                let image = c.seat_cursor_image(DEFAULT_WORLD, id, client)
+                let .Surface { hotspot_x, .. } = image else { fail .InvalidInput { detail: "lost seat cursor" } }
+                if hotspot_x != i.to_i32() { fail .InvalidInput { detail: "wrong seat cursor" } }
+            }
+            "phase:5" => {
+                if !c.inject_seat(id, windows[2], .Text { text: "text$i" })? { fail .InvalidInput { detail: "text not heard" } }
+            }
+            "phase:6" => () // MoveRequested and DragStarted are forbidden throughout.
+            "phase:7" => { if i == 2 { c.remove_seat(DEFAULT_WORLD, id)? } }
+            "phase:release" => {
+                if i < 2 {
+                    let _ = c.inject_seat(id, surface, .PointerButton { time_ms: 70, button: 272 + id.raw, pressed: false, sx: point, sy: point })?
+                    let _ = c.inject_seat(id, windows[2], .Key { time_ms: 71, key, pressed: false })?
+                    let _ = c.inject_seat(id, windows[2], .Key { time_ms: 72, key, pressed: true })?
+                }
+            }
+            _ => fail .InvalidInput { detail: title.clone() }
+        }
+    }
+    if title == "phase:3" {
+        for i in 0..3 {
+            let sx = Fixed { raw: (100 + i.to_i32()) * 256 }
+            let _ = c.inject_seat(SeatId { raw: i.to_u32() }, windows[i], .PointerMove { time_ms: 31, sx, sy: point })?
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, CompositorError } {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = Compositor.bind(std.os.args()[0], CompositorConfig { focus_policy: .SingleActive, desktop_protocols: true }, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        c.add_seat(DEFAULT_WORLD, SeatConfig { id: SeatId { raw: 1 }, name: "seat1" })?
+        c.add_seat(DEFAULT_WORLD, seat_two())?
+        let events: Vec<CompositorEvent> = []
+        let windows: Vec<SurfaceId> = []
+        let owner = ClientId { raw: 0 }
+        std.os.print("ready\n") ?? ()
+        loop (tick: u32 = 0) {
+            c.step(mut poller, .Some(16000000), tick, mut events)?
+            for event in c.take_desktop_events() {
+                if event is .MoveRequested { .. } | .DragStarted { .. } { fail .InvalidInput { detail: "foreign serial accepted" } }
+            }
+            for event in events {
+                match event {
+                    .WindowMapped { surface, client, .. } => {
+                        windows.push(surface)
+                        owner = client
+                    }
+                    .WindowTitleChanged { title, .. } => phase(mut c, title, windows, owner)?
+                    .ClientDisconnected { .. } => {
+                        windows.clear()
+                        if c.world_seats(DEFAULT_WORLD).len() == 2 { c.add_seat(DEFAULT_WORLD, seat_two())? }
+                    }
+                    _ => ()
+                }
+            }
+            continue(tick + 16)
+        }
+    }
+}

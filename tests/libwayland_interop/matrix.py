@@ -211,6 +211,20 @@ with subprocess.Popen([work / 'server', address], stdout=subprocess.PIPE) as ser
                 print(f'FAIL {i:02} {name}: {type(e).__name__}: {e}')
                 raise
             print(f'PASS {i:02} {name}')
-        print(f'{len(cases)}/{len(cases)} passed; server FD delta 0 after every case')
     finally:
         server.kill()
+
+address = str(work / 'seats-display')
+with subprocess.Popen([work / 'seats_server', address], stdout=subprocess.PIPE) as server:
+    try:
+        assert select.select([server.stdout], [], [], 5)[0] and server.stdout.readline() == b'ready\n'
+        fd_dir = f'/proc/{server.pid}/fd'
+        baseline = len(os.listdir(fd_dir))
+        for mode in ('exercise', 'reconnect'):
+            subprocess.run([work / 'seats_client', address, mode], check=True, timeout=5)
+            wait_fds(0)
+        print(f'PASS {len(cases)+1:02} stock: three seats on one display, phases 1-8 including reconnect')
+    finally:
+        server.kill()
+
+print(f'{len(cases)+1}/{len(cases)+1} passed; server FD delta 0 after every case')

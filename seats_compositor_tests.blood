@@ -1,0 +1,623 @@
+/// One real wire connection, scripted readiness and time. No sleeps or system poller.
+namespace bwl
+
+priv const LEFT_SEAT: SeatId = SeatId { raw: 41 }
+priv const RIGHT_SEAT: SeatId = SeatId { raw: 72 }
+priv const DESK_WORLD: WorldId = WorldId { raw: 4 }
+
+/// Drive a request batch through the server, including SCM_RIGHTS and object validation.
+priv fn seat_round(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, mut seen: Vec<CompositorEvent>)
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError } {
+    for conn in c.server.clients.values_view() {
+        std.sys.test_poll_ready(mut poller, conn.fd, std.sys.ReadySet.of(.Readable))?
+    }
+    peer_turn(mut c, mut poller, mut seen)?
+    assert peer_read(mut p)?
+}
+
+/// Extra seats use object blocks 40..49 and 50..59: seat, keyboard, pointer, data,
+/// text, primary selection, data control and cursor shape.
+priv fn seat_join(mut c: Compositor, mut poller: std.sys.Poller, world: WorldId, mut seen: Vec<CompositorEvent>) -> TestPeer
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, std.sys.Unix, ScmSys, DmabufBackend }
+    fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound, CompositorError } {
+    let .Some(i) = c.server.listeners.find_index({ l => l.world == world }) else { fail std.NotFound {} }
+    let p = peer_connect(c.server.listeners[i].path)?
+    errdefer peer_close(mut p)
+    std.sys.test_poll_ready(mut poller, c.server.listeners[i].fd, std.sys.ReadySet.of(.Readable))?
+    peer_turn(mut c, mut poller, mut seen)?
+    peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_display_get_registry(mut w, WL_DISPLAY_ID, PEER_REGISTRY) }?
+    seat_round(mut c, mut poller, mut p, mut seen)?
+    let core: Vec<(str, u32)> = [
+        ("wl_compositor", PEER_COMPOSITOR), ("wl_subcompositor", PEER_SUBCOMPOSITOR), ("wl_shm", PEER_SHM), ("xdg_wm_base", PEER_WM_BASE),
+        ("wl_seat", PEER_SEAT), ("wl_data_device_manager", PEER_DATA_MANAGER), ("wl_output", PEER_OUTPUT),
+        ("zwp_text_input_manager_v3", PEER_TEXT_MANAGER), ("wp_viewporter", 15), ("zwp_linux_dmabuf_v1", PEER_DMABUF),
+    ]
+    let globals = live_globals(p)?
+    for id in core {
+        // The first of several outputs.
+        if globals.find_index({ g => g.1 == id.0 }) is .Some(i) { bind_as(p, globals[i].0, id.0, globals[i].2, id.1)? }
+    }
+    peer_send(p) { mut w =>
+        try {
+            bwl.proto.wayland.encode_wl_seat_get_keyboard(mut w, PEER_SEAT, PEER_KEYBOARD)?
+            bwl.proto.wayland.encode_wl_seat_get_pointer(mut w, PEER_SEAT, PEER_POINTER)?
+            bwl.proto.wayland.encode_wl_data_device_manager_get_data_device(mut w, PEER_DATA_MANAGER, PEER_DATA_DEVICE, PEER_SEAT)?
+            bwl.proto.text_input_v3.encode_zwp_text_input_manager_v3_get_text_input(mut w, PEER_TEXT_MANAGER, PEER_TEXT_INPUT, PEER_SEAT)?
+        }
+    }?
+    seat_round(mut c, mut poller, mut p, mut seen)?
+    c.add_seat(world, SeatConfig { id: LEFT_SEAT, name: "left" })?
+    c.add_seat(world, SeatConfig { id: RIGHT_SEAT, name: "right" })?
+    seat_round(mut c, mut poller, mut p, mut seen)?
+    let base: u32 = 40
+    for g in live_globals(p)? {
+        if g.1 == "wl_seat" && g.0 != 5 {
+            bind_as(p, g.0, g.1, g.2, base)?
+            base += 10
+        } else if g.0 >= DESKTOP_GLOBAL_BASE && g.0 < EXTENSION_GLOBAL_BASE {
+            bind_as(p, g.0, g.1, g.2, 100 + g.0 - DESKTOP_GLOBAL_BASE)?
+        }
+    }
+    assert base == 60
+    peer_send(p) { mut w =>
+        try {
+            let ids: Vec<u32> = [40, 50]
+            for id in ids {
+                bwl.proto.wayland.encode_wl_seat_get_keyboard(mut w, id, id + 1)?
+                bwl.proto.wayland.encode_wl_seat_get_pointer(mut w, id, id + 2)?
+                bwl.proto.wayland.encode_wl_data_device_manager_get_data_device(mut w, PEER_DATA_MANAGER, id + 3, id)?
+                bwl.proto.text_input_v3.encode_zwp_text_input_manager_v3_get_text_input(mut w, PEER_TEXT_MANAGER, id + 4, id)?
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_manager_v1_get_device(mut w, D_PRIMARY, id + 5, id)?
+                bwl.proto.ext_data_control_v1.encode_ext_data_control_manager_v1_get_data_device(mut w, D_CONTROL, id + 6, id)?
+                bwl.proto.cursor_shape_v1.encode_wp_cursor_shape_manager_v1_get_pointer(mut w, D_CURSOR_SHAPE, id + 7, id + 2)?
+            }
+        }
+    }?
+    let win = peer_toplevel(p, 20, "seats")?
+    peer_buffer(p, c"bwl-seats", 30, 8, 8, 0xff10_2030)?
+    seat_round(mut c, mut poller, mut p, mut seen)?
+    assert peer_strings(p, 40, 1)? == ["left"]
+    assert peer_strings(p, 50, 1)? == ["right"]
+    peer_show(p, win.surface, win.xdg, 31)?
+    seat_round(mut c, mut poller, mut p, mut seen)?
+    p
+}
+
+test "seats: lifecycle, frozen World and late registry bind" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ms")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut p)
+        assert [s.id for s in c.world_seats(DESK_WORLD)] == [PRIMARY_SEAT, LEFT_SEAT, RIGHT_SEAT]
+        assert (try c.remove_seat(DESK_WORLD, PRIMARY_SEAT)) is .Err(.InvalidInput(_))
+        assert c.set_world_suspended(DESK_WORLD, true)
+        assert (try c.remove_seat(DESK_WORLD, LEFT_SEAT)) is .Err(.WorldFrozen(_))
+        assert (try c.add_seat(DESK_WORLD, SeatConfig { id: SeatId { raw: 9 }, name: "new" })) is .Err(.WorldFrozen(_))
+        assert c.set_world_suspended(DESK_WORLD, false)
+        let names = [g.0 for g in live_globals(p)? if g.1 == "wl_seat" && g.0 != 5]
+        c.remove_seat(DESK_WORLD, LEFT_SEAT)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_arg(p, PEER_REGISTRY, 1, 0)? == names[0]
+        assert [s.id for s in c.world_seats(DESK_WORLD)] == [PRIMARY_SEAT, RIGHT_SEAT]
+        bind_as(p, names[0], "wl_seat", 7, 80)?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_seat_get_pointer(mut w, 80, 81)?
+                bwl.proto.wayland.encode_wl_seat_get_keyboard(mut w, 40, 82)?
+                bwl.proto.wayland.encode_wl_pointer_release(mut w, 81)?
+                bwl.proto.wayland.encode_wl_keyboard_release(mut w, 82)?
+                bwl.proto.wayland.encode_wl_seat_release(mut w, 80)?
+                bwl.proto.wayland.encode_wl_display_sync(mut w, 1, 83)?
+            }
+        }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_count(p, 83, 0) == 1
+        assert !p.log.any({ e => e.obj == 81 || e.obj == 82 })
+    }
+}
+
+priv fn seat_press(mut c: Compositor, seat: SeatId, surface: SurfaceId) needs { SocketIo } fails { CompositorError } {
+    let x = Fixed.from_int(2)
+    assert c.inject_seat(seat, surface, .Focus)?
+    assert c.inject_seat(seat, surface, .PointerMove { time_ms: 1, sx: x, sy: x })?
+    assert c.inject_seat(seat, surface, .PointerButton { time_ms: 2, button: BUTTON, pressed: true, sx: x, sy: x })?
+}
+
+test "seats: three keyboards hold independent keys, modifiers, keymaps and repeat settings" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ms")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut p)
+        let surface = last_window(c)
+        c.set_seat_keymap(DESK_WORLD, LEFT_SEAT, .Some(TEST_KEYMAP))?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert_keymap(p, 41, TEST_KEYMAP)?
+        p.log.clear()
+        let other = "xkb_keymap { xkb_symbols { include \"pc+de\" }; };"
+        c.set_seat_repeat_info(DESK_WORLD, LEFT_SEAT, .Some(55), .None)?
+        c.set_seat_repeat_info(DESK_WORLD, RIGHT_SEAT, .None, .Some(350))?
+        c.set_world_repeat_info(DESK_WORLD, 33, 470)?
+        c.set_world_keymap(DESK_WORLD, other)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_count(p, 41, 0) == 0
+        assert peer_count(p, PEER_KEYBOARD, 0) == 1
+        assert_keymap(p, 51, other)?
+        assert peer_repeat(p, PEER_KEYBOARD)? == (33, 470)
+        assert peer_repeat(p, 41)? == (55, 470)
+        assert peer_repeat(p, 51)? == (33, 350)
+        let bindings: Vec<(SeatId, u32)> = [(PRIMARY_SEAT, PEER_KEYBOARD), (LEFT_SEAT, 41), (RIGHT_SEAT, 51)]
+        for b in bindings {
+            assert c.inject_seat(b.0, surface, .Key { time_ms: 5, key: b.1, pressed: true })?
+            assert c.inject_seat(b.0, surface, .Modifiers { mods: ModifierState { depressed: b.1, ..NO_MODIFIERS } })?
+        }
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        for b in bindings {
+            assert peer_count(p, b.1, 3) == 1
+            assert peer_arg(p, b.1, 3, 2)? == b.1
+            assert peer_arg(p, b.1, 4, 1)? == b.1
+            c.seat_leave_keyboard(DESK_WORLD, b.0)?
+            assert c.inject_seat(b.0, surface, .Focus)?
+        }
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        for b in bindings {
+            assert peer_arg(p, b.1, 1, 2)? == 4
+            assert peer_arg(p, b.1, 1, 3)? == b.1
+        }
+        peer_close(mut p)
+        for conn in c.server.clients.values_view() { std.sys.test_poll_ready(mut poller, conn.fd, std.sys.ReadySet.of(.Readable))? }
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.server.clients.len() == 0
+        for w in c.worlds {
+            for s in w.seats { assert !s.seat.key_states.any({ k => !k.pressed.is_empty() }) }
+        }
+    }
+}
+
+test "seats: foreign serial cannot change either cursor, claim selections, drag or grab xdg roles" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ms")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut p)
+        let surface = last_window(c)
+        seat_press(mut c, LEFT_SEAT, surface)?
+        seat_press(mut c, RIGHT_SEAT, surface)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        let a = peer_arg(p, 42, 3, 0)?
+        let b = peer_arg(p, 52, 3, 0)?
+        assert a != b
+        let client = ClientId { raw: 1 }
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 60)?
+                bwl.proto.wayland.encode_wl_pointer_set_cursor(mut w, 42, a, .Some(60), 3, 4)?
+                bwl.proto.cursor_shape_v1.encode_wp_cursor_shape_device_v1_set_shape(mut w, 57, b, 9)?
+                bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 70)?
+            }
+        }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        let image = c.seat_cursor_image(DESK_WORLD, LEFT_SEAT, client)
+        assert image is .Surface { hotspot_x, .. } && hotspot_x == 3
+        assert c.seat_cursor_image(DESK_WORLD, RIGHT_SEAT, client) is .Named { .. }
+        peer_popup(p, 70, 71, 21, 1, 1)?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_pointer_set_cursor(mut w, 42, b, .None, 0, 0)?
+                bwl.proto.cursor_shape_v1.encode_wp_cursor_shape_device_v1_set_shape(mut w, 47, b, 4)?
+                bwl.proto.wayland.encode_wl_data_device_manager_create_data_source(mut w, PEER_DATA_MANAGER, 61)?
+                bwl.proto.wayland.encode_wl_data_source_offer(mut w, 61, TEXT)?
+                bwl.proto.wayland.encode_wl_data_device_set_selection(mut w, 43, .Some(61), b)?
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_manager_v1_create_source(mut w, D_PRIMARY, 62)?
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_source_v1_offer(mut w, 62, TEXT)?
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_set_selection(mut w, 45, .Some(62), b)?
+                bwl.proto.wayland.encode_wl_data_device_manager_create_data_source(mut w, PEER_DATA_MANAGER, 63)?
+                bwl.proto.wayland.encode_wl_data_device_start_drag(mut w, 43, .Some(63), 20, .None, b)?
+                bwl.proto.xdg_shell.encode_xdg_toplevel_move(mut w, 22, 40, b)?
+                bwl.proto.xdg_shell.encode_xdg_toplevel_resize(mut w, 22, 40, b, 1)?
+                bwl.proto.xdg_shell.encode_xdg_toplevel_show_window_menu(mut w, 22, 40, b, 1, 2)?
+                bwl.proto.xdg_shell.encode_xdg_popup_grab(mut w, 73, 40, b)?
+            }
+        }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.seat_cursor_image(DESK_WORLD, LEFT_SEAT, client) == image
+        assert c.seat_clipboard_mimes(DESK_WORLD, LEFT_SEAT).is_empty()
+        assert c.seat_primary_mimes(DESK_WORLD, LEFT_SEAT).is_empty()
+        assert peer_count(p, 61, 2) == 1 && peer_count(p, 62, 1) == 1 && peer_count(p, 63, 2) == 1
+        assert !c.take_desktop_events().any({ e => e is .MoveRequested { .. } | .ResizeRequested { .. } | .WindowMenuRequested { .. } | .PopupGrabbed { .. } | .DragStarted { .. } })
+        peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_toplevel_move(mut w, 22, 40, a) }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.take_desktop_events().any({ e => e is .MoveRequested { seat, .. } && seat == LEFT_SEAT })
+    }
+}
+
+test "seats: data control, clipboard, primary and text input route independently" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ms")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut p)
+        let surface = last_window(c)
+        seat_press(mut c, LEFT_SEAT, surface)?
+        seat_press(mut c, RIGHT_SEAT, surface)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        let a = peer_arg(p, 42, 3, 0)?
+        let b = peer_arg(p, 52, 3, 0)?
+        p.log.clear()
+        let devices: Vec<(u32, u32, str)> = [(40, a, "text/left"), (50, b, "text/right")]
+        for d in devices {
+            let id = d.0
+            peer_send(p) { mut w =>
+                try {
+                    bwl.proto.text_input_v3.encode_zwp_text_input_v3_enable(mut w, id + 4)?
+                    bwl.proto.text_input_v3.encode_zwp_text_input_v3_commit(mut w, id + 4)?
+                    bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_manager_v1_create_source(mut w, D_PRIMARY, id + 8)?
+                    bwl.proto.primary_selection_v1.encode_zwp_primary_selection_source_v1_offer(mut w, id + 8, d.2)?
+                    bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_set_selection(mut w, id + 5, .Some(id + 8), d.1)?
+                }
+            }?
+        }
+        c.set_seat_clipboard(DESK_WORLD, LEFT_SEAT, "text/left", [1])
+        c.set_seat_clipboard(DESK_WORLD, RIGHT_SEAT, "text/right", [2])
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.inject_seat(LEFT_SEAT, surface, .Text { text: "one" })?
+        assert c.inject_seat(RIGHT_SEAT, surface, .Text { text: "two" })?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_strings(p, 44, 3)? == ["one"] && peer_strings(p, 54, 3)? == ["two"]
+        assert c.seat_primary_mimes(DESK_WORLD, LEFT_SEAT) == ["text/left"]
+        assert c.seat_primary_mimes(DESK_WORLD, RIGHT_SEAT) == ["text/right"]
+        for d in devices {
+            for opcode in [1u16, 3] {
+                let offer = peer_arg(p, d.0 + 6, opcode, 0)?
+                assert peer_strings(p, offer, 0)? == [d.2.clone()]
+            }
+            assert peer_strings(p, peer_arg(p, d.0 + 3, 5, 0)?, 0)? == [d.2.clone()]
+        }
+        assert c.get_seat_clipboard(DESK_WORLD, LEFT_SEAT, "text/right").is_none()
+        assert c.get_seat_clipboard(DESK_WORLD, RIGHT_SEAT, "text/left").is_none()
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_data_device_manager_create_data_source(mut w, PEER_DATA_MANAGER, 60)?
+                bwl.proto.wayland.encode_wl_data_source_offer(mut w, 60, TEXT)?
+                bwl.proto.wayland.encode_wl_data_device_set_selection(mut w, 43, .Some(60), a)?
+                bwl.proto.wayland.encode_wl_data_device_set_selection(mut w, 53, .Some(60), b)?
+            }
+        }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        for seat in [LEFT_SEAT, RIGHT_SEAT] { assert c.seat_clipboard_mimes(DESK_WORLD, seat) == [TEXT] }
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_data_source_destroy(mut w, 60) }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        for seat in [LEFT_SEAT, RIGHT_SEAT] { assert c.seat_clipboard_mimes(DESK_WORLD, seat).is_empty() }
+    }
+}
+
+test "seats: lock and confinement on one surface, independent motion, duplicate constraint rejected" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ms")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut p)
+        let surface = last_window(c)
+        seat_press(mut c, LEFT_SEAT, surface)?
+        seat_press(mut c, RIGHT_SEAT, surface)?
+        assert c.grabs.len() == 2
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.pointer_constraints_v1.encode_zwp_pointer_constraints_v1_lock_pointer(mut w, D_CONSTRAINTS, 60, 20, 42, .None, 2)?
+                bwl.proto.pointer_constraints_v1.encode_zwp_pointer_constraints_v1_confine_pointer(mut w, D_CONSTRAINTS, 61, 20, 52, .None, 2)?
+            }
+        }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_count(p, 60, 0) == 1 && peer_count(p, 61, 0) == 1
+        p.log.clear()
+        for seat in [LEFT_SEAT, RIGHT_SEAT] {
+            assert c.inject_seat(seat, surface, .PointerMove { time_ms: 4, sx: Fixed.from_int(4), sy: Fixed.from_int(4) })?
+        }
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_count(p, 42, 2) == 0 && peer_count(p, 52, 2) == 1
+        peer_send(p) { mut w => try bwl.proto.pointer_constraints_v1.encode_zwp_pointer_constraints_v1_lock_pointer(mut w, D_CONSTRAINTS, 62, 20, 52, .None, 2) }?
+        for conn in c.server.clients.values_view() { std.sys.test_poll_ready(mut poller, conn.fd, std.sys.ReadySet.of(.Readable))? }
+        peer_turn(mut c, mut poller, mut seen)?
+        assert_ended(mut p, D_CONSTRAINTS, bwl.proto.pointer_constraints_v1.ZWP_POINTER_CONSTRAINTS_V1_ERROR_ALREADY_CONSTRAINED)?
+    }
+}
+
+test "seats: shortcut inhibitors, idle activity and virtual keys are per seat" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ms")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut p)
+        let surface = last_window(c)
+        seat_press(mut c, LEFT_SEAT, surface)?
+        seat_press(mut c, RIGHT_SEAT, surface)?
+        let ids: Vec<u32> = [40, 50]
+        for id in ids {
+            peer_send(p) { mut w =>
+                try {
+                    bwl.proto.keyboard_shortcuts_inhibit_v1.encode_zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(mut w, D_SHORTCUTS, id + 8, 20, id)?
+                    bwl.proto.ext_idle_notify_v1.encode_ext_idle_notifier_v1_get_input_idle_notification(mut w, D_IDLE, id + 9, 100, id)?
+                    bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(mut w, D_KEYBOARDS, id, id + 30)?
+                }
+            }?
+            peer_keymap(p, id + 30, "xkb_keymap { }")?
+            seat_round(mut c, mut poller, mut p, mut seen)?
+        }
+        assert peer_count(p, 48, 0) == 1 && peer_count(p, 58, 0) == 1
+        peer_turn_at(mut c, mut poller, PEER_NOW_MS + 101)?
+        assert peer_read(mut p)?
+        assert peer_count(p, 49, 0) == 1 && peer_count(p, 59, 0) == 1
+        assert c.inject_seat(LEFT_SEAT, surface, .Key { time_ms: 5, key: 10, pressed: true })?
+        peer_turn_at(mut c, mut poller, PEER_NOW_MS + 102)?
+        assert peer_read(mut p)?
+        assert peer_count(p, 49, 1) == 1 && peer_count(p, 59, 1) == 0
+        p.log.clear()
+        for id in ids {
+            peer_send(p) { mut w => try bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_key(mut w, id + 30, 7, id, 1) }?
+        }
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        for id in ids {
+            assert peer_count(p, id + 1, 3) == 1 && peer_arg(p, id + 1, 3, 2)? == id
+        }
+        peer_send(p) { mut w => try bwl.proto.keyboard_shortcuts_inhibit_v1.encode_zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(mut w, D_SHORTCUTS, 63, 20, 40) }?
+        for conn in c.server.clients.values_view() { std.sys.test_poll_ready(mut poller, conn.fd, std.sys.ReadySet.of(.Readable))? }
+        peer_turn(mut c, mut poller, mut seen)?
+        assert_ended(mut p, D_SHORTCUTS, bwl.proto.keyboard_shortcuts_inhibit_v1.ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_ERROR_ALREADY_INHIBITED)?
+    }
+}
+
+test "seats: spoofed map enters primary only and rehome retires extra bindings" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ms")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, HUMAN, mut seen)?
+        defer peer_close(mut p)
+        let surface = last_window(c)
+        assert peer_count(p, PEER_KEYBOARD, 1) == 1
+        assert peer_count(p, 41, 1) == 0 && peer_count(p, 51, 1) == 0
+        assert c.inject_seat(LEFT_SEAT, surface, .Key { time_ms: 2, key: 31, pressed: true })?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_count(p, 41, 3) == 1 && peer_count(p, 51, 3) == 0 && peer_count(p, PEER_KEYBOARD, 3) == 0
+        c.add_seat(DESK_WORLD, SeatConfig { id: LEFT_SEAT, name: "replacement" })?
+        c.rehome_client(ClientId { raw: 1 }, DESK_WORLD)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        let seats = [g.0 for g in live_globals(p)? if g.1 == "wl_seat"]
+        assert seats.len() == 2 && seats.contains(5)
+        assert peer_count(p, 41, 2) == 1 && peer_count(p, 46, 2) == 1 && peer_count(p, 56, 2) == 1
+        for name in seats { if name != 5 { bind_as(p, name, "wl_seat", 7, 80)? } }
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_seat_get_keyboard(mut w, 80, 81) }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        p.log.clear()
+        for seat in [PRIMARY_SEAT, LEFT_SEAT] { assert c.inject_seat(seat, surface, .Key { time_ms: 4, key: 32, pressed: true })? }
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_count(p, PEER_KEYBOARD, 3) == 1 && peer_count(p, 81, 3) == 1
+        assert peer_count(p, 41, 3) == 0 && peer_arg(p, 81, 1, 2)? == 0
+    }
+}
+
+test "seats: thaw republishes each selection and session lock drops every focus and grab" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ms")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut p)
+        let surface = last_window(c)
+        let seats = [PRIMARY_SEAT, LEFT_SEAT, RIGHT_SEAT]
+        for seat in seats { seat_press(mut c, seat, surface)? }
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        p.log.clear()
+        assert c.set_world_suspended(DESK_WORLD, true)
+        for seat in seats { c.set_seat_clipboard(DESK_WORLD, seat, "text/${seat.raw}", [1]) }
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        let bindings: Vec<(u32, u32, u32, SeatId)> = [(11, 12, 13, PRIMARY_SEAT), (41, 42, 43, LEFT_SEAT), (51, 52, 53, RIGHT_SEAT)]
+        for b in bindings { assert peer_count(p, b.2, 5) == 0 }
+        assert c.set_world_suspended(DESK_WORLD, false)
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        for b in bindings { assert peer_strings(p, peer_arg(p, b.2, 5, 0)?, 0)? == ["text/${b.3.raw}"] }
+        peer_send(p) { mut w => try bwl.proto.ext_session_lock_v1.encode_ext_session_lock_manager_v1_lock(mut w, D_LOCKS, 60) }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.confirm_session_lock(DESK_WORLD)
+        assert c.grabs.len() == 0
+        for b in bindings { assert peer_count(p, b.0, 2) == 1 && peer_count(p, b.1, 1) == 1 }
+        peer_send(p) { mut w => try bwl.proto.ext_session_lock_v1.encode_ext_session_lock_v1_unlock_and_destroy(mut w, 60) }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.session_lock(DESK_WORLD) is .Unlocked
+        for seat in seats { seat_press(mut c, seat, surface)? }
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        for b in bindings { assert peer_count(p, b.0, 1) == 1 && peer_count(p, b.1, 0) == 1 }
+    }
+}
+
+test "seats: two live drags, removing one sends leave and cancellation only to its seat" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ms")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut p)
+        let surface = last_window(c)
+        for seat in [LEFT_SEAT, RIGHT_SEAT] { seat_press(mut c, seat, surface)? }
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        let devices: Vec<u32> = [40, 50]
+        for id in devices {
+            let serial = peer_arg(p, id + 2, 3, 0)?
+            peer_send(p) { mut w =>
+                try {
+                    bwl.proto.wayland.encode_wl_data_device_manager_create_data_source(mut w, PEER_DATA_MANAGER, id + 8)?
+                    bwl.proto.wayland.encode_wl_data_source_offer(mut w, id + 8, TEXT)?
+                    bwl.proto.wayland.encode_wl_data_device_start_drag(mut w, id + 3, .Some(id + 8), 20, .None, serial)?
+                }
+            }?
+        }
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.desktop.drags.len() == 2
+        for seat in [LEFT_SEAT, RIGHT_SEAT] {
+            assert c.inject_seat(seat, surface, .PointerMove { time_ms: 3, sx: Fixed.from_int(2), sy: Fixed.from_int(2) })?
+        }
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_count(p, 43, 1) == 1 && peer_count(p, 53, 1) == 1
+        p.log.clear()
+        c.remove_seat(DESK_WORLD, LEFT_SEAT)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.take_desktop_events().contains(.DragEnded { seat: LEFT_SEAT, world: DESK_WORLD, dropped: false })
+        assert peer_sequence(p, [43, 48, 53, 58, PEER_REGISTRY]) == [(43, 2), (48, 2), (PEER_REGISTRY, 1)]
+        assert c.desktop.drags.len() == 1
+        c.cancel_seat_drag(DESK_WORLD, RIGHT_SEAT)
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_count(p, 58, 2) == 1
+    }
+}
+
+// A drag takes over a pointer grab and clears pointer focus, so the drag case above
+// and this held-button case exercise the two possible retirement paths separately.
+test "seats: ordered retirement under load, inert objects and reuse of a seat ID" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ms")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut p)
+        let surface = last_window(c)
+        for seat in [LEFT_SEAT, RIGHT_SEAT] {
+            seat_press(mut c, seat, surface)?
+            assert c.inject_seat(seat, surface, .Key { time_ms: 3, key: 31, pressed: true })?
+        }
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        let serial = peer_arg(p, 42, 3, 0)?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(mut w, D_KEYBOARDS, 40, 60)?
+                bwl.proto.pointer_gestures_v1.encode_zwp_pointer_gestures_v1_get_swipe_gesture(mut w, D_GESTURES, 61, 42)?
+                bwl.proto.pointer_constraints_v1.encode_zwp_pointer_constraints_v1_lock_pointer(mut w, D_CONSTRAINTS, 62, 20, 42, .None, 2)?
+                bwl.proto.keyboard_shortcuts_inhibit_v1.encode_zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(mut w, D_SHORTCUTS, 63, 20, 40)?
+                bwl.proto.wayland.encode_wl_data_device_manager_create_data_source(mut w, PEER_DATA_MANAGER, 64)?
+                bwl.proto.wayland.encode_wl_data_source_offer(mut w, 64, TEXT)?
+                bwl.proto.wayland.encode_wl_data_device_set_selection(mut w, 43, .Some(64), serial)?
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_manager_v1_create_source(mut w, D_PRIMARY, 65)?
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_source_v1_offer(mut w, 65, TEXT)?
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_set_selection(mut w, 45, .Some(65), serial)?
+            }
+        }?
+        peer_keymap(p, 60, "xkb_keymap { }")?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        peer_send(p) { mut w => try bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_key(mut w, 60, 4, 33, 1) }?
+        assert c.inject_seat(LEFT_SEAT, surface, .Gesture { time_ms: 5, gesture: .SwipeBegin { fingers: 3 } })?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_arg(p, 41, 3, 2)? == 33
+        assert peer_count(p, 61, 0) == 1 && peer_count(p, 62, 0) == 1 && peer_count(p, 63, 0) == 1
+        p.log.clear()
+        c.remove_seat(DESK_WORLD, LEFT_SEAT)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_arg(p, 41, 3, 2)? == 33 && peer_arg(p, 41, 3, 3)? == 0
+        assert peer_arg(p, 61, 2, 2)? == 1
+        let order: Vec<(u32, u16)> = [
+            (41, 3), (61, 2), (62, 1), (63, 1), (41, 2), (44, 1), (42, 1), (42, 5), (64, 2), (65, 1), (46, 2), (PEER_REGISTRY, 1),
+        ]
+        assert peer_sequence(p, [41, 42, 44, 46, 51, 52, 54, 56, 61, 62, 63, 64, 65, PEER_REGISTRY]) == order
+        assert c.grabs.len() == 1
+        c.add_seat(DESK_WORLD, SeatConfig { id: LEFT_SEAT, name: "fresh" })?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        let name = peer_arg(p, PEER_REGISTRY, 0, 0)?
+        bind_as(p, name, "wl_seat", 7, 80)?
+        p.log.clear()
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_seat_get_keyboard(mut w, 80, 81)?
+                bwl.proto.wayland.encode_wl_pointer_set_cursor(mut w, 42, serial, .None, 0, 0)?
+                bwl.proto.cursor_shape_v1.encode_wp_cursor_shape_device_v1_set_shape(mut w, 47, serial, 9)?
+                bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_key(mut w, 60, 6, 32, 1)?
+                bwl.proto.text_input_v3.encode_zwp_text_input_v3_enable(mut w, 44)?
+                bwl.proto.text_input_v3.encode_zwp_text_input_v3_commit(mut w, 44)?
+                bwl.proto.wayland.encode_wl_data_device_set_selection(mut w, 43, .None, serial)?
+                bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_destroy(mut w, 60)?
+                bwl.proto.wayland.encode_wl_pointer_release(mut w, 42)?
+                bwl.proto.wayland.encode_wl_seat_release(mut w, 40)?
+            }
+        }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.inject_seat(LEFT_SEAT, surface, .Focus)?
+        assert c.inject_seat(RIGHT_SEAT, surface, .Key { time_ms: 7, key: 31, pressed: false })?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_arg(p, 81, 1, 2)? == 0 && peer_arg(p, 51, 3, 3)? == 0
+        assert peer_sequence(p, [41, 42, 43, 44, 45, 46, 47, 60, 61, 62, 63]).is_empty()
+    }
+}
