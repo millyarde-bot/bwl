@@ -1,0 +1,652 @@
+/// T07. Real client sockets and deterministic Poll.Test readiness.
+namespace bwl
+
+priv fn wire_spec(root: SurfaceId) -> InputGrantSpec {
+    InputGrantSpec { root, seat: LEFT_SEAT, world: DESK_WORLD,
+        classes: InputClasses { keys: true, motion: true, buttons: true, scroll: true },
+        r#region: .Some(Rect { x: 1, y: 1, width: 7, height: 7 }) }
+}
+
+priv fn wire_grant(mut c: Compositor, spec: InputGrantSpec) -> InputGrantId fails { CompositorError, std.NotFound } {
+    let .Granted { id, .. } = c.grant_input(spec)? else { fail std.NotFound {} }
+    id
+}
+
+priv fn wire_key(pressed: bool) -> SeatInput { .Key { time_ms: 2, key: 30, pressed } }
+priv fn wire_button(pressed: bool, x: i32) -> SeatInput {
+    .PointerButton { time_ms: 3, button: BUTTON, pressed, sx: Fixed.from_int(x), sy: Fixed.from_int(2) }
+}
+priv fn wire_move(x: i32) -> SeatInput { .PointerMove { time_ms: 4, sx: Fixed.from_int(x), sy: Fixed.from_int(2) } }
+
+priv fn wire_end(seen: Vec<CompositorEvent>, id: InputGrantId, why: InputGrantEnd) {
+    assert seen.count({ e => e is .InputGrantEnded { id: ended, .. } && ended == id }) == 1
+    assert seen.any({ e => e is .InputGrantEnded { id: ended, reason, .. } && ended == id && reason == why })
+}
+
+test "grant wire: 8, target retirement and client, seat or world loss" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        for mode in 0..7 {
+            let dir = short_dir_open("ig")?
+            defer short_dir_close(move dir)
+            let poller = std.sys.Poll.open()?
+            defer { std.sys.Poll.close(mut poller) ?? () }
+            let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+            defer Compositor.close(move c, mut poller)
+            let seen: Vec<CompositorEvent> = []
+            let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+            defer peer_close(mut p)
+            let root = last_window(c)
+            p.log.clear()
+            let id = wire_grant(mut c, wire_spec(root))?
+            assert c.inject_granted(id, wire_key(true))? == .Delivered
+            assert c.inject_granted(id, wire_button(true, 3))? == .Delivered
+            seat_round(mut c, mut poller, mut p, mut seen)?
+            p.log.clear()
+            let reason: InputGrantEnd = match mode {
+                0 => { peer_attach(p, 20, .None)?; peer_commit(p, 20)?; .TargetGone }
+                1 => {
+                    peer_send(p) { mut w => try {
+                        bwl.proto.xdg_shell.encode_xdg_toplevel_destroy(mut w, 22)?
+                        bwl.proto.xdg_shell.encode_xdg_surface_destroy(mut w, 21)?
+                        bwl.proto.wayland.encode_wl_surface_destroy(mut w, 20)?
+                    } }?
+                    .TargetGone
+                }
+                2 => {
+                    peer_send(p) { mut w => try {
+                        bwl.proto.xdg_shell.encode_xdg_toplevel_destroy(mut w, 22)?
+                        bwl.proto.xdg_shell.encode_xdg_surface_destroy(mut w, 21)?
+                    } }?
+                    .TargetGone
+                }
+                3 => { peer_close(mut p); .ClientGone }
+                4 => { c.rehome_client(ClientId { raw: 1 }, HUMAN)?; .ClientRehomed }
+                5 => { c.remove_seat(DESK_WORLD, LEFT_SEAT)?; .SeatRemoved }
+                _ => { c.remove_world(mut poller, DESK_WORLD); .WorldRemoved }
+            }
+            for conn in c.server.clients.values_view() { std.sys.test_poll_ready(mut poller, conn.fd, std.sys.ReadySet.of(.Readable))? }
+            peer_turn(mut c, mut poller, mut seen)?
+            assert c.inject_granted(id, wire_key(true))? == .NoGrant
+            assert !c.revoke_input_grant(id)
+            peer_turn(mut c, mut poller, mut seen)?
+            wire_end(seen, id, reason)
+        }
+    }
+}
+
+test "grant wire: 15, only owner input resumes idle notification" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ig")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut p)
+        let root = last_window(c)
+        p.log.clear()
+        peer_send(p) { mut w => try bwl.proto.ext_idle_notify_v1.encode_ext_idle_notifier_v1_get_idle_notification(mut w, D_IDLE, 60, 5, 40) }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert idle_due_ms(c) == .Some(5)
+        peer_turn_at(mut c, mut poller, PEER_NOW_MS + 6)?
+        assert peer_read(mut p)?
+        assert peer_count(p, 60, 0) == 1
+        let id = wire_grant(mut c, wire_spec(root))?
+        assert c.inject_granted(id, wire_key(true))? == .Delivered
+        assert c.inject_granted(id, wire_button(true, 3))? == .Delivered
+        assert c.revoke_input_grant(id)
+        peer_turn_at(mut c, mut poller, PEER_NOW_MS + 6)?
+        assert peer_read(mut p)?
+        assert peer_count(p, 60, 1) == 0
+        assert c.inject_seat(LEFT_SEAT, root, wire_move(2))?
+        peer_turn_at(mut c, mut poller, PEER_NOW_MS + 6)?
+        assert peer_read(mut p)?
+        assert peer_count(p, 60, 1) == 1
+    }
+}
+
+test "grant wire: 1 and 2, no replay after focus loss and no refocus on revoke" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        for world in [DESK_WORLD, HUMAN] {
+            let dir = short_dir_open("ig")?
+            defer short_dir_close(move dir)
+            let poller = std.sys.Poll.open()?
+            defer { std.sys.Poll.close(mut poller) ?? () }
+            let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+            defer Compositor.close(move c, mut poller)
+            let seen: Vec<CompositorEvent> = []
+            let p = seat_join(mut c, mut poller, world, mut seen)?
+            defer peer_close(mut p)
+            let root = last_window(c)
+            p.log.clear()
+            let q = seat_join(mut c, mut poller, world, mut seen)?
+            defer peer_close(mut q)
+            let other = last_window(c)
+            let win = peer_toplevel(p, 60, "other")?
+            seat_round(mut c, mut poller, mut p, mut seen)?
+            peer_show(p, win.surface, win.xdg, 31)?
+            seat_round(mut c, mut poller, mut p, mut seen)?
+            let target = if world == HUMAN { last_window(c) } else { other }
+            let id = wire_grant(mut c, InputGrantSpec { world, ..wire_spec(root) })?
+            assert c.inject_granted(id, wire_key(true))? == .Delivered
+            assert c.inject_granted(id, .Modifiers { mods: ModifierState { depressed: 8, ..NO_MODIFIERS } })? == .Delivered
+            seat_round(mut c, mut poller, mut p, mut seen)?
+            assert peer_read(mut q)?
+            p.log.clear()
+            q.log.clear()
+            assert c.inject_seat(LEFT_SEAT, target, .Focus)?
+            seat_round(mut c, mut poller, mut p, mut seen)?
+            assert peer_read(mut q)?
+            assert peer_count(p, 41, 3) == 1 && peer_arg(p, 41, 3, 3)? == 0
+            let .Some(up) = p.log.find_index({ e => e.obj == 41 && e.opcode == 3 }) else { fail std.NotFound {} }
+            let .Some(left) = p.log.find_index({ e => e.obj == 41 && e.opcode == 2 }) else { fail std.NotFound {} }
+            assert up < left
+            if world == HUMAN {
+                assert peer_arg(p, 41, 1, 1)? == 60 && peer_arg(p, 41, 1, 2)? == 0
+                assert peer_arg(p, 41, 4, 1)? == 0
+            } else {
+                assert peer_arg(q, 41, 1, 1)? == 20 && peer_arg(q, 41, 1, 2)? == 0
+                assert peer_arg(q, 41, 4, 1)? == 0
+            }
+            p.log.clear()
+            q.log.clear()
+            assert c.inject_granted(id, wire_key(false))? == .NotHeld
+            assert c.revoke_input_grant(id)
+            seat_round(mut c, mut poller, mut p, mut seen)?
+            assert peer_read(mut q)?
+            assert !p.log.any({ e => e.obj == 41 }) && !q.log.any({ e => e.obj == 41 })
+        }
+    }
+}
+
+test "grant wire: 3 and 17, release never warps and serial authority survives" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ig")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut p)
+        let root = last_window(c)
+        p.log.clear()
+        let id = wire_grant(mut c, wire_spec(root))?
+        assert c.inject_granted(id, wire_button(true, 3))? == .Delivered
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        let serial = peer_arg(p, 42, 3, 0)?
+        p.log.clear()
+        assert c.inject_granted(id, wire_button(false, -99))? == .Delivered
+        assert c.revoke_input_grant(id)
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_count(p, 42, 3) == 1 && peer_arg(p, 42, 3, 3)? == 0
+        assert peer_count(p, 42, 2) == 0 && peer_count(p, 42, 0) == 0
+        assert serial_owner(c.worlds[3].serials.ledger, 1, serial) == .Some(c.worlds[3].seats[1].seat_tag)
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_data_device_start_drag(mut w, 43, .None, 20, .None, serial) }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.desktop.drags.is_empty()
+    }
+}
+
+test "grant wire: 4 to 7, committed scale and viewport, root-local child and no fallback" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ig")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut p)
+        let root = last_window(c)
+        p.log.clear()
+        let id = wire_grant(mut c, wire_spec(root))?
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_surface_set_buffer_scale(mut w, 20, 2) }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.inject_granted(id, wire_move(6))? == .Delivered
+        peer_commit(p, 20)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        p.log.clear()
+        assert c.inject_granted(id, wire_move(6))? == .Miss
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert p.log.is_empty()
+        peer_send(p) { mut w => try bwl.proto.viewporter.encode_wp_viewporter_get_viewport(mut w, 15, 60, 20) }?
+        peer_destination(p, 60, 2, 2)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.inject_granted(id, wire_move(3))? == .Delivered
+        peer_commit(p, 20)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.inject_granted(id, wire_move(3))? == .Miss
+        peer_subsurface(p, 70, 20, 5, 1)?
+        peer_attach(p, 70, .Some(31))?
+        peer_commit(p, 70)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.inject_granted(id, wire_move(6))? == .Miss
+        peer_commit(p, 20)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.inject_granted(id, wire_move(6))? == .Delivered
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_arg(p, 42, 0, 1)? == 70 && peer_arg(p, 42, 0, 2)? == 256
+        assert c.inject_granted(id, wire_move(8))? == .OutOfRegion
+        let sub = id_of(c, 1, 70)
+        assert (try c.grant_input(wire_spec(sub))) is .Err(.InvalidInput(_))
+        let child = peer_toplevel(p, 80, "dialog")?
+        peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_toplevel_set_parent(mut w, 82, .Some(22)) }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        peer_show(p, child.surface, child.xdg, 31)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        let dialog = last_window(c)
+        assert dialog != root
+        assert (try c.grant_input(wire_spec(dialog))) is .Err(.InvalidInput(_))
+    }
+}
+
+test "grant wire: 9, drag consumes grab and cancels exactly once" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ig")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut p)
+        let root = last_window(c)
+        p.log.clear()
+        let id = wire_grant(mut c, wire_spec(root))?
+        assert c.inject_granted(id, wire_button(true, 3))? == .Delivered
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        let serial = peer_arg(p, 42, 3, 0)?
+        p.log.clear()
+        peer_send(p) { mut w => try {
+            bwl.proto.wayland.encode_wl_data_device_manager_create_data_source(mut w, PEER_DATA_MANAGER, 63)?
+            bwl.proto.wayland.encode_wl_data_source_offer(mut w, 63, TEXT)?
+            bwl.proto.wayland.encode_wl_data_device_start_drag(mut w, 43, .Some(63), 20, .None, serial)?
+        } }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.desktop.drags.len() == 1
+        let .Some(snapshot) = c.input_grant(id) else { fail std.NotFound {} }
+        assert snapshot.held_buttons.is_empty()
+        assert c.inject_granted(id, wire_move(2))? == .Busy
+        assert c.revoke_input_grant(id)
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert c.desktop.drags.is_empty() && peer_count(p, 63, 2) == 1
+        assert peer_count(p, 42, 3) <= 1
+    }
+}
+
+test "grant wire: 10 and 11, freeze and session lock release before focus loss" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        for lock in [false, true] {
+            let dir = short_dir_open("ig")?
+            defer short_dir_close(move dir)
+            let poller = std.sys.Poll.open()?
+            defer { std.sys.Poll.close(mut poller) ?? () }
+            let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+            defer Compositor.close(move c, mut poller)
+            let seen: Vec<CompositorEvent> = []
+            let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+            defer peer_close(mut p)
+            let root = last_window(c)
+            p.log.clear()
+            let id = wire_grant(mut c, wire_spec(root))?
+            assert c.inject_granted(id, wire_key(true))? == .Delivered
+            assert c.inject_granted(id, wire_button(true, 3))? == .Delivered
+            seat_round(mut c, mut poller, mut p, mut seen)?
+            p.log.clear()
+            if lock {
+                peer_send(p) { mut w => try bwl.proto.ext_session_lock_v1.encode_ext_session_lock_manager_v1_lock(mut w, D_LOCKS, 60) }?
+                seat_round(mut c, mut poller, mut p, mut seen)?
+                assert c.confirm_session_lock(DESK_WORLD)
+                assert (try c.inject_granted(id, wire_key(true))) is .Err(_)
+            } else {
+                assert c.set_world_suspended(DESK_WORLD, true)
+                assert (try c.inject_granted(id, wire_key(true))) is .Err(.WorldFrozen(_))
+                assert c.set_world_suspended(DESK_WORLD, false)
+            }
+            assert c.revoke_input_grant(id)
+            seat_round(mut c, mut poller, mut p, mut seen)?
+            assert peer_count(p, 41, 3) == 1 && peer_arg(p, 41, 3, 3)? == 0
+            assert peer_count(p, 42, 3) == 1 && peer_arg(p, 42, 3, 3)? == 0
+            assert peer_count(p, 42, 1) == 1 && peer_count(p, 42, 2) == 0
+        }
+    }
+}
+
+test "grant wire: 12 and 13, vblank and poll share exact deadline and one end" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ig")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut p)
+        let root = last_window(c)
+        p.log.clear()
+        let spec = InputGrantSpec { ttl_ms: .Some(10), ..wire_spec(root) }
+        let id = wire_grant(mut c, spec)?
+        assert c.inject_granted(id, wire_key(true))? == .Delivered
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        c.notify_vblank(DESK_WORLD, PEER_NOW_MS + 6)
+        c.step(mut poller, .None, PEER_NOW_MS + 9, mut seen)?
+        assert c.input_grant(id).is_some()
+        assert std.sys.test_poll_last_timeout(poller) == .Some(1000000)
+        c.step(mut poller, .None, PEER_NOW_MS + 10, mut seen)?
+        assert c.input_grant(id).is_none() && !c.revoke_input_grant(id)
+        assert c.inject_granted(id, wire_key(false))? == .NoGrant
+        wire_end(seen, id, .Expired)
+        assert peer_read(mut p)?
+        assert peer_count(p, 41, 3) == 2 && peer_arg(p, 41, 3, 3)? == 0
+    }
+}
+
+test "grant wire: 16, grant replaces utterance focus and blocks keymap commit" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ig")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut p)
+        let root = last_window(c)
+        p.log.clear()
+        let win = peer_toplevel(p, 60, "utterance")?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        peer_show(p, win.surface, win.xdg, 31)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        let other = last_window(c)
+        assert c.lease_enter(other)? == .Entered
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        p.log.clear()
+        let id = wire_grant(mut c, InputGrantSpec { seat: PRIMARY_SEAT, ..wire_spec(root) })?
+        assert c.inject_granted(id, wire_key(true))? == .Delivered
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_arg(p, PEER_KEYBOARD, 2, 1)? == 60
+        assert peer_arg(p, PEER_KEYBOARD, 1, 1)? == 20
+        assert !c.lease_commit_keymap(root, "a")?
+    }
+}
+
+/// Client belief is rebuilt only from wl_keyboard and wl_pointer events, never
+/// from the grant or seat. The seeded trace uses one key and one button.
+@derive(Copy)
+priv struct GrantBelief {
+    keyboard: u32 = 0
+    pointer: bool = false
+    key: bool = false
+    button: bool = false
+    mods: u32 = 0
+}
+
+priv fn wire_word(e: PeerEvent, index: u64) -> u32 fails { WireError } {
+    let r = WireReader.begin(e.frame, 0, 0)?
+    let word: u32 = 0
+    for _ in 0..=index { word = r.read_u32(e.frame)? }
+    word
+}
+
+priv fn wire_observe(mut b: GrantBelief, c: Compositor, p: TestPeer, owner_focus: bool) fails { WireError } {
+    for e in p.log {
+        assert e.obj != PEER_KEYBOARD && e.obj != PEER_POINTER && e.obj != 51 && e.obj != 52
+        if e.obj != 41 && e.obj != 42 { continue }
+        if e.obj == 41 || e.opcode == 0 || e.opcode == 1 || e.opcode == 3 {
+            let serial = wire_word(e, 0)?
+            assert serial_owner(c.worlds[3].serials.ledger, 1, serial) == .Some(c.worlds[3].seats[1].seat_tag)
+        }
+        if e.obj == 41 {
+            match e.opcode {
+                1 => {
+                    b.keyboard = wire_word(e, 1)?
+                    assert b.keyboard == (if owner_focus { 60 } else { 20 })
+                    assert wire_word(e, 2)? == 0
+                }
+                2 => {
+                    assert !b.key && b.mods == 0 && b.keyboard == wire_word(e, 1)?
+                    b.keyboard = 0
+                }
+                3 => {
+                    assert b.keyboard == 20 && wire_word(e, 2)? == 30
+                    let down = wire_word(e, 3)? == 1
+                    assert down != b.key
+                    b.key = down
+                }
+                4 => {
+                    b.mods = wire_word(e, 1)?
+                    assert b.keyboard == 20 || b.mods == 0
+                }
+                _ => assert false
+            }
+        } else {
+            if e.opcode == 0 || e.opcode == 2 {
+                let offset: u64 = if e.opcode == 0 { 2 } else { 1 }
+                if e.opcode == 0 { assert wire_word(e, 1)? == 20; b.pointer = true }
+                let x = wire_word(e, offset)?
+                assert b.pointer && x >= 256 && x < 2048 && wire_word(e, offset + 1)? == 512
+            }
+            if e.opcode == 1 { assert !b.button && wire_word(e, 1)? == 20; b.pointer = false }
+            if e.opcode == 3 {
+                assert b.pointer && wire_word(e, 2)? == BUTTON
+                let down = wire_word(e, 3)? == 1
+                assert down != b.button
+                b.button = down
+            }
+            if e.opcode == 4 { assert b.pointer }
+        }
+    }
+}
+
+test "grant wire: seeded model I1 to I10, held state, refusals, replay and deadlines" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ig")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut p)
+        let root = last_window(c)
+        let win = peer_toplevel(p, 60, "outside")?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        peer_show(p, win.surface, win.xdg, 31)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        let other = last_window(c)
+        let q = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut q)
+        assert peer_read(mut p)?
+        q.log.clear()
+        let b = GrantBelief {}
+        let now = PEER_NOW_MS
+        let ids: Vec<InputGrantId> = []
+        let ends: Vec<CompositorEvent> = []
+        for seed in [17u64, 977, 65003, 1031] {
+            let rng = seed
+            for epoch in 0..8 {
+                let spec = InputGrantSpec { ttl_ms: .Some(24), ..wire_spec(root) }
+                let id = wire_grant(mut c, spec)?
+                assert !ids.contains(id)
+                ids.push(id)
+                let deadline = c.desktop.clock_ms + 24
+                for tick in 1..=24u32 {
+                    p.log.clear()
+                    rng = (rng * 48271) % 2147483647
+                    let op = rng % 13
+                    let serial = c.worlds[3].serials.last_serial
+                    let silent = false
+                    let revoke = epoch % 2 == 0 && tick == 16
+                    if revoke {
+                        assert c.revoke_input_grant(id)
+                    } else if op == 0 {
+                        assert c.set_world_suspended(DESK_WORLD, true)
+                        assert c.set_world_suspended(DESK_WORLD, false)
+                    } else if op == 1 {
+                        assert c.inject_seat(LEFT_SEAT, other, .Focus)?
+                    } else if op == 2 {
+                        let conflict = InputGrantOutcome.Conflict { with: id }
+                        assert c.grant_input(spec)? == conflict
+                        assert c.grant_input(InputGrantSpec { seat: RIGHT_SEAT, ..spec })? == conflict
+                        silent = true
+                    } else {
+                        let input: SeatInput = match op {
+                            3 => wire_key(true)
+                            4 => wire_key(false)
+                            5 => wire_button(true, 5)
+                            6 => wire_button(false, -1)
+                            7 => wire_move(8)
+                            8 => .Focus
+                            9 => .Modifiers { mods: ModifierState { depressed: 8, ..NO_MODIFIERS } }
+                            10 => .PointerScroll { time_ms: 4, sx: Fixed.from_int(3), sy: Fixed.from_int(2), dx: Fixed.from_int(0), dy: Fixed.from_int(1) }
+                            _ => wire_move(2)
+                        }
+                        let expected: GrantedInput = match op {
+                            4 => if b.key { .Delivered } else { .NotHeld }
+                            5 => if b.button { .NotHeld } else { .Delivered }
+                            6 => if b.button { .Delivered } else { .NotHeld }
+                            7 => .OutOfRegion
+                            8 => .ClassDenied
+                            _ => .Delivered
+                        }
+                        assert c.inject_granted(id, input)? == expected
+                        silent = expected != .Delivered
+                    }
+                    if silent { assert c.worlds[3].serials.last_serial == serial }
+                    now += 1
+                    c.step(mut poller, .None, now, mut seen)?
+                    for e in seen { ends.push(e.clone()) }
+                    if !revoke && tick < 24 {
+                        let .Some(wait) = std.sys.test_poll_last_timeout(poller) else { fail std.NotFound {} }
+                        assert wait <= (deadline - c.desktop.clock_ms) * 1000000
+                    }
+                    c.step(mut poller, .Some(0), now, mut seen)?
+                    for e in seen { ends.push(e.clone()) }
+                    assert peer_read(mut p)? && peer_read(mut q)?
+                    assert !q.log.any({ e => e.obj == 41 || e.obj == 42 })
+                    if silent && tick < 24 { assert p.log.is_empty() }
+                    wire_observe(mut b, c, p, op == 1 && !revoke)?
+                    if revoke || tick == 24 {
+                        assert !b.key && !b.button && b.mods == 0
+                        assert c.input_grant(id).is_none() && !c.revoke_input_grant(id)
+                        assert c.inject_granted(id, wire_key(true))? == .NoGrant
+                        wire_end(ends, id, if revoke { .Revoked } else { .Expired })
+                        break
+                    }
+                    let .Some(s) = c.input_grant(id) else { fail std.NotFound {} }
+                    assert s.deadline_ms == .Some(deadline) && deadline > c.desktop.clock_ms
+                    assert s.held_keys.contains(30) == b.key && s.held_buttons.contains(BUTTON) == b.button
+                    assert s.held_keys.len() <= 1 && s.held_buttons.len() <= 1
+                    if b.button {
+                        let .Some(g) = c.grabs.get_view((LEFT_SEAT.raw, root.raw)) else { fail std.NotFound {} }
+                        assert g.pressed_buttons.contains(BUTTON) && g.grant == .Some(id)
+                    }
+                    if b.key { assert c.worlds[3].seats[1].seat.key_states.any({ k => k.pressed.any({ key => key.code == 30 && key.grant == .Some(id) }) }) }
+                }
+            }
+        }
+        assert ends.count({ e => e is .InputGrantEnded { .. } }) == ids.len()
+    }
+}
+
+/// Compare every byte, masking only serials, not event time, coordinates or order.
+priv fn seat_trace(p: TestPeer, obj: u32) -> Vec<u8> {
+    let trace: Vec<u8> = []
+    for e in p.log {
+        if e.obj != obj { continue }
+        let serial = e.opcode == 0 || e.opcode == 1 || e.opcode == 3
+        for i in 0..e.frame.len() {
+            trace.push(if serial && i >= 8 && i < 12 { 0 } else { e.frame[i] })
+        }
+    }
+    trace
+}
+
+test "grant wire: 14, disjoint grants commute and leave owner seat unchanged modulo serials" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let baseline: Vec<Vec<u8>> = []
+        for mode in 0..3 {
+            let dir = short_dir_open("ig")?
+            defer short_dir_close(move dir)
+            let poller = std.sys.Poll.open()?
+            defer { std.sys.Poll.close(mut poller) ?? () }
+            let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+            defer Compositor.close(move c, mut poller)
+            let seen: Vec<CompositorEvent> = []
+            let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+            defer peer_close(mut p)
+            let root = last_window(c)
+            p.log.clear()
+            assert c.inject_seat(PRIMARY_SEAT, root, wire_button(true, 3))?
+            if mode != 0 {
+                let a = InputGrantSpec { classes: InputClasses { buttons: true },
+                    r#region: .Some(Rect { x: 0, y: 0, width: 4, height: 8 }), ..wire_spec(root) }
+                let b = InputGrantSpec { seat: RIGHT_SEAT, r#region: .Some(Rect { x: 4, y: 0, width: 4, height: 8 }), ..a }
+                let first = wire_grant(mut c, if mode == 1 { a } else { b })?
+                let second = wire_grant(mut c, if mode == 1 { b } else { a })?
+                assert first.raw < second.raw
+                assert c.grant_input(wire_spec(root))? == .Conflict { with: first }
+                assert c.inject_granted(first, wire_button(true, if mode == 1 { 2 } else { 6 }))? == .Delivered
+                assert c.inject_granted(second, wire_button(true, if mode == 1 { 6 } else { 2 }))? == .Delivered
+                assert c.revoke_input_grant(first)
+                let .Some(s) = c.input_grant(second) else { fail std.NotFound {} }
+                assert s.held_buttons == [BUTTON]
+                assert c.revoke_input_grant(second)
+            }
+            let .Some(grab) = c.grabs.get_view((PRIMARY_SEAT.raw, root.raw)) else { fail std.NotFound {} }
+            assert grab.pressed_buttons == [BUTTON] && c.grabs.len() == 1
+            assert c.inject_seat(PRIMARY_SEAT, root, wire_button(false, 3))?
+            seat_round(mut c, mut poller, mut p, mut seen)?
+            assert peer_count(p, PEER_POINTER, 3) == 2
+            if mode == 0 { baseline.push(seat_trace(p, PEER_POINTER)) }
+            else {
+                assert seat_trace(p, PEER_POINTER) == baseline[0]
+                assert peer_count(p, 42, 3) == 2 && peer_count(p, 52, 3) == 2
+                if mode == 1 { baseline.push(seat_trace(p, 42)); baseline.push(seat_trace(p, 52)) }
+                else { assert seat_trace(p, 42) == baseline[1] && seat_trace(p, 52) == baseline[2] }
+            }
+        }
+    }
+}

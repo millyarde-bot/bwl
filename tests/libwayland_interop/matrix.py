@@ -224,7 +224,10 @@ with subprocess.Popen([work / 'seats_server', address], stdout=subprocess.PIPE) 
             subprocess.run([work / 'seats_client', address, mode], check=True, timeout=5)
             wait_fds(0)
         print(f'PASS {len(cases)+1:02} stock: three seats on one display, phases 1-8 including reconnect')
+        subprocess.run([work / 'seats_client', address, 'grants'], check=True, timeout=5)
+        wait_fds(0)
+        print(f'PASS {len(cases)+2:02} stock: disjoint grants on one surface, silent refusal and independent releases')
     finally:
         server.kill()
 
-print(f'{len(cases)+1}/{len(cases)+1} passed; server FD delta 0 after every case')
+print(f'{len(cases)+2}/{len(cases)+2} passed; server FD delta 0 after every case')

@@ -48,6 +48,46 @@ priv fn phase(mut c: Compositor, title: str, windows: Vec<SurfaceId>, client: Cl
     }
 }
 
+priv fn grant_phase(mut c: Compositor, title: str, root: SurfaceId, mut ids: Vec<InputGrantId>)
+    needs { SocketIo } fails { CompositorError } {
+    match title {
+        "grant:hold" => {
+            for i in 0..2 {
+                let left = i.to_i32() * 16
+                let spec = InputGrantSpec {
+                    world: DEFAULT_WORLD, seat: SeatId { raw: i.to_u32() }, root,
+                    classes: InputClasses { motion: true, buttons: true },
+                    r#region: .Some(Rect { x: left, y: 0, width: 16, height: 32 })
+                }
+                let .Granted { id, .. } = c.grant_input(spec)? else { fail .InvalidInput { detail: "disjoint grants conflict" } }
+                ids.push(id)
+                let sx = Fixed { raw: (left + 3) * 256 }
+                let sy = Fixed { raw: 5 * 256 }
+                let button = 272 + i.to_u32()
+                if c.inject_granted(id, .PointerMove { time_ms: 10, sx, sy })? != .Delivered { fail .InvalidInput { detail: "motion" } }
+                if c.inject_granted(id, .PointerButton { time_ms: 11, button, pressed: true, sx, sy })? != .Delivered { fail .InvalidInput { detail: "press" } }
+            }
+            // Move both implicit grabs before testing the boundary and revoking.
+            for i in 0..2 {
+                let sx = Fixed { raw: (i.to_i32() * 16 + 9) * 256 }
+                let sy = Fixed { raw: 13 * 256 }
+                if c.inject_granted(ids[i], .PointerMove { time_ms: 12, sx, sy })? != .Delivered { fail .InvalidInput { detail: "held motion" } }
+            }
+        }
+        "grant:outside" => {
+            let sx = Fixed { raw: 16 * 256 }
+            let sy = Fixed { raw: 7 * 256 }
+            if c.inject_granted(ids[0], .PointerMove { time_ms: 13, sx, sy })? != .OutOfRegion { fail .InvalidInput { detail: "outside motion" } }
+            if c.inject_granted(ids[0], .PointerButton { time_ms: 14, button: 274, pressed: true, sx, sy })? != .OutOfRegion { fail .InvalidInput { detail: "outside press" } }
+        }
+        "grant:a" | "grant:b" => {
+            let id = if title == "grant:a" { ids[0] } else { ids[1] }
+            if !c.revoke_input_grant(id) || c.revoke_input_grant(id) { fail .InvalidInput { detail: "expected exactly one revoke" } }
+        }
+        _ => fail .InvalidInput { detail: title.clone() }
+    }
+}
+
 pub fn main() fails { std.sys.IoError, CompositorError } {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
@@ -61,6 +101,7 @@ pub fn main() fails { std.sys.IoError, CompositorError } {
         c.add_seat(DEFAULT_WORLD, seat_two())?
         let events: Vec<CompositorEvent> = []
         let windows: Vec<SurfaceId> = []
+        let ids: Vec<InputGrantId> = []
         let owner = ClientId { raw: 0 }
         std.os.print("ready\n") ?? ()
         loop (tick: u32 = 0) {
@@ -74,9 +115,13 @@ pub fn main() fails { std.sys.IoError, CompositorError } {
                         windows.push(surface)
                         owner = client
                     }
-                    .WindowTitleChanged { title, .. } => phase(mut c, title, windows, owner)?
+                    .WindowTitleChanged { title, .. } => {
+                        if windows.len() == 1 { grant_phase(mut c, title, windows[0], mut ids)? }
+                        else { phase(mut c, title, windows, owner)? }
+                    }
                     .ClientDisconnected { .. } => {
                         windows.clear()
+                        ids.clear()
                         if c.world_seats(DEFAULT_WORLD).len() == 2 { c.add_seat(DEFAULT_WORLD, seat_two())? }
                     }
                     _ => ()

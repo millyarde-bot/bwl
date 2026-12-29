@@ -261,24 +261,78 @@ static void configure(void *ctx, struct xdg_surface *surface, uint32_t serial) {
     *(int *)ctx = 1;
 }
 static const struct xdg_surface_listener xdg_events = {configure};
-static void setup(void) {
+// At wl_pointer v3 there are no frame events. Match every event per pointer;
+// button has no coordinates, so a warp would require an extra motion or enter.
+static int step[2];
+static void grant_enter(void *ctx, struct wl_pointer *p, uint32_t serial, struct wl_surface *w, wl_fixed_t x, wl_fixed_t y) {
+    struct seat *s = ctx;
+    assert(p == s->pointer && w == windows[0] && phase == 1 && step[s->index] == 0);
+    assert(x == wl_fixed_from_int(3 + 16 * s->index) && y == wl_fixed_from_int(5));
+    step[s->index]++;
+}
+static void grant_motion(void *ctx, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
+    struct seat *s = ctx;
+    int n = step[s->index];
+    assert(p == s->pointer && phase == 1 && (n == 1 || n == 3));
+    assert(t == (n == 1 ? 10 : 12));
+    assert(x == wl_fixed_from_int(16 * s->index + (n == 1 ? 3 : 9)));
+    assert(y == wl_fixed_from_int(n == 1 ? 5 : 13));
+    step[s->index]++;
+}
+static void grant_button(void *ctx, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t code, uint32_t state) {
+    struct seat *s = ctx;
+    assert(p == s->pointer && code == 272 + s->index);
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        assert(phase == 1 && t == 11 && step[s->index] == 2);
+    } else {
+        assert(state == WL_POINTER_BUTTON_STATE_RELEASED && phase == 3 + s->index && step[s->index] == 4);
+    }
+    step[s->index]++;
+}
+static void grant_leave(void *ctx, struct wl_pointer *p, uint32_t serial, struct wl_surface *w) {
+    struct seat *s = ctx;
+    assert(p == s->pointer && w == windows[0] && phase == 3 + s->index && step[s->index] == 5);
+    step[s->index]++;
+}
+static void grant_axis(void *ctx, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t value) {
+    assert(0 && "unexpected pointer axis");
+}
+static const struct wl_pointer_listener grant_events = {grant_enter, grant_leave, grant_motion, grant_button, grant_axis};
+
+static void exercise_grants(void) {
+    assert(seats[0]->seat != seats[1]->seat && seats[0]->pointer != seats[1]->pointer);
+    advance(1, "grant:hold");
+    assert(step[0] == 4 && step[1] == 4);
+    advance(2, "grant:outside");
+    assert(step[0] == 4 && step[1] == 4);
+    advance(3, "grant:a");
+    assert(step[0] == 6 && step[1] == 4);
+    advance(4, "grant:b");
+    assert(step[0] == 6 && step[1] == 6);
+}
+
+static void setup(int grants) {
     registry = wl_display_get_registry(display);
     wl_registry_add_listener(registry, &registry_events, NULL);
     sync_display();
     sync_display();
     assert(count == 3 && compositor && wm && shm && data && ime);
     static int configured[3];
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < (grants ? 2 : 3); i++) {
         struct seat *s = seats[i];
         assert(s && (s->caps & WL_SEAT_CAPABILITY_KEYBOARD) && (s->caps & WL_SEAT_CAPABILITY_POINTER));
         s->pointer = wl_seat_get_pointer(s->seat);
-        wl_pointer_add_listener(s->pointer, &pointer_events, s);
+        wl_pointer_add_listener(s->pointer, grants ? &grant_events : &pointer_events, s);
+        if (grants) continue;
         s->keyboard = wl_seat_get_keyboard(s->seat);
         wl_keyboard_add_listener(s->keyboard, &keyboard_events, s);
         s->device = wl_data_device_manager_get_data_device(data, s->seat);
         wl_data_device_add_listener(s->device, &device_events, s);
         s->input = zwp_text_input_manager_v3_get_text_input(ime, s->seat);
         zwp_text_input_v3_add_listener(s->input, &text_events, s);
+    }
+    int window_count = grants ? 1 : 3;
+    for (int i = 0; i < window_count; i++) {
         windows[i] = wl_compositor_create_surface(compositor);
         struct xdg_surface *xdg = xdg_wm_base_get_xdg_surface(wm, windows[i]);
         xdg_surface_add_listener(xdg, &xdg_events, &configured[i]);
@@ -288,11 +342,11 @@ static void setup(void) {
     sync_display();
     int fd = memfd_create("seats", MFD_CLOEXEC);
     assert(fd >= 0);
-    int rc = ftruncate(fd, 3 * 4096);
+    int rc = ftruncate(fd, window_count * 4096);
     assert(!rc);
-    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, 3 * 4096);
+    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, window_count * 4096);
     close(fd);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < window_count; i++) {
         assert(configured[i]);
         struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, i * 4096, 32, 32, 128, WL_SHM_FORMAT_XRGB8888);
         wl_surface_attach(windows[i], buf, 0, 0);
@@ -351,8 +405,10 @@ int main(int argc, char **argv) {
     assert(argc == 3);
     display = wl_display_connect(argv[1]);
     assert(display);
-    setup();
-    if (!strcmp(argv[2], "reconnect")) {
+    int grants = !strcmp(argv[2], "grants");
+    setup(grants);
+    if (grants) exercise_grants();
+    else if (!strcmp(argv[2], "reconnect")) {
         advance(8, "phase:8");
         for (int i = 0; i < 3; i++) assert(seats[i]->enters == 1 && seats[i]->mods == 0);
     } else exercise();
