@@ -956,6 +956,15 @@ pub fn Compositor.cursor_image(c: Compositor, client: ClientId) -> CursorImageSt
     c.cursors.lookup(client.raw) ?? .Named { shape: .Default }
 }
 
+/// The pointer's focused client, or none outside a client surface. In a spoofed World
+/// with several simultaneous foci, report the most recently entered one.
+pub fn Compositor.pointer_client(c: Compositor, world: WorldId) -> Option<ClientId> {
+    let .Some(at) = compositor_world_at(c, world) else { return .None }
+    let focus = c.worlds[at].seat.pointer_focus.view_of()
+    if focus.is_empty() { return .None }
+    .Some(ClientId { raw: focus[focus.len() - 1].client_id })
+}
+
 // Keyboard: shortcut inhibitors, idle timers and virtual keyboards.
 
 priv fn Compositor.settle_shortcuts(mut c: Compositor, at: u64) needs { SocketIo } {

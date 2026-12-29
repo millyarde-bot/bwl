@@ -4203,7 +4203,7 @@ priv struct DesktopState {
     objects: Map<u64, SurfaceObjects>
     /// By `SurfaceId`. Only toplevels with a tag or a description are here.
     toplevel_tags: Map<u64, ToplevelTags>
-    /// The registry names of the outputs the owner put windows on, by `SurfaceId`. The others are on the first.
+    /// Output registry names for explicitly placed windows and cursor surfaces, keyed by SurfaceId.
     window_outputs: Map<u64, u32>
     /// A number for each window with content, by `SurfaceId`, and another each time it gets some.
     mappings: Map<u64, u64>
@@ -4378,6 +4378,26 @@ pub fn Compositor.leave_keyboard(mut c: Compositor, world: WorldId) needs { Sock
     c.worlds[at].seat.clear_keyboard_focus(mut actions)
     compositor_send_actions(mut c, actions)
     compositor_settle(mut c, at)
+}
+
+/// Place the current client-drawn cursor even before its first buffer arrives. Use the same
+/// output membership and scale history as other surfaces, including for late protocol binds.
+/// The scale must match the World output descriptor; update it first on a scale change.
+pub fn Compositor.sync_cursor_output(mut c: Compositor, client: ClientId, output_id: u32, scale_x120: u32)
+    needs { SocketIo } fails { CompositorError } {
+    let .Surface { surface_id, .. } = c.cursor_image(client) else { return }
+    let .Some(rec) = c.recs.lookup(surface_id.raw) else { return }
+    let .Some(at) = compositor_home(c, client) else { return }
+    let .Some(i) = c.worlds[at].outputs.find_index({ o => o.desc.id == output_id && !o.desc.capture_only }) else {
+        fail .InvalidInput { detail: "no output $output_id for cursors" }
+    }
+    if c.worlds[at].outputs[i].desc.scale_x120 != scale_x120 {
+        fail .InvalidInput { detail: "cursor scale differs from output $output_id" }
+    }
+    let name = c.worlds[at].outputs[i].name
+    if rec.output == name && c.desktop.window_outputs.lookup(surface_id.raw) == .Some(name) { return }
+    c.desktop.window_outputs.insert(surface_id.raw, name)
+    let _ = c.place_surface(rec)
 }
 
 /// Says that the pointer of `world` is over no surface.

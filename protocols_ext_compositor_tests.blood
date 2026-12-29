@@ -1614,6 +1614,61 @@ test "desktop: a drag crosses to another client, settles on an action, drops, an
 }
 
 @timeout(ms: 60000)
+test "desktop: pointer focus and client cursor output, integer and fractional scale are synchronized once" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("dc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        c.apply_output_change(AGENT_A, .Added(OutputDescriptor { scale_x120: 240, ..screen(2, "a-2") }))?
+        let seen: Vec<CompositorEvent> = []
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        let outputs = live_outputs(p)?
+        assert outputs.len() == 2
+        bind_as(p, outputs[1], "wl_output", 4, 42)?
+        map_window(mut c, mut poller, mut p, mut seen)?
+        let client = ClientId { raw: 1 }
+        assert c.pointer_client(AGENT_A).is_none()
+        c.inject_pointer_move(last_window(c), 1, Fixed.from_int(1), Fixed.from_int(1))?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && c.pointer_client(AGENT_A) == .Some(client) && c.pointer_client(HUMAN).is_none()
+        let serial = peer_arg(p, PEER_POINTER, bwl.proto.wayland.WL_POINTER_EVT_ENTER, 0)?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 40)?
+                bwl.proto.wayland.encode_wl_pointer_set_cursor(mut w, PEER_POINTER, serial, .Some(40), 1, 1)?
+                bwl.proto.fractional_scale_v1.encode_wp_fractional_scale_manager_v1_get_fractional_scale(mut w, D_FRACTIONAL, 41, 40)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        c.sync_cursor_output(client, 2, 240)?
+        c.sync_cursor_output(client, 2, 240)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        let enter = bwl.proto.wayland.WL_SURFACE_EVT_ENTER
+        let integer = bwl.proto.wayland.WL_SURFACE_EVT_PREFERRED_BUFFER_SCALE
+        let fraction = bwl.proto.fractional_scale_v1.WP_FRACTIONAL_SCALE_V1_EVT_PREFERRED_SCALE
+        assert peer_count(p, 40, enter) == 1 && peer_arg(p, 40, enter, 0)? == 42
+        assert peer_count(p, 40, integer) == 1 && peer_arg(p, 40, integer, 0)? == 2
+        // Initial 120 at bind, then 240 on the second output.
+        assert peer_count(p, 41, fraction) == 2 && peer_arg(p, 41, fraction, 0)? == 240
+        c.sync_cursor_output(client, 1, 120)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && peer_arg(p, 40, bwl.proto.wayland.WL_SURFACE_EVT_LEAVE, 0)? == 42
+        assert peer_count(p, 40, enter) == 2 && peer_arg(p, 40, enter, 0)? == PEER_OUTPUT
+        assert peer_count(p, 40, integer) == 2 && peer_arg(p, 40, integer, 0)? == 1
+        assert peer_count(p, 41, fraction) == 3 && peer_arg(p, 41, fraction, 0)? == 120
+        c.leave_pointer(AGENT_A)?
+        assert c.pointer_client(AGENT_A).is_none()
+    }
+}
+
 test "desktop: the cursor is the image the client under the pointer names, by surface or shape" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
