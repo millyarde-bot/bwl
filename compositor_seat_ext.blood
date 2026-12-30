@@ -1618,29 +1618,30 @@ priv fn compositor_send_selection(mut c: Compositor, to: ObjectRef, kind: OfferK
     if names.wlr && kind == .ControlPrimary && compositor_object_version(c, to.client, to.obj) < 2 { return }
     if !mimes.is_empty() {
         let interface = if primary { bwl.proto.primary_selection_v1.ZWP_PRIMARY_SELECTION_OFFER_V1_INTERFACE } else { names.offer.clone() }
-        let made = try c.server.alloc_object(to.client, ObjectEntry { interface: move interface, version: compositor_object_version(c, to.client, to.obj), tag })
-        let .Ok(id) = made else { return }
-        offer = .Some(id)
-        compositor_emit(mut c, to.client) { mut w =>
-            try {
-                if primary {
-                    bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_data_offer(mut w, to.obj, id)?
-                } else if names.wlr {
-                    bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_device_v1_data_offer(mut w, to.obj, id)?
-                } else {
-                    bwl.proto.ext_data_control_v1.encode_ext_data_control_device_v1_data_offer(mut w, to.obj, id)?
-                }
-            }
-        }
-        for mime in mimes {
+        // On ID exhaustion fall through and emit selection(null) rather than leave a stale offer selected.
+        if (try c.server.alloc_object(to.client, ObjectEntry { interface: move interface, version: compositor_object_version(c, to.client, to.obj), tag })) is .Ok(id) {
+            offer = .Some(id)
             compositor_emit(mut c, to.client) { mut w =>
                 try {
                     if primary {
-                        bwl.proto.primary_selection_v1.encode_zwp_primary_selection_offer_v1_offer(mut w, id, mime)?
+                        bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_v1_data_offer(mut w, to.obj, id)?
                     } else if names.wlr {
-                        bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_offer_v1_offer(mut w, id, mime)?
+                        bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_device_v1_data_offer(mut w, to.obj, id)?
                     } else {
-                        bwl.proto.ext_data_control_v1.encode_ext_data_control_offer_v1_offer(mut w, id, mime)?
+                        bwl.proto.ext_data_control_v1.encode_ext_data_control_device_v1_data_offer(mut w, to.obj, id)?
+                    }
+                }
+            }
+            for mime in mimes {
+                compositor_emit(mut c, to.client) { mut w =>
+                    try {
+                        if primary {
+                            bwl.proto.primary_selection_v1.encode_zwp_primary_selection_offer_v1_offer(mut w, id, mime)?
+                        } else if names.wlr {
+                            bwl.proto.wlr_data_control_v1.encode_zwlr_data_control_offer_v1_offer(mut w, id, mime)?
+                        } else {
+                            bwl.proto.ext_data_control_v1.encode_ext_data_control_offer_v1_offer(mut w, id, mime)?
+                        }
                     }
                 }
             }

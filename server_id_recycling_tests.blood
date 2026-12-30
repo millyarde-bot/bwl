@@ -43,7 +43,7 @@ priv fn ProxyOracle.observe(mut o: ProxyOracle, p: TestPeer) fails { WireError }
             }
         } else if e.opcode == 0 {
             kind = match e.obj {
-                PEER_DATA_DEVICE | 61 => .Some(.Offer)
+                PEER_DATA_DEVICE | 40 | 41 | 61 => .Some(.Offer)
                 60 | 129 => .Some(.Head)
                 D_WORKSPACES => .Some(.Group)
                 D_TASKBAR => .Some(.Task)
@@ -252,9 +252,10 @@ test "server IDs: v2 retirement, exhaustion and duplicate retired head" {
             p.log.clear()
         }
         assert oracle.issued == 16 && c.desktop.output_managers[0].heads[0].obj == 0
+        let current_serial = c.worlds[0].heads_serial
         peer_send(p) { mut w =>
             try {
-                bwl.proto.wlr_output_management_v1.encode_zwlr_output_manager_v1_create_configuration(mut w, 60, 210, serial)?
+                bwl.proto.wlr_output_management_v1.encode_zwlr_output_manager_v1_create_configuration(mut w, 60, 210, current_serial)?
                 bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_enable_head(mut w, 210, 211, first)?
                 bwl.proto.wlr_output_management_v1.encode_zwlr_output_configuration_v1_apply(mut w, 210)?
             }
@@ -446,5 +447,113 @@ test "server IDs: replacing an attached destroyed dmabuf never releases its succ
         assert peer_read(mut p)?
         oracle.observe(p)?
         assert peer_count(p, SERVER_ID_MIN, 0) == 1
+    }
+}
+
+test "server IDs: primary and data-control exhaustion sends null selection and recovers" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ri")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_world(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        let m = join_world(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut m)
+        let oracle = ProxyOracle { live: Map.new() }
+        map_window(mut c, mut poller, mut p, mut seen)?
+        c.focus_surface(last_window(c))?
+        bind_as(p, DESKTOP_GLOBAL_BASE + 9, "zwp_primary_selection_device_manager_v1", 1, D_PRIMARY)?
+        bind_as(p, DESKTOP_GLOBAL_BASE + 10, "ext_data_control_manager_v1", 1, D_CONTROL)?
+        bind_as(m, DESKTOP_GLOBAL_BASE + 10, "ext_data_control_manager_v1", 1, D_CONTROL)?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_device_manager_v1_get_device(mut w, D_PRIMARY, 40, PEER_SEAT)?
+                bwl.proto.ext_data_control_v1.encode_ext_data_control_manager_v1_get_data_device(mut w, D_CONTROL, 41, PEER_SEAT)?
+            }
+        }?
+        peer_send(m) { mut w =>
+            try bwl.proto.ext_data_control_v1.encode_ext_data_control_manager_v1_get_data_device(mut w, D_CONTROL, 41, PEER_SEAT)
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        let _ = peer_read(mut p)?
+        p.log.clear()
+        let _ = peer_read(mut m)?
+        m.log.clear()
+        c.server.clients.with_value_mut(0) { mut conn => conn.objects.server_capacity = 2 }
+
+        let (prim_sel, ctrl_prim) = (
+            bwl.proto.primary_selection_v1.ZWP_PRIMARY_SELECTION_DEVICE_V1_EVT_SELECTION,
+            bwl.proto.ext_data_control_v1.EXT_DATA_CONTROL_DEVICE_V1_EVT_PRIMARY_SELECTION,
+        )
+        let (prim_offer_evt, ctrl_offer_evt) = (
+            bwl.proto.primary_selection_v1.ZWP_PRIMARY_SELECTION_OFFER_V1_EVT_OFFER,
+            bwl.proto.ext_data_control_v1.EXT_DATA_CONTROL_OFFER_V1_EVT_OFFER,
+        )
+        // Step 1: fills both server ID slots on p (primary + data-control).
+        peer_send(m) { mut w =>
+            try {
+                bwl.proto.ext_data_control_v1.encode_ext_data_control_manager_v1_create_data_source(mut w, D_CONTROL, 50)?
+                bwl.proto.ext_data_control_v1.encode_ext_data_control_source_v1_offer(mut w, 50, "text/one")?
+                bwl.proto.ext_data_control_v1.encode_ext_data_control_device_v1_set_primary_selection(mut w, 41, .Some(50))?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        oracle.observe(p)?
+        let first_prim = peer_arg(p, 40, prim_sel, 0)?
+        let first_ctrl = peer_arg(p, 41, ctrl_prim, 0)?
+        assert first_prim >= SERVER_ID_MIN && first_ctrl >= SERVER_ID_MIN && first_prim != first_ctrl
+        assert peer_strings(p, first_prim, prim_offer_evt)? == ["text/one"]
+        assert peer_strings(p, first_ctrl, ctrl_offer_evt)? == ["text/one"]
+        p.log.clear()
+
+        // Step 2: exhausted — both devices must emit selection(null) with zero new data_offer events.
+        peer_send(m) { mut w =>
+            try {
+                bwl.proto.ext_data_control_v1.encode_ext_data_control_manager_v1_create_data_source(mut w, D_CONTROL, 51)?
+                bwl.proto.ext_data_control_v1.encode_ext_data_control_source_v1_offer(mut w, 51, "text/two")?
+                bwl.proto.ext_data_control_v1.encode_ext_data_control_device_v1_set_primary_selection(mut w, 41, .Some(51))?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        oracle.observe(p)?
+        assert peer_count(p, 40, 0) == 0 && peer_count(p, 41, 0) == 0
+        assert peer_arg(p, 40, prim_sel, 0)? == 0 && peer_arg(p, 41, ctrl_prim, 0)? == 0
+        p.log.clear()
+
+        // Step 3: destroy both old offers, set a third primary selection -> clean ID reuse & MIME delivery.
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.primary_selection_v1.encode_zwp_primary_selection_offer_v1_destroy(mut w, first_prim)?
+                bwl.proto.ext_data_control_v1.encode_ext_data_control_offer_v1_destroy(mut w, first_ctrl)?
+            }
+        }?
+        oracle.destroy(first_prim)
+        oracle.destroy(first_ctrl)
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_send(m) { mut w =>
+            try {
+                bwl.proto.ext_data_control_v1.encode_ext_data_control_manager_v1_create_data_source(mut w, D_CONTROL, 52)?
+                bwl.proto.ext_data_control_v1.encode_ext_data_control_source_v1_offer(mut w, 52, "text/three")?
+                bwl.proto.ext_data_control_v1.encode_ext_data_control_device_v1_set_primary_selection(mut w, 41, .Some(52))?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        oracle.observe(p)?
+        let next_prim = peer_arg(p, 40, prim_sel, 0)?
+        let next_ctrl = peer_arg(p, 41, ctrl_prim, 0)?
+        assert next_prim >= SERVER_ID_MIN && next_ctrl >= SERVER_ID_MIN && next_prim != next_ctrl
+        assert peer_strings(p, next_prim, prim_offer_evt)? == ["text/three"]
+        assert peer_strings(p, next_ctrl, ctrl_offer_evt)? == ["text/three"]
+        assert oracle.issued == 2
     }
 }

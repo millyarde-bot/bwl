@@ -42,7 +42,8 @@ static void announce(void *data, struct wl_data_device *device, struct wl_data_o
     }
     pending = offer;
     mimes = 0;
-    assert(!wl_data_offer_add_listener(offer, &offer_listener, NULL));
+    int rc = wl_data_offer_add_listener(offer, &offer_listener, NULL);
+    assert(rc == 0);
 }
 
 static void selection(void *data, struct wl_data_device *device, struct wl_data_offer *offer) {
@@ -63,7 +64,8 @@ static int output_event(const void *impl, void *target, uint32_t opcode,
         assert(created < 16 && wl_proxy_get_id(proxy) == SERVER_BASE + created);
         assert(wl_proxy_get_version(proxy) == 2);
         objects[created++] = proxy;
-        assert(!wl_proxy_add_dispatcher(proxy, output_event, NULL, NULL));
+        int rc = wl_proxy_add_dispatcher(proxy, output_event, NULL, NULL);
+        assert(rc == 0);
     } else if (!strcmp(msg->name, "finished")) {
         static unsigned retired;
         unsigned index = wl_proxy_get_id(target) - SERVER_BASE;
@@ -83,16 +85,23 @@ int main(int argc, char **argv) {
     struct wl_display *d = wl_display_connect(argv[1]);
     assert(d);
     struct wl_registry *r = wl_display_get_registry(d);
-    assert(!wl_registry_add_listener(r, &registry_listener, NULL));
-    assert(wl_display_roundtrip(d) >= 0);
+    int rc = wl_registry_add_listener(r, &registry_listener, NULL);
+    assert(rc == 0);
+    int rt = wl_display_roundtrip(d);
+    assert(rt >= 0);
     if (count) {
         assert(seat && manager);
         struct wl_seat *s = wl_registry_bind(r, seat, &wl_seat_interface, 1);
-        assert(!wl_seat_add_listener(s, &seat_listener, NULL));
+        rc = wl_seat_add_listener(s, &seat_listener, NULL);
+        assert(rc == 0);
         struct wl_data_device_manager *m = wl_registry_bind(r, manager, &wl_data_device_manager_interface, 1);
         struct wl_data_device *device = wl_data_device_manager_get_data_device(m, s);
-        assert(!wl_data_device_add_listener(device, &device_listener, NULL));
-        while (selections < count) assert(wl_display_dispatch(d) >= 0);
+        rc = wl_data_device_add_listener(device, &device_listener, NULL);
+        assert(rc == 0);
+        while (selections < count) {
+            int dispatched = wl_display_dispatch(d);
+            assert(dispatched >= 0);
+        }
         wl_data_offer_destroy(current);
         wl_data_device_destroy(device);
         wl_data_device_manager_destroy(m);
@@ -100,13 +109,18 @@ int main(int argc, char **argv) {
     } else {
         assert(outputs);
         struct wl_proxy *m = wl_registry_bind(r, outputs, &zwlr_output_manager_v1_interface, 2);
-        assert(!wl_proxy_add_dispatcher(m, output_event, NULL, NULL));
-        while (changes < 16) assert(wl_display_dispatch(d) >= 0);
+        rc = wl_proxy_add_dispatcher(m, output_event, NULL, NULL);
+        assert(rc == 0);
+        while (changes < 16) {
+            int dispatched = wl_display_dispatch(d);
+            assert(dispatched >= 0);
+        }
         assert(created == 16 && finished == 16);
         for (unsigned i = 0; i < created; i++) wl_proxy_destroy(objects[i]);
         wl_proxy_destroy(m);
     }
-    assert(wl_display_roundtrip(d) >= 0 && !wl_display_get_error(d));
+    rt = wl_display_roundtrip(d);
+    assert(rt >= 0 && !wl_display_get_error(d));
     wl_registry_destroy(r);
     wl_display_disconnect(d);
 }
