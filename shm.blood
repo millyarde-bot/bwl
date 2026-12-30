@@ -12,10 +12,9 @@ namespace bwl
 /// without a limit a client could ask for any size.
 pub const MAX_CANVAS_BYTES: u64 = 67_108_864
 
-/// Most bytes one read of a pool takes, unless a single row is longer. Any buffer without absurd padding is
-/// read whole. The stride is the client's, so without a limit a few rows could make the compositor allocate
-/// gigabytes.
-priv const MAX_READ_BYTES: u64 = MAX_CANVAS_BYTES
+/// Most bytes one read of a pool takes, unless a single row is longer. Only
+/// consecutive full rows can share a read: never include padding or undamaged pixels.
+priv const MAX_READ_BYTES: u64 = 262_144
 
 priv const BYTES_PER_PIXEL: u64 = 4
 
@@ -37,13 +36,17 @@ priv const OPAQUE_ALPHA: [u8; 32] = [
     0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255,
 ]
 
-/// The `wl_shm.format` values every compositor must support.
+/// The `wl_shm.format` values supported for compositing and screencopy.
 @derive(Copy, std.Eq, std.Show)
 pub enum ShmFormat {
     /// Little-endian `0xAARRGGBB` with premultiplied alpha.
     Argb8888
     /// Little-endian `0xXXRRGGBB`, opaque.
     Xrgb8888
+    /// Little-endian 0xAABBGGRR with premultiplied alpha.
+    Abgr8888
+    /// Little-endian 0xXXBBGGRR, opaque.
+    Xbgr8888
 }
 
 /// The format for `wl_shm.format` value `raw`, or `None` when it is not supported.
@@ -51,6 +54,8 @@ pub fn ShmFormat.from_wl(raw: u32) -> Option<ShmFormat> {
     match raw {
         0 => .Some(.Argb8888),
         1 => .Some(.Xrgb8888),
+        bwl.proto.wayland.WL_SHM_FORMAT_ABGR8888 => .Some(.Abgr8888),
+        bwl.proto.wayland.WL_SHM_FORMAT_XBGR8888 => .Some(.Xbgr8888),
         _ => .None,
     }
 }
@@ -60,6 +65,8 @@ pub fn ShmFormat.to_wl(f: ShmFormat) -> u32 {
     match f {
         .Argb8888 => 0,
         .Xrgb8888 => 1,
+        .Abgr8888 => bwl.proto.wayland.WL_SHM_FORMAT_ABGR8888,
+        .Xbgr8888 => bwl.proto.wayland.WL_SHM_FORMAT_XBGR8888,
     }
 }
 
@@ -288,8 +295,8 @@ pub fn ShmStore.blit_buffer(
     let first = b.offset + src_y * stride + src_x * BYTES_PER_PIXEL
     match s.pools[slot].fd {
         .Some(fd) => {
-            let per_read = if row_bytes < MAX_READ_BYTES {
-                std.num.min(1 + (MAX_READ_BYTES - row_bytes) / stride, rows)
+            let per_read = if row_bytes == stride {
+                std.num.min(std.num.max(1, MAX_READ_BYTES / stride), rows)
             } else {
                 1
             }
@@ -560,11 +567,9 @@ priv fn read_columns(pool: ShmPool, row: u64, columns: Vec<u64>, mut block: Vec<
     while i < columns.len() {
         let first = columns[i]
         let end = i + 1
-        if (columns[columns.len() - 1] - first + 1) * BYTES_PER_PIXEL <= MAX_READ_BYTES {
-            end = columns.len()
-        } else {
-            while end < columns.len() && (columns[end] - first + 1) * BYTES_PER_PIXEL <= MAX_READ_BYTES { end += 1 }
-        }
+        // A downscaled viewport may skip megabytes between adjacent samples.
+        while end < columns.len() && columns[end] <= columns[end - 1] + 1 &&
+            (columns[end] - first + 1) * BYTES_PER_PIXEL <= MAX_READ_BYTES { end += 1 }
         let from = row + first * BYTES_PER_PIXEL
         let span = (columns[end - 1] - first + 1) * BYTES_PER_PIXEL
         match pool.fd {
@@ -606,7 +611,24 @@ priv fn draw_rows(
         match format {
             .Xrgb8888 => copy_opaque_row(src[from..from + row_bytes], mut dst),
             .Argb8888 => blend_row(src[from..from + row_bytes], mut dst),
+            .Abgr8888 | .Xbgr8888 => {
+                // The blend kernels consume BGRA. Swap the destination on
+                // both sides so translucent red-first layers also compose.
+                swap_channels(mut dst)
+                if format == .Abgr8888 { blend_row(src[from..from + row_bytes], mut dst) }
+                else { copy_opaque_row(src[from..from + row_bytes], mut dst) }
+                swap_channels(mut dst)
+            },
         }
+    }
+}
+
+priv fn swap_channels(mut pixels: [u8]) {
+    for i in 0..pixels.len / 4 {
+        let at = i * 4
+        let r = pixels[at]
+        pixels[at] = pixels[at + 2]
+        pixels[at + 2] = r
     }
 }
 
@@ -688,4 +710,49 @@ priv fn blend_straight_row(src: [u8], mut dst: [u8]) {
 priv fn over_channel(src: u8, dst: u8, under: u32, alpha: u32) -> u8 {
     let sum = src.to_u32() * 65_025 + dst.to_u32() * under
     std.num.min((sum + alpha / 2) / alpha, 255).to_u8()
+}
+
+// Get the samples in increasing buffer order, even when the transform mirrors
+// this axis. Rotating the small result later restores the exact surface order.
+priv fn source_axis(s: Sampling, skip: u64, count: u64, size: u32, reverse: bool) -> Vec<u64> {
+    let samples: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = if reverse { count - 1 - i } else { i }
+        let pixel = sample_pixel(s, skip + at)
+        samples.push(if reverse { size.to_u64() - 1 - pixel } else { pixel })
+    }
+    move samples
+}
+
+// Apply the full compositor's two-stage rounding on transformed and alpha
+// layers. Gather only the output samples into a compact buffer in native
+// orientation, not a copy of the complete untransformed image.
+priv fn blit_shm_patch(s: ShmStore, item: CompositeItem, transform: u32, alpha: u32, mut canvas: PixelCanvas)
+    needs { ScmSys } fails { ShmError } {
+    if transform == 0 && alpha == std.u32.MAX { return s.blit_item(item, mut canvas)? }
+    let .Some(b) = s.get_buffer(item.buffer) else { fail .BufferNotFound }
+    if b.width.to_u64() * b.height.to_u64() > MAX_CANVAS_PIXELS { fail .InvalidDimensions }
+    let (w, h) = upright_size(transform, b.width, b.height)
+    let .Some(p) = place_item(item, w, h, canvas) else { return }
+    let .Some(slot) = s.pool_slots.lookup(b.pool.raw) else { fail .PoolNotFound }
+    let turn = transform % 4
+    let xs = source_axis(p.across, p.skip_x, p.cols, w, (transform >= 4) != (turn == 1 || turn == 2))
+    let ys = source_axis(p.down, p.skip_y, p.rows, h, turn >= 2)
+    let (columns, rows) = if turn % 2 == 0 { (move xs, move ys) } else { (move ys, move xs) }
+    let plain = PixelCanvas.new_transparent(columns.len().to_u32(), rows.len().to_u32())
+    let line: Vec<u8> = Vec.filled(columns.len() * BYTES_PER_PIXEL, 0)
+    let block: Vec<u8> = []
+    for y in 0..rows.len() {
+        if y == 0 || rows[y] != rows[y - 1] {
+            read_columns(s.pools[slot], b.offset + rows[y] * b.stride.to_u64(), columns, mut block, mut line)?
+        }
+        draw_rows(b.format, line, line.len(), line.len(), 1, mut plain, 0, y)
+    }
+    let pixels = upright_pixels(plain, transform, alpha)
+    let bytes = p.cols * BYTES_PER_PIXEL
+    for y in 0..p.rows {
+        let at = ((p.at_y + y) * canvas.width.to_u64() + p.at_x) * BYTES_PER_PIXEL
+        let dst = canvas.rgba.slice_mut(at, at + bytes)
+        blend_straight_row(pixels.view_range(y * bytes, (y + 1) * bytes), mut dst)
+    }
 }

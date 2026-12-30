@@ -164,6 +164,8 @@ priv fn compositor_bind_global(mut c: Compositor, at: Target, name: u32, id: Unt
             try {
                 bwl.proto.wayland.encode_wl_shm_format(mut w, obj, ShmFormat.to_wl(.Argb8888))?
                 bwl.proto.wayland.encode_wl_shm_format(mut w, obj, ShmFormat.to_wl(.Xrgb8888))?
+                bwl.proto.wayland.encode_wl_shm_format(mut w, obj, ShmFormat.to_wl(.Abgr8888))?
+                bwl.proto.wayland.encode_wl_shm_format(mut w, obj, ShmFormat.to_wl(.Xbgr8888))?
             }
         }
         "wl_seat" => {

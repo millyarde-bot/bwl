@@ -136,7 +136,7 @@ def deletion(s):
 def pool(s, sealed=False, grow=False, retain=False):
     names = registry(s)
     s.sendall(bind(names, 'wl_shm', 4) + bind(names, 'wl_compositor', 5))
-    assert {expect(s, 4, 0), expect(s, 4, 0)} == {words(0), words(1)}
+    assert {expect(s, 4, 0) for _ in range(4)} == {words(0), words(1), b"AB24", b"XB24"}
     fd = os.memfd_create('interop', os.MFD_ALLOW_SEALING)
     try:
         os.ftruncate(fd, 4096)

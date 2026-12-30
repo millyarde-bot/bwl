@@ -187,8 +187,6 @@ priv struct BufferRec {
     client: ClientId
     obj: u32
     kind: BufferKind
-    /// Capture targets may use the red-first equivalents of the two surface layouts.
-    red_first: bool = false
 }
 
 /// Who holds the pixels of a `wl_buffer`.
@@ -1041,6 +1039,7 @@ pub fn Compositor.surface_buffer(c: Compositor, surface: SurfaceId) -> Option<Co
 /// tells the client when the latter wants it suspended.
 pub fn Compositor.set_window_visible(mut c: Compositor, surface: SurfaceId, visible: bool) needs { SocketIo } fails { CompositorError } {
     let before = compositor_toplevel_rec(c, surface)?
+    if before.visible == visible { return }
     let rec = SurfaceRec { visible, ..before }
     compositor_put_rec(mut c, rec)
     if c.is_suspended(before) != c.is_suspended(rec) { let _ = c.reconfigure(surface) }
@@ -1063,9 +1062,16 @@ pub fn Compositor.notify_vblank(mut c: Compositor, world: WorldId, now_ms: u32) 
     c.advance_clock(now_ms)
     expire_input_grants(mut c)
     if c.world_suspended(world) { return }
-    for rec in c.recs.values() {
-        if c.homes.lookup(rec.client.raw) == .Some(world) && c.frame_wait_ms(rec.surface) is .None { c.send_frame_done(rec) }
+    // Most surfaces have no frame callbacks. Snapshot only work that can
+    // actually be delivered, not a clone of every surface on every vblank.
+    let ready: Vec<SurfaceId> = []
+    for rec in c.recs.values_view() {
+        if c.surfaces.get_view(rec.surface) is .Some(state) && !state.frame_callbacks.is_empty() &&
+            c.homes.lookup(rec.client.raw) == .Some(world) && c.frame_wait_ms(rec.surface) is .None {
+            ready.push(rec.surface)
+        }
     }
+    for id in ready { if c.recs.lookup(id.raw) is .Some(rec) { c.send_frame_done(rec) } }
 }
 
 /// Runs one turn: sends what is queued, waits up to `timeout_ns` (`.None`: until something happens), and
@@ -2262,16 +2268,10 @@ priv fn Compositor.on_shm_pool(mut c: Compositor, at: Target, q: bwl.proto.wayla
     let pool = PoolId { raw: at.tag }
     match q {
         .CreateBuffer { id, offset, width, height, stride, format } => {
-            // The store validates and owns the same four-byte layout. Only capture can use
-            // red-first targets: surface compositing expects blue first.
-            let red_first = c.config.desktop_protocols && (format == bwl.proto.wayland.WL_SHM_FORMAT_ABGR8888 || format == bwl.proto.wayland.WL_SHM_FORMAT_XBGR8888)
-            let layout = if !red_first { format } else if format == bwl.proto.wayland.WL_SHM_FORMAT_ABGR8888 {
-                bwl.proto.wayland.WL_SHM_FORMAT_ARGB8888
-            } else { bwl.proto.wayland.WL_SHM_FORMAT_XRGB8888 }
-            let made = try c.shm.create_buffer(pool, offset, width, height, stride, layout)
+            let made = try c.shm.create_buffer(pool, offset, width, height, stride, format)
             match made {
                 .Ok(buffer) => {
-                    c.buffers.insert(buffer.raw, BufferRec { client: at.client, obj: id, kind: .Shm(buffer), red_first })
+                    c.buffers.insert(buffer.raw, BufferRec { client: at.client, obj: id, kind: .Shm(buffer) })
                     compositor_add_object(mut c, at.client, id, bwl.proto.wayland.WL_BUFFER_INTERFACE, 1, buffer.raw)?
                 }
                 .Err(.InvalidFormat(raw)) => fail fault(at.object, bwl.proto.wayland.WL_SHM_ERROR_INVALID_FORMAT, "invalid format $raw")
@@ -2574,7 +2574,6 @@ priv fn Compositor.on_surface(mut c: Compositor, at: Target, q: bwl.proto.waylan
             let attached: Option<BufferRef> = match buffer {
                 .Some(id) => {
                     let raw = compositor_tag_of(c, at.client, id, bwl.proto.wayland.WL_BUFFER_INTERFACE)?
-                    if c.buffers.lookup(raw) is .Some(b) && b.red_first { fail bad_object(id) }
                     .Some(BufferRef { raw })
                 }
                 .None => .None
@@ -6048,7 +6047,7 @@ priv fn Compositor.capture_shm(c: Compositor, f: CaptureFrame, rec: BufferRec) -
         .Some(fd) => {
             let handle = fd.borrow().raw_fd()
             if (scm_fd_size(handle) ?? 0) < end { return .None }
-            .Some((b, rec.red_first, handle))
+            .Some((b, b.format is .Abgr8888 | .Xbgr8888, handle))
         }
         .None => .None
     }
@@ -6146,7 +6145,7 @@ pub fn Compositor.complete_screencopy_rgba(mut c: Compositor, frame: ScreencopyF
             row.push(if red_first { rgba[i] } else { rgba[i + 2] })
             row.push(rgba[i + 1])
             row.push(if red_first { rgba[i + 2] } else { rgba[i] })
-            row.push(if b.format == .Xrgb8888 { 255 } else { rgba[i + 3] })
+            row.push(if b.format is .Xrgb8888 | .Xbgr8888 { 255 } else { rgba[i + 3] })
         }
         if (try scm_pwrite_exact(fd, row, b.offset + y * b.stride.to_u64())) is .Err(e) {
             c.fail_screencopy(frame)
@@ -6192,4 +6191,34 @@ priv fn grant_pointer_hit(c: Compositor, seat: SeatId, root: SurfaceId, x: Fixed
 
 priv fn track_granted_button(mut c: Compositor, spec: InputGrantSpec, aim: PointerAim, button: u32, pressed: bool) {
     c.track_grab(spec.seat, spec.root, aim, button, pressed)
+}
+
+/// The intersection of a surface-local damage rectangle with the bounds of
+/// [[Compositor.capture_surface]], as tightly packed straight RGBA8. An empty
+/// intersection returns None. The origin is relative to the root, including
+/// negative offsets of children. Issue one call per disjoint damage rectangle.
+/// Only SHM trees are supported: no implicit DMA-BUF readback. The same scale,
+/// viewport, transform, alpha and stacking rules apply as for full capture.
+/// Reads only sampled pixels, via pread. A short read fails the whole patch.
+pub fn Compositor.capture_shm_region(c: Compositor, surface: SurfaceId, include_popups: bool, damage: Rect) -> Option<CapturedWindow>
+    needs { ScmSys } fails { CompositorError } {
+    let .Some(rec) = c.recs.lookup(surface.raw) else { fail .WindowNotFound { surface } }
+    let (items, bounds) = c.surface_items(surface, include_popups, false)?
+    if bounds.width.to_u64() * bounds.height.to_u64() > MAX_CANVAS_PIXELS { fail .Shm { detail: "InvalidDimensions" } }
+    let origin_x = std.num.max(bounds.origin_x, damage.x)
+    let origin_y = std.num.max(bounds.origin_y, damage.y)
+    let right = std.num.min(bounds.origin_x.to_i64() + bounds.width.to_i64(), damage.x.to_i64() + damage.width.to_i64())
+    let bottom = std.num.min(bounds.origin_y.to_i64() + bounds.height.to_i64(), damage.y.to_i64() + damage.height.to_i64())
+    if right <= origin_x.to_i64() || bottom <= origin_y.to_i64() { return .None }
+    let canvas = PixelCanvas.new_transparent((right - origin_x.to_i64()).to_u32(), (bottom - origin_y.to_i64()).to_u32())
+    for layer in items {
+        let .Some(buffer) = c.buffers.lookup(layer.item.buffer.raw) else { fail .NoCommittedBuffer { surface } }
+        let .Shm(id) = buffer.kind else { fail .InvalidInput { detail: "region capture requires an SHM tree" } }
+        // Both origins lie inside the validated canvas extent.
+        let item = CompositeItem { buffer: id, x: layer.item.x - origin_x, y: layer.item.y - origin_y, ..layer.item }
+        blit_shm_patch(c.shm, item, layer.transform, layer.alpha, mut canvas) catch {
+            e => fail CompositorError.Shm { detail: "$e" },
+        }
+    }
+    .Some(CapturedWindow { surface_id: surface, damage_seq: rec.damage_seq, origin_x, origin_y, canvas: move canvas })
 }

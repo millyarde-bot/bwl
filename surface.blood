@@ -1007,6 +1007,11 @@ priv fn SurfaceTable.push_child_steps(t: SurfaceTable, children: Vec<SurfaceId>,
 }
 
 priv fn surface_find(t: SurfaceTable, id: SurfaceId) -> Option<u64> {
+    // Dense ranges dominate early sessions. Destruction may leave gaps;
+    // the guessed index is never authoritative without the identity check.
+    if t.surfaces.is_empty() || id.raw < t.surfaces[0].id.raw { return .None }
+    let slot = id.raw - t.surfaces[0].id.raw
+    if slot < t.surfaces.len() && t.surfaces[slot].id == id { return .Some(slot) }
     let low: u64 = 0
     let high = t.surfaces.len()
     while low < high {

@@ -351,6 +351,8 @@ priv fn expected_row(format: ShmFormat, src: [u8], dst: [u8]) -> Vec<u8> {
         let pixel: [u8; 4] = match format {
             .Xrgb8888 => [from[2], from[1], from[0], 255],
             .Argb8888 => blended_pixel(from, four(dst, px * 4)),
+            .Xbgr8888 => [from[0], from[1], from[2], 255],
+            .Abgr8888 => blended_pixel([from[2], from[1], from[0], from[3]], four(dst, px * 4)),
         }
         out.push_bytes(pixel)
     }
@@ -433,7 +435,7 @@ test "a clipped, padded buffer draws the same from a descriptor as from bytes, a
         let file = s.create_pool_fd(memfd_from_bytes(c"bwl-shm-span", data.view_of(), true)?, size)?
         let memory = s.create_pool_bytes(data.clone())?
         let bg = noise(40 * 12 * 4, 9)
-        for format in [0u32, 1] {
+        for format in [0u32, 1, bwl.proto.wayland.WL_SHM_FORMAT_ABGR8888, bwl.proto.wayland.WL_SHM_FORMAT_XBGR8888] {
             let from_file = s.create_buffer(file, 12, 31, 9, 144, format)?
             let from_memory = s.create_buffer(memory, 12, 31, 9, 144, format)?
             for (at_x, at_y) in [(3i32, 2i32), (-5, -4), (27, 7), (0, 11), (39, 0), (-30, -8)] {

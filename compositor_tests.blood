@@ -309,7 +309,7 @@ test "compositor: globals, bind events and sync reach a client as the protocol o
             "wl_data_device_manager:3", "wl_output:4", "zwp_text_input_manager_v3:1", "wp_viewporter:1",
             "zxdg_decoration_manager_v1:1",
         ]
-        assert peer_count(p, PEER_SHM, bwl.proto.wayland.WL_SHM_EVT_FORMAT) == 2
+        assert peer_count(p, PEER_SHM, bwl.proto.wayland.WL_SHM_EVT_FORMAT) == 4
         assert peer_arg(p, PEER_SEAT, bwl.proto.wayland.WL_SEAT_EVT_CAPABILITIES, 0)? == 3
         assert peer_count(p, PEER_SEAT, bwl.proto.wayland.WL_SEAT_EVT_NAME) == 1
         assert peer_arg(p, PEER_OUTPUT, bwl.proto.wayland.WL_OUTPUT_EVT_MODE, 1)? == 1920
@@ -512,6 +512,7 @@ test "compositor: sub-surfaces and popups are placed, counted, moved and capture
         }
         assert (try c.window_bounds(SurfaceId { raw: 999 }, true)) is .Err(.WindowNotFound(_))
         assert (full.origin_x, full.origin_y, full.canvas.width, full.canvas.height) == (0, -3, 13, 15)
+        assert_shm_crop(c, full, Rect { x: -2, y: -5, width: 13, height: 12 })?
         assert pixel_at(full.canvas, 12, 14) == (0, 255, 0, 255)
 
         // Repositioning moves the popup; destroying it takes it away.
@@ -3266,5 +3267,123 @@ test "compositor live: foot reads any text typed through one key whose keymap ch
         }
         std.sys.Stdio.eprintln("foot read: $got")
         assert got == "$text\n"
+    }
+}
+
+priv fn assert_shm_crop(c: Compositor, full: CapturedWindow, damage: Rect) needs { ScmSys } fails { CompositorError } {
+    let crop = c.capture_shm_region(full.surface_id, true, damage)?
+    let left = std.num.max(full.origin_x, damage.x)
+    let top = std.num.max(full.origin_y, damage.y)
+    let right = std.num.min(full.origin_x.to_i64() + full.canvas.width.to_i64(), damage.x.to_i64() + damage.width.to_i64())
+    let bottom = std.num.min(full.origin_y.to_i64() + full.canvas.height.to_i64(), damage.y.to_i64() + damage.height.to_i64())
+    if left.to_i64() >= right || top.to_i64() >= bottom { assert crop.is_none(); return }
+    let .Some(part) = crop else { fail .InvalidInput { detail: "missing SHM crop" } }
+    assert (part.origin_x, part.origin_y, part.damage_seq) == (left, top, full.damage_seq)
+    assert part.canvas.width == (right - left.to_i64()).to_u32()
+    assert part.canvas.height == (bottom - top.to_i64()).to_u32()
+    for y in 0..part.canvas.height.to_u64() {
+        let at = ((y + (top - full.origin_y).to_u64()) * full.canvas.width.to_u64() + (left - full.origin_x).to_u64()) * 4
+        let len = part.canvas.width.to_u64() * 4
+        assert part.canvas.rgba.slice(y * len, (y + 1) * len) == full.canvas.rgba.slice(at, at + len)
+    }
+}
+
+@timeout(ms: 20000)
+test "SHM region parity across wire formats transforms scaling and clipped viewports" {
+    provide { std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled } {
+        let dir = short_dir_open("patch")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let path = short_dir_join(dir, "wl")
+        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = peer_connect(path)?
+        defer peer_close(mut p)
+        peer_bind_all(p)?
+        let win = peer_toplevel(p, 20, "patch")?
+        let bytes = noise(512, 97)
+        let fd = memfd_from_bytes(c"crop", bytes, false)?
+        defer std.sys.Net.close_quiet(move fd)
+        let raw = fd.borrow().raw_fd()
+        let formats: Vec<ShmFormat> = [.Argb8888, .Xrgb8888, .Abgr8888, .Xbgr8888]
+        peer_send(p) { mut w => try {
+            bwl.proto.wayland.encode_wl_shm_create_pool(mut w, PEER_SHM, 30, raw, 512)?
+            for i in 0..4u32 {
+                bwl.proto.wayland.encode_wl_shm_pool_create_buffer(mut w, 30, 31+i, i.to_i32()*4, 12, 8, 48+i.to_i32()*4, formats[i.to_u64()].to_wl())?
+            }
+        } }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        peer_show(p, win.surface, win.xdg, 31)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let id = c.windows()[0].surface_id
+        for i in 0..4u32 {
+            for transform in 0..8u32 {
+                for mode in 0..4u32 {
+                    c.surfaces.set_buffer_transform(id, transform)?
+                    c.surfaces.set_alpha_multiplier(id, if mode == 3 { 0x9fffffff } else { std.u32.MAX })?
+                    c.surfaces.set_buffer_scale(id, if mode == 1 || mode == 3 { 2 } else { 1 })?
+                    c.surfaces.set_viewport(id, if mode < 2 { ViewportState {} } else {
+                        ViewportState { has_source: true, src_x: Fixed { raw: 73 }, src_y: Fixed { raw: 119 }, src_w: Fixed.from_int(3), src_h: Fixed.from_int(3), has_dest: true, dst_w: 7, dst_h: 5 }
+                    })?
+                    peer_draw(p, win.surface, 31+i)?
+                    peer_turn(mut c, mut poller, mut seen)?
+                    let full = c.capture_surface(id, true)?
+                    for d in [Rect { x: -3, y: -2, width: 7, height: 6 }, Rect { x: 2, y: 1, width: 3, height: 2 },
+                        Rect { x: 1, y: 1, width: std.i32.MAX, height: std.i32.MAX }, Rect { x: 0, y: 0, width: 0, height: 5 },
+                        Rect { x: std.i32.MIN, y: 0, width: std.i32.MAX, height: 1 }, Rect { x: 99, y: 1, width: 2, height: 3 }] {
+                        assert_shm_crop(c, full, d)?
+                    }
+                }
+            }
+        }
+        std.os.ftruncate(mut fd, 0)?
+        assert (try c.capture_shm_region(id, true, Rect { x: 0, y: 0, width: 1, height: 1 })) is .Err(.Shm(_))
+    }
+}
+
+test "SHM region reads only clipped pixels and allocates with damage, not surface area" {
+    provide { std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled } {
+        let dir = short_dir_open("patch")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let path = short_dir_join(dir, "wl")
+        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = peer_connect(path)?
+        defer peer_close(mut p)
+        peer_bind_all(p)?
+        let win = peer_toplevel(p, 20, "heap")?
+        let size = 1280i32 * 720 * 4
+        let fd = memfd_from_bytes(c"crop-heap", Vec.filled(size.to_u64(), 19u8), false)?
+        defer std.sys.Net.close_quiet(move fd)
+        let raw = fd.borrow().raw_fd()
+        peer_send(p) { mut w => try {
+            bwl.proto.wayland.encode_wl_shm_create_pool(mut w, PEER_SHM, 30, raw, size)?
+            bwl.proto.wayland.encode_wl_shm_pool_create_buffer(mut w, 30, 31, 0, 1280, 720, 1280*4, 1)?
+        } }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        peer_show(p, win.surface, win.xdg, 31)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let id = c.windows()[0].surface_id
+        let d = Rect { x: 7, y: 1, width: 16, height: 16 }
+        let before = std.perf.heap_bytes()
+        let patch = c.capture_shm_region(id, true, d)?
+        let allocated = std.perf.heap_bytes() - before
+        assert allocated < 4096
+        assert patch is .Some(shot) && shot.canvas == PixelCanvas.new_solid(16, 16, 19, 19, 19, 255)
+        // No read past the final damaged pixel, even though the pool has shrunk.
+        let end = (16u64 * 1280 + 23) * 4
+        std.os.ftruncate(mut fd, end)?
+        assert c.capture_shm_region(id, true, d)? is .Some(clipped) && clipped.canvas == PixelCanvas.new_solid(16, 16, 19, 19, 19, 255)
+        std.os.ftruncate(mut fd, end - 1)?
+        assert (try c.capture_shm_region(id, true, d)) is .Err(.Shm(_))
     }
 }
