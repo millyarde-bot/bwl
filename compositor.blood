@@ -1192,13 +1192,20 @@ pub fn Compositor.windows(c: Compositor) -> Vec<WindowSnapshot> {
 /// Its size is that of the window geometry if the client set one, else that of its surface, and `0` while
 /// it has no content. `pid` is the process that connected, or `0` when the kernel does not tell.
 pub fn Compositor.window_snapshot(c: Compositor, surface: SurfaceId) -> Option<WindowSnapshot> {
+    let layers: Vec<RenderLayer> = []
+    compositor_snapshot_with_layers(c, surface, mut layers)
+}
+
+/// Collect the tree once, even when the caller also needs its drawing order.
+priv fn compositor_snapshot_with_layers(c: Compositor, surface: SurfaceId, mut layers: Vec<RenderLayer>) -> Option<WindowSnapshot> {
     let .Some(rec) = c.recs.lookup(surface.raw) else { return .None }
     let .Some(state) = c.surfaces.get_view(surface) else { return .None }
     let .Some(toplevel) = state.toplevel else { return .None }
     let (width, height) = c.window_size(surface)
     let popup_count: u32 = 0
     let subsurface_count: u32 = 0
-    for layer in c.surfaces.collect_window_layers(surface) {
+    layers = c.surfaces.collect_window_layers(surface)
+    for layer in layers {
         match c.role_of(layer.surface) {
             .Popup => popup_count += 1
             .Subsurface => subsurface_count += 1

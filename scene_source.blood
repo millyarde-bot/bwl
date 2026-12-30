@@ -1,0 +1,54 @@
+/// Read-only projections of mapped windows for compositor backends.
+namespace bwl
+
+/// One mapping of a toplevel within a compositor session. A remap of the same
+/// surface gets a fresh mapping; a move to another World changes the key too.
+@derive(Copy, std.Eq, std.Show)
+pub struct SceneRef {
+    pub world: WorldId
+    pub client: ClientId
+    pub root: SurfaceId
+    pub mapping: u64
+}
+
+/// A window and its committed layers, bottom first. Each commit belongs to
+/// the layer at the same index. Buffer references do not retain storage.
+@derive(std.Eq, std.Show)
+pub struct SceneTree {
+    pub key: SceneRef
+    pub window: WindowSnapshot
+    pub layers: Vec<RenderLayer>
+    pub commits: Vec<(SurfaceId, u64)>
+}
+
+/// Neither operation consumes events, damage, callbacks or pending commits.
+pub service SceneSource default SceneSource.Live {
+    /// Only mapped toplevels, including those in suspended Worlds.
+    fn tree(c: Compositor, root: SurfaceId) -> Option<SceneTree>
+    /// True for the same mapping, even if newer content has latched since.
+    fn current(c: Compositor, key: SceneRef) -> bool
+}
+
+priv fn scene_ref(c: Compositor, root: SurfaceId) -> Option<SceneRef> {
+    let .Some(mapping) = c.desktop.mappings.lookup(root.raw) else { return .None }
+    let .Some(rec) = c.recs.lookup(root.raw) else { return .None }
+    let .Some(world) = c.client_world(rec.client) else { return .None }
+    .Some(SceneRef { world, client: rec.client, root, mapping })
+}
+
+pub layer SceneSource.Live: SceneSource {
+    fn tree(c: Compositor, root: SurfaceId) -> Option<SceneTree> {
+        let .Some(key) = scene_ref(c, root) else { return .None }
+        let layers: Vec<RenderLayer> = []
+        let .Some(window) = compositor_snapshot_with_layers(c, root, mut layers) else { return .None }
+        if !window.mapped { return .None }
+        let commits = Vec.with_capacity<(SurfaceId, u64)>(layers.len())
+        for layer in layers {
+            let .Some(seq) = c.surface_commit(layer.surface) else { return .None }
+            commits.push((layer.surface, seq))
+        }
+        .Some(SceneTree { key, window: move window, layers: move layers, commits: move commits })
+    }
+
+    fn current(c: Compositor, key: SceneRef) -> bool { scene_ref(c, key.root) == .Some(key) }
+}

@@ -1,0 +1,244 @@
+/// Compare the complete event bytes on real sockets with and without scene reads.
+namespace bwl
+
+priv fn scene_frames(p: TestPeer) -> Vec<Vec<u8>> {
+    assert p.rx.is_empty() && !p.log.is_empty()
+    [e.frame.clone() for e in p.log]
+}
+
+priv fn scene_read(c: Compositor, root: SurfaceId) -> SceneTree needs { SceneSource } fails { std.NotFound } {
+    let .Some(tree) = SceneSource.tree(c, root) else { fail std.NotFound {} }
+    assert SceneSource.tree(c, root) == .Some(tree.clone())
+    assert tree.key.root == root && tree.key.client == tree.window.client_id
+    assert c.client_world(tree.key.client) == .Some(tree.key.world)
+    assert SceneSource.current(c, tree.key)
+    assert c.window_snapshot(root) == .Some(tree.window.clone())
+    assert tree.layers == c.surface_layers(root) && tree.layers.len() == tree.commits.len()
+    for i in 0..tree.layers.len() {
+        let (surface, seq) = tree.commits[i]
+        assert surface == tree.layers[i].surface && c.surface_commit(surface) == .Some(seq)
+    }
+    move tree
+}
+
+/// Transfer the first three bytes and the first keymap FD. Leave the tail
+/// and the next keymap's descriptor queued until the live layer resumes.
+priv layer SceneShortTx: SocketIo needs { SocketIo } {
+    fn listen(path: str, backlog: i32) -> i32 fails { std.sys.IoError } { SocketIo.listen(path, backlog)? }
+    fn accept(listener: i32) -> Option<i32> fails { std.sys.IoError } { SocketIo.accept(listener)? }
+    fn recv_scm(fd: i32, mut buf: [u8], mut fds: [i32]) -> ScmRecvStep fails { std.sys.IoError } {
+        SocketIo.recv_scm(fd, mut buf, mut fds)?
+    }
+    fn send_scm(fd: i32, data: [u8], fds: [i32]) -> ScmSendStep fails { std.sys.IoError } {
+        if fds.is_empty() { return .WouldBlock }
+        SocketIo.send_scm(fd, data[..std.num.min(data.len(), 3)], fds)?
+    }
+    fn peer_pid(fd: i32) -> i32 { SocketIo.peer_pid(fd) }
+    fn close_fd(fd: i32) { SocketIo.close_fd(fd) }
+}
+
+test "scene source: fragmented rights in both directions, delete and reuse, same-root remap" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled, SceneSource.Live
+    } {
+        let baseline: Vec<Vec<u8>> = []
+        for query in [false, true] {
+            let dir = short_dir_open("sc")?
+            defer short_dir_close(move dir)
+            let poller = std.sys.Poll.open()?
+            defer { std.sys.Poll.close(mut poller) ?? () }
+            let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+            defer Compositor.close(move c, mut poller)
+            let seen: Vec<CompositorEvent> = []
+            let p = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+            defer peer_close(mut p)
+            map_window(mut c, mut poller, mut p, mut seen)?
+            let root = last_window(c)
+            let client = c.windows()[0].client_id
+            let start = p.fds.len()
+            let pool = memfd_from_bytes(c"scene-rx", [0, 0, 0x51, 0xff], false)?
+            defer std.sys.Net.close_quiet(move pool)
+            let req = WireWriter.new()
+            bwl.proto.wayland.encode_wl_shm_create_pool(mut req, PEER_SHM, 70, pool.borrow().raw_fd(), 4)?
+            assert scm_send_raw(p.sock, req.bytes.view_of()[..5], req.fds)? == 5
+            provide { SceneShortTx } {
+                c.set_world_keymap(AGENT_A, "first")?
+                c.set_world_keymap(AGENT_A, "second")?
+                peer_turn(mut c, mut poller, mut seen)?
+            }
+            assert peer_read(mut p)? && p.rx.len() == 3 && p.fds.len() == start + 1
+            let .Some(conn) = c.server.client_view(client) else { fail std.NotFound {} }
+            assert conn.buf.rx_bytes_view().len() == 5 && conn.buf.rx_fds_view().len() == 1
+            assert conn.buf.has_pending_tx() && conn.buf.pending_tx_fds() == 1
+            if query { assert scene_read(c, root)?.layers.len() == 1 }
+            assert scm_send_raw(p.sock, req.bytes.view_of()[5..], [])? == req.bytes.len() - 5
+            peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_shm_pool_create_buffer(mut w, 70, 71, 0, 1, 1, 4, 0) }?
+            peer_draw(p, 20, 71)?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)? && p.fds.len() == start + 2
+            assert peer_text(p.fds[start])? == "first\0" && peer_text(p.fds[start + 1])? == "second\0"
+            assert red_of(c, root)? == 0x51
+            for _ in 0..2 {
+                peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_display_sync(mut w, WL_DISPLAY_ID, 72) }?
+                peer_turn(mut c, mut poller, mut seen)?
+                if query { assert scene_read(c, root)?.window.width == 1 }
+                assert peer_read(mut p)? && peer_arg(p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_DELETE_ID, 0)? == 72
+            }
+            assert peer_count(p, 72, bwl.proto.wayland.WL_CALLBACK_EVT_DONE) == 2
+            let before: Option<SceneRef> = if query { .Some(scene_read(c, root)?.key) } else { .None }
+            peer_attach(p, 20, .None)?
+            peer_commit(p, 20)?
+            peer_commit(p, 20)?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)?
+            if before is .Some(key) { assert SceneSource.tree(c, root).is_none() && !SceneSource.current(c, key) }
+            peer_show(p, 20, 21, 31)?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)?
+            if before is .Some(key) {
+                let now = scene_read(c, root)?.key
+                assert now.mapping != key.mapping && !SceneSource.current(c, key)
+                assert !SceneSource.current(c, SceneRef { world: AGENT_B, ..now })
+                assert !SceneSource.current(c, SceneRef { client: ClientId { raw: 999 }, ..now })
+            }
+            if query { assert scene_frames(p) == baseline } else { baseline = scene_frames(p) }
+        }
+    }
+}
+
+test "scene source: synchronized child latches with parent beneath popup, frame and damage unchanged" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled, SceneSource.Live
+    } {
+        let baseline: Vec<Vec<u8>> = []
+        let events: Vec<CompositorEvent> = []
+        for query in [false, true] {
+            let dir = short_dir_open("sc")?
+            defer short_dir_close(move dir)
+            let poller = std.sys.Poll.open()?
+            defer { std.sys.Poll.close(mut poller) ?? () }
+            let path = short_dir_join(dir, "wl")
+            let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+            defer Compositor.close(move c, mut poller)
+            let p = peer_connect(path)?
+            defer peer_close(mut p)
+            let seen: Vec<CompositorEvent> = []
+            peer_bind_all(p)?
+            map_window(mut c, mut poller, mut p, mut seen)?
+            let root = last_window(c)
+            peer_buffer(p, c"bwl-child", 32, 2, 2, 0xff112233)?
+            peer_buffer(p, c"bwl-popup", 34, 3, 2, 0xff00ff00)?
+            peer_subsurface(p, 50, 20, 1, -3)?
+            peer_draw(p, 50, 33)?
+            peer_request_frame(p, 50, 52)?
+            peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 60) }?
+            peer_popup(p, 60, 61, 21, 3, 2)?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)? && peer_count(p, 52, 0) == 0
+            if query { assert scene_read(c, root)?.layers.len() == 1 }
+            peer_commit(p, 20)?
+            peer_show(p, 60, 62, 35)?
+            peer_turn(mut c, mut poller, mut seen)?
+            if query {
+                let tree = scene_read(c, root)?
+                assert tree.layers.len() == 3 && tree.layers[0].surface == root
+                assert tree.layers[1].y == -3 && tree.layers[2].x == 3 && tree.layers[2].y == 2
+                assert tree.window.popup_count == 1 && tree.window.subsurface_count == 1
+                assert SceneSource.tree(c, tree.layers[1].surface).is_none()
+                assert SceneSource.tree(c, tree.layers[2].surface).is_none()
+            }
+            peer_damage(p, 50, [Rect { x: 0, y: 0, width: 1, height: 1 }])?
+            peer_commit(p, 20)?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)? && peer_count(p, 52, 0) == 1
+            if query { assert scene_frames(p) == baseline && seen == events }
+            else { baseline = scene_frames(p); events = move seen }
+        }
+    }
+}
+
+test "scene source: pending syncobj acquire and configure gate both hide the next commit" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Linear(.None), SceneSource.Live
+    } {
+        let baseline: Vec<Vec<u8>> = []
+        for query in [false, true] {
+            let dir = short_dir_open("sc")?
+            defer short_dir_close(move dir)
+            let poller = std.sys.Poll.open()?
+            defer { std.sys.Poll.close(mut poller) ?? () }
+            let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+            defer Compositor.close(move c, mut poller)
+            let seen: Vec<CompositorEvent> = []
+            let p = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+            defer peer_close(mut p)
+            map_window(mut c, mut poller, mut p, mut seen)?
+            let root = last_window(c)
+            peer_sync(p)?
+            gate_resize(mut c, root, 2)?
+            peer_dmabuf(p, 40, 41, c"scene-sync", 2, 1, [0xff221100, 0xff221100])?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)?
+            let old = c.surface_layers(root)
+            let seq = c.surface_commit(root)
+            peer_points(p, .Some(5), .Some(6))?
+            peer_show(p, 20, 21, 41)?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert c.commit_gate_ready(root) && held_len(c, root) == 1
+            if query { assert scene_read(c, root)?.layers == old }
+            let events = c.take_desktop_events()
+            let .Some(i) = events.find_index({ e => e is .SyncAcquireWanted { .. } }) else { fail std.NotFound {} }
+            let .SyncAcquireWanted { timeline, commit_seq, .. } = events[i] else { fail std.NotFound {} }
+            assert c.release_commit_gate(root)
+            c.drain_ready_commits(mut poller, mut seen)
+            assert c.surface_commit(root) == seq && red_of(c, root)? == 0x10
+            if query { assert scene_read(c, root)?.layers == old }
+            c.notify_sync_point(timeline, 5)
+            if query { assert scene_read(c, root)?.layers == old }
+            c.drain_ready_commits(mut poller, mut seen)
+            assert c.surface_commit(root) == .Some(commit_seq) && red_of(c, root)? == 0x22
+            if query { assert scene_read(c, root)?.commits == [(root, commit_seq)] }
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)?
+            if query { assert scene_frames(p) == baseline } else { baseline = scene_frames(p) }
+        }
+    }
+}
+
+test "scene source: held grant, suspend, thaw and balanced releases" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled, SceneSource.Live
+    } {
+        let baseline: Vec<Vec<u8>> = []
+        for query in [false, true] {
+            let dir = short_dir_open("sc")?
+            defer short_dir_close(move dir)
+            let poller = std.sys.Poll.open()?
+            defer { std.sys.Poll.close(mut poller) ?? () }
+            let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+            defer Compositor.close(move c, mut poller)
+            let seen: Vec<CompositorEvent> = []
+            let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+            defer peer_close(mut p)
+            let root = last_window(c)
+            let id = wire_grant(mut c, wire_spec(root))?
+            assert c.inject_granted(id, wire_key(true))? == .Delivered
+            assert c.inject_granted(id, wire_button(true, 3))? == .Delivered
+            seat_round(mut c, mut poller, mut p, mut seen)?
+            let key: Option<SceneRef> = if query { .Some(scene_read(c, root)?.key) } else { .None }
+            assert c.set_world_suspended(DESK_WORLD, true)
+            if key is .Some(saved) { assert scene_read(c, root)?.key == saved }
+            assert (try c.inject_granted(id, wire_key(true))) is .Err(.WorldFrozen(_))
+            assert c.set_world_suspended(DESK_WORLD, false)
+            if key is .Some(saved) { assert SceneSource.current(c, saved) }
+            assert c.revoke_input_grant(id)
+            seat_round(mut c, mut poller, mut p, mut seen)?
+            for obj in [41u32, 42u32] { assert peer_count(p, obj, 3) == 2 && peer_arg(p, obj, 3, 3)? == 0 }
+            if query { assert scene_frames(p) == baseline } else { baseline = scene_frames(p) }
+        }
+    }
+}
