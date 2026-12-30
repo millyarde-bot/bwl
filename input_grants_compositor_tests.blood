@@ -256,7 +256,25 @@ test "grant wire: 4 to 7, committed scale and viewport, root-local child and no 
         seat_round(mut c, mut poller, mut p, mut seen)?
         let dialog = last_window(c)
         assert dialog != root
-        assert (try c.grant_input(wire_spec(dialog))) is .Err(.InvalidInput(_))
+        // The dialog has its own tree. The parent's grant on a different seat stays live.
+        let grant = wire_grant(mut c, InputGrantSpec { seat: RIGHT_SEAT, ..wire_spec(dialog) })?
+        p.log.clear()
+        assert c.inject_granted(grant, wire_key(true))? == .Delivered
+        assert c.inject_granted(grant, wire_move(2))? == .Delivered
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_arg(p, 51, 1, 1)? == child.surface && peer_arg(p, 52, 0, 1)? == child.surface
+        peer_send(p) { mut w => try {
+            bwl.proto.xdg_shell.encode_xdg_toplevel_set_parent(mut w, 82, .None)?
+            bwl.proto.xdg_shell.encode_xdg_toplevel_set_parent(mut w, 82, .Some(22))?
+        } }?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_count(p, 51, 3) == 1 && peer_count(p, 51, 2) == 0
+        assert c.inject_granted(grant, wire_key(false))? == .Delivered
+        peer_attach(p, child.surface, .None)?
+        peer_commit(p, child.surface)?
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        wire_end(seen, grant, .TargetGone)
+        assert c.input_grant(id).is_some()
     }
 }
 
@@ -338,6 +356,54 @@ test "grant wire: 10 and 11, freeze and session lock release before focus loss" 
             assert peer_count(p, 42, 3) == 1 && peer_arg(p, 42, 3, 3)? == 0
             assert peer_count(p, 42, 1) == 1 && peer_count(p, 42, 2) == 0
         }
+    }
+}
+
+test "grant wire: renewal preserves held input, conflict and identity until the new deadline" {
+    provide {
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ig")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
+        defer peer_close(mut p)
+        let root = last_window(c)
+        p.log.clear()
+        let spec = InputGrantSpec { ttl_ms: .Some(10), ..wire_spec(root) }
+        let id = wire_grant(mut c, spec)?
+        assert c.inject_granted(id, wire_key(true))? == .Delivered
+        assert c.inject_granted(id, wire_button(true, 3))? == .Delivered
+        seat_round(mut c, mut poller, mut p, mut seen)?
+        assert peer_count(p, 41, 3) == 1 && peer_count(p, 42, 3) == 1
+        p.log.clear()
+        c.step(mut poller, .Some(0), PEER_NOW_MS + 6, mut seen)?
+        assert c.renew_input_grant(id, .Some(10))
+        assert !c.renew_input_grant(id, .Some(0))
+        c.step(mut poller, .None, PEER_NOW_MS + 11, mut seen)?
+        assert std.sys.test_poll_last_timeout(poller) == .Some(5000000)
+        let .Some(extended) = c.input_grant(id) else { fail std.NotFound {} }
+        assert extended.deadline_ms == .Some(16)
+        assert extended.held_keys == [30] && extended.held_buttons == [BUTTON]
+        assert c.grant_input(spec)? == .Conflict { with: id }
+        assert c.renew_input_grant(id, .None)
+        c.step(mut poller, .Some(0), PEER_NOW_MS + 20, mut seen)?
+        let .Some(unlimited) = c.input_grant(id) else { fail std.NotFound {} }
+        assert unlimited.deadline_ms.is_none()
+        assert unlimited.held_keys == [30] && unlimited.held_buttons == [BUTTON]
+        assert peer_read(mut p)? && p.log.is_empty()
+        assert c.renew_input_grant(id, .Some(2))
+        c.step(mut poller, .Some(0), PEER_NOW_MS + 22, mut seen)?
+        wire_end(seen, id, .Expired)
+        assert !c.renew_input_grant(id, .None)
+        assert peer_read(mut p)?
+        assert peer_count(p, 41, 3) == 1 && peer_arg(p, 41, 3, 3)? == 0
+        assert peer_count(p, 42, 3) == 1 && peer_arg(p, 42, 3, 3)? == 0
     }
 }
 

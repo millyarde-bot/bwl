@@ -28,16 +28,30 @@ pub fn Compositor.grant_input(mut c: Compositor, spec: InputGrantSpec) -> InputG
     let .Some(rec) = c.recs.lookup(surface.raw) else { fail .WindowNotFound { surface } }
     let .Some(state) = c.surfaces.get_view(surface) else { fail .WindowNotFound { surface } }
     if compositor_home(c, rec.client) != .Some(at) || c.server.client_view(rec.client).is_none() ||
-        !((rec.role == .Layer && c.desktop.layers.any({ l => l.current.surface == surface && l.mapped && !l.closed })) || (rec.role == .Toplevel && state.toplevel is .Some(top) && top.parent.is_none())) ||
+        !((rec.role == .Layer && c.desktop.layers.any({ l => l.current.surface == surface && l.mapped && !l.closed })) || (rec.role == .Toplevel && state.toplevel.is_some())) ||
         compositor_root_of(c, surface) != surface { fail .InvalidInput { detail: "not a live root in this World" } }
     if state.committed_buffer.is_none() { fail .NoCommittedBuffer { surface } }
     for g in c.grants {
         if input_grants_conflict(c.worlds[at].config.focus_policy, spec, rec.client, g.spec, g.client) { return .Conflict { with: g.id } }
     }
-    let deadline_ms = spec.ttl_ms.map({ move ms => c.desktop.clock_ms + std.num.min(ms.to_u64(), std.u64.MAX - c.desktop.clock_ms) })
+    let deadline_ms = grant_deadline(c.desktop.clock_ms, spec.ttl_ms)
     let id = InputGrantId { raw: compositor_take_tag(mut c) }
     c.grants.push(InputGrantRec { id, spec, client: rec.client, seat_tag: c.worlds[at].seats[si].seat_tag, deadline_ms })
     .Granted { id, deadline_ms }
+}
+
+priv fn grant_deadline(now: u64, ttl_ms: Option<u32>) -> Option<u64> {
+    ttl_ms.map({ move ms => now + std.num.min(ms.to_u64(), std.u64.MAX - now) })
+}
+
+/// Replace the deadline relative to the current step clock, or clear it with None.
+/// A stale id or zero duration changes nothing. Focus, held inputs and grant order stay intact.
+pub fn Compositor.renew_input_grant(mut c: Compositor, grant: InputGrantId, ttl_ms: Option<u32>) -> bool {
+    if ttl_ms == .Some(0) { return false }
+    let .Some(i) = c.grants.find_index({ g => g.id == grant }) else { return false }
+    c.grants[i].deadline_ms = grant_deadline(c.desktop.clock_ms, ttl_ms)
+    c.grants[i].spec.ttl_ms = ttl_ms
+    true
 }
 
 /// Ownership is stored on the grab itself. Losing it or replacing it with an owner

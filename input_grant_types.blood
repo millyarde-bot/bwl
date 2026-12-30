@@ -25,7 +25,8 @@ pub struct InputClasses {
 pub struct InputGrantSpec {
     pub world: WorldId
     pub seat: SeatId
-    /// Mapped toplevel or layer surface. Its popups and sub-surfaces are in scope, child toplevels are not.
+    /// Mapped toplevel (including a dialog) or layer surface. Popups and sub-surfaces
+    /// belong to its tree. Each child toplevel needs its own grant.
     pub root: SurfaceId
     /// At least one class. Keyboard grants on one root conflict even across seats and disjoint regions.
     pub classes: InputClasses

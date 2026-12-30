@@ -74,6 +74,40 @@ pub fn Compositor.world_seats(c: Compositor, world: WorldId) -> Vec<SeatConfig> 
     [s.config.clone() for s in c.worlds[at].seats]
 }
 
+/// Live input objects, not advertised capabilities, manager bindings or current focus.
+@derive(Copy, std.Eq, std.Show)
+pub struct SeatBindings {
+    pub keyboard: bool = false
+    pub pointer: bool = false
+    pub text_input: bool = false
+    pub relative_pointer: bool = false
+    /// At least one swipe, pinch or hold object.
+    pub pointer_gestures: bool = false
+}
+
+/// A missing seat or a client outside this World has no bindings here.
+pub fn Compositor.seat_bindings(c: Compositor, world: WorldId, seat: SeatId, client: ClientId) -> SeatBindings {
+    let .Some(at) = compositor_home(c, client) else { return SeatBindings {} }
+    if c.worlds[at].config.id != world { return SeatBindings {} }
+    let .Some(si) = world_seat_index(c.worlds[at], seat) else { return SeatBindings {} }
+    let tag = c.worlds[at].seats[si].seat_tag
+    let bindings = SeatBindings {
+        keyboard: c.worlds[at].seats[si].seat.keyboards.any({ o => o.client_id == client.raw }),
+        pointer: c.worlds[at].seats[si].seat.pointers.any({ o => o.client_id == client.raw }),
+        text_input: c.worlds[at].seats[si].seat.text_inputs.any({ o => o.client_id == client.raw }),
+    }
+    for obj in c.desktop.seat_ext.objects {
+        let (kind, of, seat_tag) = obj
+        if seat_tag != tag || of.client != client { continue }
+        match kind {
+            .RelativePointer => { bindings.relative_pointer = true }
+            .Swipe | .Pinch | .Hold => { bindings.pointer_gestures = true }
+            .PrimaryDevice | .ControlDevice => ()
+        }
+    }
+    bindings
+}
+
 priv fn Compositor.announce_seat(mut c: Compositor, at: u64, name: u32, added: bool) needs { SocketIo } {
     for i in 0..c.registries.len() {
         let client = c.registries[i].client

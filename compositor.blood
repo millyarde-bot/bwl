@@ -3546,7 +3546,6 @@ priv fn Compositor.on_toplevel(mut c: Compositor, at: Target, q: bwl.proto.xdg_s
             if (try c.surfaces.toplevel_set_parent(surface, above)).is_err() {
                 fail fault(at.object, bwl.proto.xdg_shell.XDG_TOPLEVEL_ERROR_INVALID_PARENT, "invalid parent")
             }
-            if above.is_some() { end_root_grants(mut c, surface) }
             // It is no imported window's any more.
             if compositor_disown(mut c, surface) { compositor_tell(mut c, .ForeignParentChanged { surface, parent: above }) }
         }
@@ -4481,11 +4480,11 @@ pub fn Compositor.focus_surface(mut c: Compositor, surface: SurfaceId) needs { S
 /// Clears keyboard focus on `world` when no window, layer or lock surface holds it.
 pub fn Compositor.leave_keyboard(mut c: Compositor, world: WorldId) needs { SocketIo } fails { CompositorError } {
     let at = compositor_known_world(c, world)?
-    for si in 0..c.worlds[at].seats.len() { c.seat_leave_keyboard(world, c.worlds[at].seats[si].config.id)? }
+    for si in 0..c.worlds[at].seats.len() { c.leave_keyboard_seat(world, c.worlds[at].seats[si].config.id)? }
 }
 
 /// Clear focus only on the named seat.
-pub fn Compositor.seat_leave_keyboard(mut c: Compositor, world: WorldId, seat: SeatId) needs { SocketIo } fails { CompositorError } {
+pub fn Compositor.leave_keyboard_seat(mut c: Compositor, world: WorldId, seat: SeatId) needs { SocketIo } fails { CompositorError } {
     if c.world_suspended(world) { fail .WorldFrozen { world } }
     let at = compositor_known_world(c, world)?
     let si = world_known_seat(c.worlds[at], seat)?
@@ -4525,11 +4524,11 @@ pub fn Compositor.sync_seat_cursor_output(mut c: Compositor, world: WorldId, sea
 /// Says that the pointer of `world` is over no surface.
 pub fn Compositor.leave_pointer(mut c: Compositor, world: WorldId) needs { SocketIo } fails { CompositorError } {
     let at = compositor_known_world(c, world)?
-    for si in 0..c.worlds[at].seats.len() { c.seat_leave_pointer(world, c.worlds[at].seats[si].config.id)? }
+    for si in 0..c.worlds[at].seats.len() { c.leave_pointer_seat(world, c.worlds[at].seats[si].config.id)? }
 }
 
 /// Clear focus only on the named seat.
-pub fn Compositor.seat_leave_pointer(mut c: Compositor, world: WorldId, seat: SeatId) needs { SocketIo } fails { CompositorError } {
+pub fn Compositor.leave_pointer_seat(mut c: Compositor, world: WorldId, seat: SeatId) needs { SocketIo } fails { CompositorError } {
     if c.world_suspended(world) { fail .WorldFrozen { world } }
     let at = compositor_known_world(c, world)?
     let si = world_known_seat(c.worlds[at], seat)?
@@ -5507,7 +5506,7 @@ pub fn Compositor.cancel_drag(mut c: Compositor, world: WorldId) needs { SocketI
 }
 
 /// Cancel only the named seat's active drag.
-pub fn Compositor.cancel_seat_drag(mut c: Compositor, world: WorldId, seat: SeatId) needs { SocketIo } {
+pub fn Compositor.cancel_drag_seat(mut c: Compositor, world: WorldId, seat: SeatId) needs { SocketIo } {
     let .Some(at) = compositor_world_at(c, world) else { return }
     if world_seat_index(c.worlds[at], seat) is .Some(si) && compositor_active_drag(c, si, at) is .Some(i) { compositor_cancel_drag_at(mut c, i) }
 }
