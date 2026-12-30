@@ -270,7 +270,7 @@ pub fn WaylandWindow.present_rgba(mut w: WaylandWindow, canvas: PixelCanvas) nee
         let bytes = w.frame_writer.bytes.view_of()
         let sent = scm_send_raw(w.raw_sock(), bytes, []) ?? 0
         if sent == bytes.len() { return }
-        w.buf.queue_tx(bytes[sent..].to_vec(), [])
+        w.buf.queue_bytes(bytes[sent..], [])
     } else {
         w.buf.queue_writer(mut w.frame_writer)
     }

@@ -11,8 +11,8 @@ namespace bwl
 /// would lose the rest to `MSG_CTRUNC`.
 pub const TX_MAX_FDS: u64 = 28
 
-/// Consumed `tx_queue` slots tolerated before the queue is compacted.
-priv const TX_COMPACT_MIN: u64 = 64
+/// Minimum sent prefix to reclaim before the byte buffer empties.
+priv const TX_COMPACT_MIN: u64 = 65536
 
 /// Outcome of one `SocketIo.recv_scm`.
 @derive(Copy, std.Eq, std.Show)
@@ -106,10 +106,11 @@ priv fn nonblocking_raw(move fd: std.os.Fd) -> i32 needs { std.sys.Net } fails {
     std.os.into_raw(move fd)
 }
 
-/// Bytes to send, and the descriptors that must arrive no later than its first byte.
-pub struct OutFrame {
-    pub bytes: Vec<u8>
-    pub fds: Vec<i32>
+/// Descriptors attached to one absolute byte offset in the outgoing stream.
+@derive(Copy)
+priv struct TxMark {
+    priv at: u64
+    priv fds: u64
 }
 
 /// Receive and send buffers of one connection.
@@ -120,14 +121,15 @@ pub struct ConnBuf {
     priv rx_fds: Vec<i32>
     /// Descriptors at the front of `rx_fds` already handed out.
     priv rx_fd_head: u64
-    priv tx_queue: Vec<OutFrame>
-    /// Frames at the front of `tx_queue` already sent.
+    priv tx_bytes: std.bytes.Bytes
     priv tx_head: u64
-    /// Bytes of the head frame already sent.
-    priv tx_byte_off: u64
-    /// Whether the kernel took the head frame's descriptors.
-    priv tx_fds_sent: bool
-    priv tx_bytes_pending: u64
+    /// Stream offset of tx_bytes[0]. Compaction advances this without rewriting marks.
+    priv tx_base: u64
+    priv tx_high: u64
+    priv tx_fds: Vec<i32>
+    priv tx_fd_head: u64
+    priv tx_marks: Vec<TxMark>
+    priv tx_mark_head: u64
     priv tx_fds_pending: u64
 }
 
@@ -138,11 +140,14 @@ pub fn ConnBuf.new() -> ConnBuf {
         rx_byte_head: 0,
         rx_fds: [],
         rx_fd_head: 0,
-        tx_queue: [],
+        tx_bytes: std.bytes.Bytes.new(),
         tx_head: 0,
-        tx_byte_off: 0,
-        tx_fds_sent: false,
-        tx_bytes_pending: 0,
+        tx_base: 0,
+        tx_high: 0,
+        tx_fds: [],
+        tx_fd_head: 0,
+        tx_marks: [],
+        tx_mark_head: 0,
         tx_fds_pending: 0,
     }
 }
@@ -161,6 +166,7 @@ pub fn ConnBuf.push_rx(mut c: ConnBuf, bytes: [u8], fds: [i32]) {
 
 /// The header of the first unconsumed message once all of it arrived, or `.None` until then.
 /// Fails `InvalidHeaderSize` when the stream is malformed and can never be framed again.
+@inline
 pub fn ConnBuf.peek_frame(c: ConnBuf) -> Option<WireHeader> fails { WireError } {
     let data = c.rx_bytes_view()
     if data.len() < WIRE_HEADER_SIZE {
@@ -171,6 +177,7 @@ pub fn ConnBuf.peek_frame(c: ConnBuf) -> Option<WireHeader> fails { WireError } 
 }
 
 /// Every unconsumed received byte.
+@inline
 pub fn ConnBuf.rx_bytes_view(c: ConnBuf) -> [u8] {
     c.rx_bytes.view_range(c.rx_byte_head, c.rx_bytes.len())
 }
@@ -182,30 +189,37 @@ pub fn ConnBuf.rx_fds_view(c: ConnBuf) -> [i32] {
 
 /// Drops `byte_count` bytes and hands the first `fd_count` descriptors to the caller, who read
 /// them from `rx_fds_view` and owns them from now on.
+@inline
 pub fn ConnBuf.consume_rx(mut c: ConnBuf, byte_count: u64, fd_count: u64)
     requires byte_count <= c.rx_bytes.len() - c.rx_byte_head && fd_count <= c.rx_fds.len() - c.rx_fd_head {
     c.rx_byte_head += byte_count
     c.rx_fd_head += fd_count
 }
 
-/// Queues `bytes` and takes ownership of `fds`. Descriptors past `TX_MAX_FDS` ride on one-byte
-/// frames split off the front, so each still arrives before the message that names it. Every
-/// batch of descriptors needs a byte to travel with.
+/// Takes ownership of bytes and descriptors. Adopt large standalone buffers without copying.
 pub fn ConnBuf.queue_tx(mut c: ConnBuf, move bytes: Vec<u8>, move fds: Vec<i32>)
     requires fds.len() <= bytes.len() * TX_MAX_FDS {
-    if bytes.len() == 0 {
-        return
+    if c.tx_bytes.is_empty() && bytes.len() >= 4096 {
+        c.mark_fds(fds)
+        c.tx_high = bytes.len()
+        c.tx_bytes = std.bytes.Bytes.from_vec(move bytes)
+    } else {
+        c.queue_bytes(bytes, fds)
     }
-    c.tx_bytes_pending += bytes.len()
+}
+
+/// Split oversized descriptor batches over successive bytes starting at the append point.
+priv fn ConnBuf.mark_fds(mut c: ConnBuf, fds: [i32]) {
+    let at = c.tx_base + c.tx_bytes.len()
+    let left = fds.len()
+    while left > 0 {
+        let count = std.num.min(left, TX_MAX_FDS)
+        c.tx_marks.push(TxMark { at, fds: count })
+        left -= count
+        at += 1
+    }
+    for fd in fds { c.tx_fds.push(fd) }
     c.tx_fds_pending += fds.len()
-    let split: u64 = 0
-    while fds.len() > TX_MAX_FDS {
-        c.tx_queue.push(OutFrame { bytes: [bytes[split]], fds: fds.slice(0, TX_MAX_FDS) })
-        fds.drop_front(TX_MAX_FDS)
-        split += 1
-    }
-    bytes.consume(split)
-    c.tx_queue.push(OutFrame { bytes: move bytes, fds: move fds })
 }
 
 /// Copies the bytes and takes ownership of the descriptors, not their slice storage.
@@ -214,24 +228,25 @@ pub fn ConnBuf.queue_tx(mut c: ConnBuf, move bytes: Vec<u8>, move fds: Vec<i32>)
 /// send leaves them queued for retry or returned by drain_unclaimed_fds.
 pub fn ConnBuf.queue_bytes(mut c: ConnBuf, bytes: [u8], fds: [i32])
     requires fds.len() <= bytes.len() * TX_MAX_FDS {
-    c.queue_tx(bytes.to_vec(), fds.to_vec())
+    if !fds.is_empty() { c.mark_fds(fds) }
+    c.tx_bytes.push_bytes(bytes)
+    c.tx_high = std.num.max(c.tx_high, c.tx_bytes.len())
 }
 
 /// Queues every message in `w`, takes ownership of its descriptors, and leaves `w` empty.
 pub fn ConnBuf.queue_writer(mut c: ConnBuf, mut w: WireWriter) {
-    let full = std.mem.replace(mut w, WireWriter.new())
-    let WireWriter { bytes, fds, .. } = move full
-    c.queue_tx(bytes.into_vec(), move fds)
+    c.queue_bytes(w.bytes, w.fds)
+    w.clear()
 }
 
 /// Whether `flush` has bytes left to send.
 pub fn ConnBuf.has_pending_tx(c: ConnBuf) -> bool {
-    c.tx_bytes_pending > 0
+    c.tx_head < c.tx_bytes.len()
 }
 
 /// Bytes queued and not yet taken by the socket.
 pub fn ConnBuf.pending_tx_bytes(c: ConnBuf) -> u64 {
-    c.tx_bytes_pending
+    c.tx_bytes.len() - c.tx_head
 }
 
 /// Descriptors queued and not yet taken by the socket.
@@ -239,51 +254,62 @@ pub fn ConnBuf.pending_tx_fds(c: ConnBuf) -> u64 {
     c.tx_fds_pending
 }
 
-/// Sends queued frames on `fd` until none are left or the socket is full (`has_pending_tx` tells
-/// which). A frame's descriptors go with its first byte and are closed here once the kernel holds
-/// its own duplicates, so no retry can send them again.
+/// Send up to (but never through) the next descriptor boundary. After a short write,
+/// leave the suffix for the next writable notification instead of probing again.
 pub fn ConnBuf.flush(mut c: ConnBuf, fd: i32) needs { SocketIo } fails { std.sys.IoError } {
-    while c.tx_head < c.tx_queue.len() {
-        let step = {
-            let frame = c.tx_queue[c.tx_head..c.tx_head + 1]
-            let fd_count: u64 = if c.tx_fds_sent { 0 } else { frame[0].fds.len() }
-            SocketIo.send_scm(fd, frame[0].bytes[c.tx_byte_off..], frame[0].fds[..fd_count])?
+    while c.has_pending_tx() {
+        let next = c.tx_mark_head
+        let count: u64 = 0
+        if next < c.tx_marks.len() && c.tx_marks[next].at == c.tx_base + c.tx_head {
+            count = c.tx_marks[next].fds
+            next += 1
         }
+        let end = if next < c.tx_marks.len() { c.tx_marks[next].at - c.tx_base } else { c.tx_bytes.len() }
+        let offered = end - c.tx_head
+        let step = SocketIo.send_scm(fd, c.tx_bytes.view_range(c.tx_head, end), c.tx_fds[c.tx_fd_head..c.tx_fd_head + count])?
         match step {
             .WouldBlock => return
             .Sent(n) => {
-                c.close_tx_fds()
+                if n == 0 { return }
+                if count > 0 { c.close_tx_fds(count) }
                 c.advance_tx(n)
+                if n < offered { return }
             }
         }
     }
 }
 
-/// Closes the head frame's descriptors after the kernel duplicated them.
-priv fn ConnBuf.close_tx_fds(mut c: ConnBuf) needs { SocketIo } {
-    if c.tx_fds_sent {
-        return
+/// Only positive progress transfers a mark. Bound stale FIFO slots independently
+/// of byte compaction, even if a slow reader never drains the entire stream.
+priv fn ConnBuf.close_tx_fds(mut c: ConnBuf, count: u64) needs { SocketIo } {
+    for fd in c.tx_fds[c.tx_fd_head..c.tx_fd_head + count] { SocketIo.close_fd(fd) }
+    c.tx_fd_head += count
+    c.tx_fds_pending -= count
+    c.tx_mark_head += 1
+    if c.tx_fd_head == c.tx_fds.len() || (c.tx_fd_head >= 64 && c.tx_fd_head * 2 >= c.tx_fds.len()) {
+        c.tx_fds.drop_front(c.tx_fd_head)
+        c.tx_fd_head = 0
     }
-    c.tx_fds_sent = true
-    let fds = std.mem.take(mut c.tx_queue[c.tx_head].fds)
-    c.tx_fds_pending -= fds.len()
-    for fd in fds {
-        SocketIo.close_fd(fd)
+    if c.tx_mark_head == c.tx_marks.len() || (c.tx_mark_head >= 64 && c.tx_mark_head * 2 >= c.tx_marks.len()) {
+        c.tx_marks.drop_front(c.tx_mark_head)
+        c.tx_mark_head = 0
     }
 }
 
-/// Moves the send cursor over `n` bytes of the head frame.
 priv fn ConnBuf.advance_tx(mut c: ConnBuf, n: u64) {
-    c.tx_bytes_pending -= n
-    c.tx_byte_off += n
-    if c.tx_byte_off < c.tx_queue[c.tx_head].bytes.len() {
-        return
-    }
-    c.tx_head += 1
-    c.tx_byte_off = 0
-    c.tx_fds_sent = false
-    if c.tx_head == c.tx_queue.len() || (c.tx_head >= TX_COMPACT_MIN && c.tx_head * 2 >= c.tx_queue.len()) {
-        c.tx_queue.drop_front(c.tx_head)
+    c.tx_head += n
+    if c.tx_head == c.tx_bytes.len() {
+        if c.tx_high > TX_COMPACT_MIN {
+            c.tx_bytes = std.bytes.Bytes.new()
+        } else {
+            c.tx_bytes.clear()
+        }
+        c.tx_head = 0
+        c.tx_base = 0
+        c.tx_high = 0
+    } else if c.tx_head >= TX_COMPACT_MIN && c.tx_head * 2 >= c.tx_bytes.len() {
+        c.tx_bytes.consume(c.tx_head)
+        c.tx_base += c.tx_head
         c.tx_head = 0
     }
 }
@@ -296,10 +322,8 @@ pub fn ConnBuf.drain_unclaimed_fds(mut c: ConnBuf) -> Vec<i32> {
     for fd in left.rx_fds_view() {
         out.push(fd)
     }
-    for i in left.tx_head..left.tx_queue.len() {
-        for fd in left.tx_queue[i].fds {
-            out.push(fd)
-        }
+    for fd in left.tx_fds[left.tx_fd_head..] {
+        out.push(fd)
     }
     out
 }

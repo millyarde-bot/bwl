@@ -341,6 +341,7 @@ priv struct Decoded {
 pub linear struct Compositor {
     pub config: CompositorConfig
     priv server: Server
+    priv emit_writer: WireWriter
     priv shm: ShmStore
     priv surfaces: SurfaceTable
     priv worlds: Vec<WorldState>
@@ -438,6 +439,7 @@ priv fn Compositor.over(move server: Server, config: CompositorConfig) -> Compos
     Compositor {
         config: config.clone(),
         server: move server,
+        emit_writer: WireWriter.new(),
         shm: ShmStore.new(),
         surfaces: SurfaceTable.new(),
         worlds: [],
@@ -960,7 +962,7 @@ pub fn Compositor.rehome_client(mut c: Compositor, client: ClientId, target: Wor
 
     // Send now. If the socket is full, the same queue keeps later keys behind the keymap.
     let .Some(conn) = c.server.clients.remove(client.raw) else { return }
-    if !conn.closing && (try conn.buf.flush(conn.fd)).is_err() { conn.closing = true }
+    if !conn.closing && !conn.watching_tx && (try conn.buf.flush(conn.fd)).is_err() { conn.closing = true }
     c.server.clients.insert(client.raw, move conn)
 }
 
@@ -2055,14 +2057,12 @@ priv fn compositor_emit(mut c: Compositor, client: ClientId, build: (mut WireWri
 /// Serial-bearing requests only become outstanding if the server accepts the event.
 priv fn Compositor.try_emit(mut c: Compositor, client: ClientId, build: (mut WireWriter) -> Result<(), WireError>) -> bool
     needs { SocketIo } {
-    let w = WireWriter.new()
-    if build(mut w).is_err() {
-        for fd in w.fds {
-            SocketIo.close_fd(fd)
-        }
+    if build(mut c.emit_writer).is_err() {
+        for fd in c.emit_writer.fds { SocketIo.close_fd(fd) }
+        c.emit_writer.clear()
         return false
     }
-    c.server.queue_writer(client, mut w)
+    c.server.queue_writer(client, mut c.emit_writer)
 }
 
 /// Registers the object a request creates under the client's `id`.

@@ -516,7 +516,11 @@ test "conn buffer: descriptors go once, with their own frame's first byte, under
         assert w.bytes.is_empty() && w.fds.is_empty()
         c.queue_tx(uint_msg(3, 0, 3)?, [53])
 
-        // 12 bytes of frame 1, then 10 of frame 2's 12 before the socket fills.
+        // Short writes yield until the next writable turn. Turn three crosses the mark.
+        for remaining in [31u64, 26, 19] {
+            c.flush(9)?
+            assert c.pending_tx_bytes() == remaining
+        }
         c.flush(9)?
         assert c.has_pending_tx() && c.pending_tx_bytes() == 14 && c.pending_tx_fds() == 1
         c.flush(9)?
@@ -531,6 +535,10 @@ test "conn buffer: descriptors go once, with their own frame's first byte, under
         }
         c.flush(9)?
         std.sync.Shared.with_mutex(io) { mut st => st.room = 100 }
+        for remaining in [7u64, 2] {
+            c.flush(9)?
+            assert c.pending_tx_bytes() == remaining
+        }
         c.flush(9)?
         assert !c.has_pending_tx() && c.pending_tx_fds() == 0
         std.sync.Shared.with_mutex(io) { mut st =>
@@ -744,11 +752,15 @@ test "server: a full socket is watched for writing, and a stuck client is droppe
         s.step(mut poller, .Some(0), mut out)?
         assert std.sys.test_poll_interest(poller, 10) == .Some(readable.with(.Writable))
 
-        // The send before the wait is refused, so the readiness event is what flushes.
+        // No speculative send before the wait. Only the first writable attempt is refused.
         std.sync.Shared.with_mutex(io) { mut st =>
             st.room = 5
             st.refuse_sends = 1
         }
+        std.sys.test_poll_ready(mut poller, 10, std.sys.ReadySet.of(.Writable))?
+        s.step(mut poller, .Some(0), mut out)?
+        assert sent_on(io, 10).len() == 3
+        assert std.sys.test_poll_interest(poller, 10) == .Some(readable.with(.Writable))
         std.sys.test_poll_ready(mut poller, 10, std.sys.ReadySet.of(.Writable))?
         s.step(mut poller, .Some(0), mut out)?
         assert sent_on(io, 10).len() == 8

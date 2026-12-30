@@ -117,3 +117,80 @@ versus 219,264 bytes. Draining the rest took 52,404 versus 228 sends over
 257 turns. On RX only the straddled pair added appreciable compaction. These
 measurements motivate coalescing TX without changing descriptor positions;
 they do not establish a benefit from a receive ring.
+
+## Waves 1 and 2: contiguous TX and in-place dispatch
+
+One CPU 9 release run on the same host, compared with the baseline above.
+Each pair is before/after per unit, including peers for instructions and time.
+Use instruction and syscall counts rather than comparing wall time across runs.
+A dash denotes a floor with no SocketIo counters. Allocations rounded to four
+places include initial growth. RX copy model and wire encoding are unchanged.
+
+```tsv
+id	scenario	send	recv	allocs	inst:u	ns
+0	ptr_tx k=2 per-event	1/0.5	0/0.0	2/1.0	851/516.6	616.3/180.9
+1	ptr_tx k=2 one-writer	0.5/0.5	0/0.0	1/0.5	510/390.6	306.7/172.7
+2	ptr_tx k=2 floor	-	-	0/0.0	175/191.1	283.2/167.0
+3	ptr_tx k=16 per-event	1/0.0625	0/0.0	2/1.0	802/400.2	603.6/45.7
+4	ptr_tx k=16 one-writer	0.0625/0.0625	0/0.0	0.125/0.0625	143/142.2	44.9/26.9
+5	ptr_tx k=16 floor	-	-	0/0.0	101/116.3	45.7/25.0
+6	registry_tx 60 one-writer (current)	0.0167/0.0167	0/0.0	0.1/0.0833	445/442.0	39.4/20.6
+7	registry_tx 60 per-event	1/0.0167	0/0.0	2/1.0	1135/688.5	640.7/28.1
+8	registry_tx 60 floor	-	-	0/0.0	406/405.8	34.4/17.9
+9	ptr_rx 2msg/recv connbuf	0/0.0	1/1.0	0/0.0	483/472.5	482.2/267.9
+10	ptr_rx 2msg/recv floor	-	-	0/0.0	312/311.5	476.3/253.0
+11	registry_rx 60 binds connbuf	0/0.0	0.0333/0.0333	0/0.0	154/143.8	23.9/14.1
+12	registry_rx 60 binds floor	-	-	0/0.0	62/61.6	18.9/12.6
+13	frag_rx 64K whole connbuf	0/0.0	5/5.0	0.0008/0.0008	5032/5117.6	5738.2/3548.5
+14	frag_rx 64K whole floor	-	-	0/0.0	1031/1044.2	4744.9/3208.1
+15	frag_rx 64K in 4096 connbuf	0/0.0	32/32.0	0.0013/0.0013	15043/15674.9	21004.7/12213.7
+16	frag_rx 64K in 4096 floor	-	-	0/0.0	7880/8088.2	19809.5/11856.8
+17	frag_rx 64K in 256 connbuf	0/0.0	512/512.0	0.009/0.009	188552/199263.5	250964.3/145488.7
+18	frag_rx 64K in 256 floor	-	-	0/0.0	125001/128328.8	242542.5/141851.8
+19	frag_rx 12B+64K straddle connbuf	0/0.0	3.5/3.5	0.0004/0.0004	3368/3426.8	3507.7/2147.0
+20	frag_rx 12B+64K straddle floor	-	-	0/0.0	788/800.6	2953.2/1863.1
+21	frag_tx 16x64K sip 4096 connbuf	0.8949/0.8054	0/0.0	0.0628/0.0778	561/956.2	670.8/510.5
+22	frag_tx 16x64K sip 4096 floor	-	-	0/0.0	286/285.8	492.9/345.0
+23	fd_tx k=1 per-event	1/1.0	0/0.0	3/2.0	1638/1544.0	1819/975.2
+24	fd_tx k=1 floor	-	-	0/0.0	859/858.0	1667.1/906.8
+25	fd_tx k=8 per-event	1/1.0	0/0.0	3/2.0	1399/1282.5	1567.7/801.7
+26	fd_tx k=8 one-writer	0.125/0.125	0/0.0	0.5/0.375	502/505.1	531.2/290.3
+27	fd_tx k=8 floor	-	-	0/0.0	367/368.1	493.3/296.3
+28	fd_rx 8fd batched connbuf	0/0.0	0.25/0.25	0/0.0	314/299.3	297.1/185.1
+29	fd_rx 8fd batched floor	-	-	0/0.0	182/181.9	283/174.4
+30	fd_rx 8fd unbatched connbuf	0/0.0	1.125/1.125	0/0.0	816/799.5	1207.8/671.3
+31	fd_rx 8fd unbatched floor	-	-	0/0.0	521/520.6	1183.2/665.2
+32	slow queue 1MiB per-event	0/0.0	0/0.0	2.0003/1.0003	760/452.5	120.1/19.5
+33	slow queue 1MiB one-writer	0/0.0	0/0.0	0.0003/0.0003	159/155.5	10.3/9.6
+34	slow first-flush per-event	279/1.0	0/0.0	0/0.0	64915/484.0	215472/7976.0
+35	slow first-flush one-writer	2/1.0	0/0.0	0/0.0	677/484.0	38513/6723.0
+36	slow stuck flush x100k	1/1.0	0/0.0	0/0.0	205/223.0	141.3/84.8
+37	slow drain sip 4096 per-event	203.9066/0.8016	0/0.0	0/0.0	109251/510.7	136183.7/372.7
+38	slow drain sip 4096 one-writer	0.8872/0.8016	0/0.0	0/0.0	323/510.8	644.9/370.2
+39	srv registry_rx 60 binds	0/0.0	0.0167/0.0167	0.0167/0.0	506/190.3	58.8/16.6
+40	srv step, stuck client	1/0.0	0/0.0	1/0.0	1078/354.0	343.7/53.3
+41	srv step, idle client	0/0.0	0/0.0	1/0.0	905/357.0	140.7/55.1
+42	srv ptr_tx k=2 per-event	1/0.5	0/0.0	2.5/1.0	1765/871.0	931.4/304.6
+43	srv ptr_tx k=2 one-writer	0.5/0.5	0/0.0	1.5/0.5	1228/696.5	607.8/295.5
+44	srv step, 64 idle clients	0/0.0	0/0.0	1/0.0	59713/1428.0	6603/92.5
+45	ptr_tx k=16 reused per-event	1/0.0625	0/0.0	1/0.0	627/187.0	599.2/29.2
+46	srv ptr_tx k=2 reused per-event	1/0.5	0/0.0	1.5/0.0	1548/664.0	908.7/302.1
+```
+
+At 16 pointer events per flush the compositor-style reused writer (45)
+needed 3 allocations across 800,000 events. The server variant (46)
+needed 1 across 400,000. These are startup costs, not literally zero total.
+Row 3 still constructs a writer per event and does not meet the 250-instruction
+budget. The compositor now reuses its writer even after encoding failures.
+
+The 1 MiB queue grew RSS by 1,122,304 bytes per-event and 2,166,784 bytes
+with one writer. The first flush took 219,264 bytes; draining the rest took
+206 sends over 257 turns. Coalescing copies writer bytes into the queue;
+it is not zero-copy. Owned standalone buffers of at least 4096 bytes transfer
+directly. A short write yields until writable, except during terminal drains
+where no further event can arrive. Descriptor boundaries still force separate
+sends (25); the one-writer case (26) is not a substitute for that workload.
+
+Wave 3 (receive ring or direct receive) was skipped: the baseline did not
+show a consistent return for changing contiguous reads. Server RX gains come
+from dispatch and cursor updates, not from eliminating the scratch copy.
