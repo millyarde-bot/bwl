@@ -17,16 +17,16 @@
         "aarch64-linux"
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
-      bloodVersion = "0.0.26";
-      bloodCommit = "5e39bf1df33b6f948a10ad29dc8060682bf0233d";
+      bloodVersion = "0.0.28";
+      bloodCommit = "c3b7430d145ebedb7248e0b92a86780d14c8c211";
       bloodArchives = {
         x86_64-linux = {
           target = "linux-x86_64";
-          sha256 = "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6";
+          sha256 = "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b";
         };
         aarch64-linux = {
           target = "linux-arm64";
-          sha256 = "5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870";
+          sha256 = "657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce";
         };
       };
       mkBlood =
