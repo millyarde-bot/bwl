@@ -8,11 +8,16 @@ pub fn gen_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let .Some(xml_path) = std.sys.Env.arg(0) else { return usage() }
     let .Some(out_path) = std.sys.Env.arg(1) else { return usage() }
     let .Some(ns) = std.sys.Env.arg(2) else { return usage() }
-    if std.sys.Env.arg(3).is_some() {
+    if std.sys.Env.arg(3).is_some() || !valid_namespace(ns) {
         return usage()
     }
     let xml_bytes = try { std.sys.Fs.read(xml_path)? } catch { e => return failed("$e") }
-    let spec = try { parse_protocol_xml(xml_bytes)? } catch { e => return failed("$xml_path: $e") }
+    let spec = try { parse_protocol_xml(xml_bytes)? } catch {
+        e => {
+            std.sys.Stdio.eprintln(e.format(xml_path))
+            return 1
+        }
+    }
     try { std.sys.write_text(out_path, codegen_protocol(spec, ns))? } catch { e => return failed("$e") }
     0
 }
@@ -25,4 +30,11 @@ priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
 priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: gen_main XML_PATH OUT_PATH NAMESPACE")
     2
+}
+
+priv fn valid_namespace(ns: str) -> bool {
+    for part in ns.split(".") {
+        if !spec_identifier(part, false) || part == "_" || escape_word(part) != part { return false }
+    }
+    !ns.is_empty()
 }

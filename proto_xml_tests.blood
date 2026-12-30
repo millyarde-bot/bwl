@@ -1,0 +1,79 @@
+namespace bwl
+
+test "protocol scanner manifest matches the first diagnostic at its source line" {
+    provide { std.sys.Host } {
+        let root = "tests/proto_scanner"
+        let manifest = std.sys.Fs.read_text("$root/manifest.tsv")?
+        let valid: u64 = 0
+        let invalid: u64 = 0
+        for row in manifest.lines() {
+            if row.is_empty() || row.starts_with("file\t") { continue }
+            let fields = row.split("\t")
+            assert fields.len() == 4
+            if fields[2] == "symbol" { continue }
+            let path = "$root/${fields[0]}"
+            let data = std.sys.Fs.read(path)?
+            match try parse_protocol_xml(data) {
+                .Ok(_) => {
+                    assert fields[1] == "0" && fields[2] == "ok"
+                    valid += 1
+                }
+                .Err(e) => {
+                    assert e.col > 0 && !e.detail.is_empty()
+                    assert "$path:${e.line}:${e.rule.code()}" == "$path:${fields[1]}:${fields[2]}"
+                    if e.rule == .Duplicate { assert e.detail.contains("first at line ") }
+                    invalid += 1
+                }
+            }
+        }
+        assert valid == 5 && invalid == 70
+    }
+}
+
+test "gen_main prints one located diagnostic and leaves the output untouched" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.Env.Test.push_arg("input.xml")
+        std.sys.Env.Test.push_arg("out.blood")
+        std.sys.Env.Test.push_arg("bwl.proto.a2")
+        std.sys.write_text("input.xml", "\n  <protocol/>")?
+        std.sys.write_text("out.blood", "sentinel")?
+        assert gen_main() == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "input.xml:2:3: error[attribute]: <protocol> name: missing required attribute\n"
+        assert std.sys.Fs.read_text("out.blood")? == "sentinel"
+    }
+}
+
+test "gen_main rejects invalid namespaces before reading any file" {
+    for ns in ["", ".x", "x.", "x..y", "a.3b", "x-y", "x.fn", "a.b\npriv"] {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs } {
+            std.sys.Env.Test.push_arg("missing.xml")
+            std.sys.Env.Test.push_arg("out.blood")
+            std.sys.Env.Test.push_arg(ns)
+            assert gen_main() == 2
+            assert std.sys.Stdio.Capture.stderr_text()?.starts_with("usage:")
+        }
+    }
+}
+
+test "scanner keeps deprecation and frozen metadata and resolves forward references" {
+    let input = """
+        <protocol name="p">
+          <description summary="a &amp; b">&#x41;</description>
+          <interface name="a" version="3">
+            <request name="r" deprecated-since="2">
+              <arg name="x" type="uint" enum="b.flags"/>
+            </request>
+            <enum name="mode"><entry name="old" value="0xFFFFFFFF" deprecated-since="3"/></enum>
+          </interface>
+          <interface name="b" version="1" frozen="true">
+            <enum name="flags" bitfield="true"><entry name="x" value="0"/></enum>
+          </interface>
+        </protocol>
+        """
+    let spec = parse_protocol_xml(input)?
+    assert spec.interfaces[0].requests[0].deprecated_since == 2
+    assert spec.interfaces[0].enums[0].entries[0].deprecated_since == 3
+    assert spec.interfaces[1].frozen
+    assert (try parse_protocol_xml(input.replace("&amp;", "&unknown;"))).is_err()
+    assert (try parse_protocol_xml(input.replace("uint", "int"))).is_err()
+}

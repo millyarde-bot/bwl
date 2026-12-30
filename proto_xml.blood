@@ -165,184 +165,384 @@ priv fn scan_error(buf: [u8], e: xml.Error) -> SpecError {
     spec_error(buf, offset, offset, .Xml, "$e")
 }
 
-@derive(Copy)
-priv enum ParseMsgKind {
-    None
-    Request
-    Event
+// A frame lives only until its matching end tag. The content model bounds
+// stack depth at five, including a description nested inside an argument.
+priv struct Element {
+    priv tag: str
+    priv token: xml.Token
+    priv line: u32
+    priv col: u32
+    priv phase: u8 = 0
 }
 
-/// Parses an official Wayland XML protocol specification into a typed `ProtocolSpec`.
+priv fn Element.error(t: Element, rule: SpecRule, move detail: str) -> SpecError {
+    SpecError { line: t.line, col: t.col, rule, detail }
+}
+
+priv fn Element.column(t: Element, buf: [u8], key: str) -> u32 {
+    let .Some(a) = t.token.attr_qualified(buf, key) else { return t.col }
+    let col = t.col
+    for i in t.token.start..a.name_start {
+        col = if buf[i] == 10 { 1 } else { col + 1 }
+    }
+    col
+}
+
+priv fn Element.bad(t: Element, buf: [u8], key: str, rule: SpecRule, move why: str) -> SpecError {
+    SpecError { line: t.line, col: t.column(buf, key), rule, detail: "<${t.tag}> $key: $why" }
+}
+
+priv fn Element.has(t: Element, buf: [u8], key: str) -> bool {
+    t.token.attr_qualified(buf, key).is_some()
+}
+
+priv fn Element.attr(t: Element, buf: [u8], key: str) -> str {
+    let .Some(a) = t.token.attr_qualified(buf, key) else { return "" }
+    a.value(buf)
+}
+
+priv fn Element.attributes(t: Element, buf: [u8], required: [str], optional: [str]) fails { SpecError } {
+    let attrs = t.token.attrs(buf)
+    loop {
+        let .Some(a) = attrs.next(buf) else { break }
+        let key = std.text.from_utf8_lossy(a.qualified(buf))
+        let known = false
+        for k in required { if k == key { known = true } }
+        for k in optional { if k == key { known = true } }
+        if !known {
+            fail t.bad(buf, key, .Attribute, "unexpected attribute")
+        }
+    }
+    for key in required {
+        if !t.has(buf, key) { fail t.bad(buf, key, .Attribute, "missing required attribute") }
+    }
+}
+
+// 0: first child, 1: copyright consumed, 2: description consumed, 3: members.
+priv fn Element.accept(mut parent: Element, t: Element) fails { SpecError } {
+    let p = parent.tag
+    let c = t.tag
+    if p == "protocol" && c == "copyright" && parent.phase == 0 {
+        parent.phase = 1
+    } else if c == "description" && parent.phase < 2 && p != "copyright" && p != "description" {
+        parent.phase = 2
+    } else if (p == "protocol" && c == "interface") ||
+              (p == "interface" && (c == "request" || c == "event" || c == "enum")) ||
+              ((p == "request" || p == "event") && c == "arg") || (p == "enum" && c == "entry") {
+        parent.phase = 3
+    } else {
+        fail t.error(.Structure, "unexpected <$c> inside <$p>")
+    }
+}
+
+priv fn Element.close(t: Element) fails { SpecError } {
+    if t.phase < 3 {
+        if t.tag == "enum" { fail t.error(.Enum, "enum requires an entry") }
+        if t.tag == "protocol" { fail t.error(.Structure, "protocol requires an interface") }
+        if t.tag == "interface" { fail t.error(.Structure, "interface requires a request, event or enum") }
+    }
+}
+
+priv fn spec_identifier(s: str, digits_first: bool) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { continue }
+        if c < '0' || c > '9' || (i == 0 && !digits_first) { return false }
+    }
+    !s.is_empty()
+}
+
+priv fn Element.name(t: Element, buf: [u8], mut seen: Map<str, u32>) -> str fails { SpecError } {
+    let name = t.attr(buf, "name")
+    if !spec_identifier(name, t.tag == "entry" || t.tag == "enum") {
+        fail t.bad(buf, "name", .Identifier, "invalid identifier")
+    }
+    let key = "${t.tag}:$name"
+    if seen.lookup(key) is .Some(line) {
+        fail t.bad(buf, "name", .Duplicate, "$name first at line $line")
+    }
+    seen.insert(move key, t.line)
+    name
+}
+
+priv fn Element.flag(t: Element, buf: [u8], key: str, rule: SpecRule) -> bool fails { SpecError } {
+    if !t.has(buf, key) { return false }
+    let raw = t.attr(buf, key)
+    if raw != "true" && raw != "false" { fail t.bad(buf, key, rule, "expected true or false") }
+    raw == "true"
+}
+
+priv fn Element.version(t: Element, buf: [u8], key: str, low: u32, high: u32, rule: SpecRule) -> u32 fails { SpecError } {
+    if !t.has(buf, key) { return if key == "since" { 1 } else { 0 } }
+    let s = t.attr(buf, key)
+    if s.is_empty() || (s.len() > 1 && s.byte(0) == '0') {
+        fail t.bad(buf, key, .Number, "expected canonical decimal")
+    }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { fail t.bad(buf, key, .Number, "expected decimal digits") }
+        if n <= high.to_u64() { n = n * 10 + (c - '0').to_u64() }
+    }
+    if n < low.to_u64() || n > high.to_u64() {
+        fail t.bad(buf, key, rule, "expected $low through $high")
+    }
+    n.to_u32()
+}
+
+priv fn valid_entry_value(s: str) -> bool {
+    let hex = s.starts_with("0x")
+    if !hex && s.len() > 1 && s.byte(0) == '0' { return false }
+    let start: u64 = if hex { 2 } else { 0 }
+    let n: u64 = 0
+    for i in start..s.len() {
+        let c = s.byte(i)
+        let d = if c >= '0' && c <= '9' { c - '0' }
+            else if hex && c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if hex && c >= 'A' && c <= 'F' { c - 'A' + 10 }
+            else { return false }
+        n = n * (if hex { 16 } else { 10 }) + d.to_u64()
+        if n > 4294967295 { return false }
+    }
+    s.len() > start
+}
+
+priv fn Element.order(t: Element, buf: [u8], since: u32, previous: u32, line: u32) fails { SpecError } {
+    if since < previous {
+        fail t.bad(buf, "since", .Since, "decreases from $previous, first at line $line")
+    }
+}
+
+priv fn Element.argument(t: Element, buf: [u8], name: str, event: bool, mut args: Vec<ArgSpec>) fails { SpecError } {
+    let raw = t.attr(buf, "type")
+    let kind: ArgKind = if raw == "int" { .Int }
+        else if raw == "uint" { .Uint }
+        else if raw == "fixed" { .Fixed }
+        else if raw == "string" { .String }
+        else if raw == "object" { .Object }
+        else if raw == "new_id" { .NewId }
+        else if raw == "array" { .Array }
+        else if raw == "fd" { .Fd }
+        else { fail t.bad(buf, "type", .ArgType, "unknown argument type") }
+    let interface = t.attr(buf, "interface")
+    if t.has(buf, "interface") {
+        if kind != .Object && kind != .NewId { fail t.bad(buf, "interface", .ArgType, "expected object or new_id") }
+        if !spec_identifier(interface, false) { fail t.bad(buf, "interface", .Identifier, "invalid interface name") }
+    } else if event && kind == .NewId {
+        fail t.bad(buf, "type", .ArgType, "event new_id needs an interface")
+    }
+    if t.has(buf, "allow-null") && kind != .String && kind != .Object {
+        fail t.bad(buf, "allow-null", .AllowNull, "only string or object may be nullable")
+    }
+    let allow_null = t.flag(buf, "allow-null", .AllowNull)?
+    let enum_ref = t.attr(buf, "enum")
+    if t.has(buf, "enum") {
+        let parts = enum_ref.split(".")
+        if kind != .Int && kind != .Uint { fail t.bad(buf, "enum", .EnumRef, "expected int or uint") }
+        if !(spec_identifier(enum_ref, true) || (parts.len() == 2 && spec_identifier(parts[0], false) && spec_identifier(parts[1], true))) {
+            fail t.bad(buf, "enum", .EnumRef, "invalid enum reference")
+        }
+    }
+    let count = args.len() + 1
+    if kind == .NewId && interface.is_empty() { count += 2 }
+    for arg in args {
+        if arg.kind == .NewId {
+            if kind == .NewId { fail t.bad(buf, "type", .ArgType, "multiple new_id arguments") }
+            if arg.interface.is_empty() { count += 2 }
+        }
+    }
+    if count > 20 { fail t.error(.Limit, "more than 20 wire arguments") }
+    args.push(ArgSpec { name: name.clone(), kind, interface, allow_null, enum_ref, line: t.line, col: t.col })
+}
+
+priv fn Element.message(t: Element, buf: [u8], move name: str, version: u32, mut messages: Vec<MessageSpec>) fails { SpecError } {
+    let since = t.version(buf, "since", 1, version, .Since)?
+    let deprecated_since = t.version(buf, "deprecated-since", since + 1, version, .DeprecatedSince)?
+    let is_destructor = t.has(buf, "type")
+    if is_destructor && t.attr(buf, "type") != "destructor" {
+        fail t.bad(buf, "type", .Destructor, "expected destructor")
+    }
+    if !is_destructor && name == "destroy" { fail t.bad(buf, "name", .Destructor, "destroy requires type=destructor") }
+    let op = messages.len()
+    if op > 65535 { fail t.error(.Limit, "opcode exceeds u16") }
+    if op > 0 { t.order(buf, since, messages[op - 1].since, messages[op - 1].line)? }
+    messages.push(MessageSpec { name, opcode: op.to_u16(), since, is_destructor, deprecated_since, args: [], line: t.line, col: t.col })
+}
+
+priv fn Element.entry(t: Element, buf: [u8], move name: str, version: u32, mut entries: Vec<EnumEntrySpec>) fails { SpecError } {
+    let value = t.attr(buf, "value")
+    if !valid_entry_value(value) { fail t.bad(buf, "value", .Number, "expected decimal or hexadecimal u32") }
+    let since = t.version(buf, "since", 1, version, .Since)?
+    let deprecated_since = t.version(buf, "deprecated-since", since + 1, version, .DeprecatedSince)?
+    if !entries.is_empty() {
+        let last = entries.len() - 1
+        t.order(buf, since, entries[last].since, entries[last].line)?
+    }
+    entries.push(EnumEntrySpec { name, value, since, deprecated_since, line: t.line, col: t.col })
+}
+
+// Keep references in XML order even when requests and events interleave.
+priv struct EnumUse {
+    priv target: str
+    priv key: str
+    priv unsigned: bool
+    priv line: u32
+    priv col: u32
+}
+
+priv struct Document {
+    priv spec: ProtocolSpec
+    priv roots: Map<str, u32>
+    priv members: Map<str, u32>
+    priv fields: Map<str, u32>
+    priv uses: Vec<EnumUse>
+    priv bitfields: Map<str, bool>
+    priv event: bool = false
+}
+
+priv fn Document.open(mut doc: Document, t: Element, buf: [u8]) fails { SpecError } {
+    if t.tag == "copyright" { return t.attributes(buf, [], [])? }
+    if t.tag == "description" { return t.attributes(buf, ["summary"], [])? }
+    if t.tag == "protocol" {
+        t.attributes(buf, ["name"], [])?
+        doc.spec.name = t.name(buf, mut doc.roots)?
+        return
+    }
+    if t.tag == "interface" {
+        t.attributes(buf, ["name", "version"], ["frozen"])?
+        let name = t.name(buf, mut doc.roots)?
+        let version = t.version(buf, "version", 1, 2147483647, .Version)?
+        let frozen = t.flag(buf, "frozen", .Frozen)?
+        if frozen && version != 1 { fail t.bad(buf, "frozen", .Frozen, "requires version 1") }
+        doc.members = Map.new()
+        doc.spec.interfaces.push(InterfaceSpec { name, version, frozen, requests: [], events: [], enums: [], line: t.line, col: t.col })
+        return
+    }
+    let i = doc.spec.interfaces.len() - 1
+    let version = doc.spec.interfaces[i].version
+    if t.tag == "request" || t.tag == "event" {
+        t.attributes(buf, ["name"], ["type", "since", "deprecated-since"])?
+        let name = t.name(buf, mut doc.members)?
+        doc.fields = Map.new()
+        doc.event = t.tag == "event"
+        if doc.event { t.message(buf, move name, version, mut doc.spec.interfaces[i].events)? }
+        else { t.message(buf, move name, version, mut doc.spec.interfaces[i].requests)? }
+    } else if t.tag == "enum" {
+        t.attributes(buf, ["name"], ["since", "bitfield"])?
+        let name = t.name(buf, mut doc.members)?
+        let since = t.version(buf, "since", 1, version, .Since)?
+        let bitfield = t.flag(buf, "bitfield", .Enum)?
+        doc.fields = Map.new()
+        doc.bitfields.insert("${doc.spec.interfaces[i].name}.$name", bitfield)
+        doc.spec.interfaces[i].enums.push(EnumSpec { name, since, bitfield, entries: [], line: t.line, col: t.col })
+    } else if t.tag == "entry" {
+        t.attributes(buf, ["name", "value"], ["summary", "since", "deprecated-since"])?
+        let name = t.name(buf, mut doc.fields)?
+        let j = doc.spec.interfaces[i].enums.len() - 1
+        t.entry(buf, move name, version, mut doc.spec.interfaces[i].enums[j].entries)?
+    } else {
+        t.attributes(buf, ["name", "type"], ["summary", "interface", "allow-null", "enum"])?
+        let name = t.name(buf, mut doc.fields)?
+        if doc.event {
+            let j = doc.spec.interfaces[i].events.len() - 1
+            t.argument(buf, name, true, mut doc.spec.interfaces[i].events[j].args)?
+        } else {
+            let j = doc.spec.interfaces[i].requests.len() - 1
+            t.argument(buf, name, false, mut doc.spec.interfaces[i].requests[j].args)?
+        }
+        if t.has(buf, "enum") {
+            let raw = t.attr(buf, "enum")
+            let key = if raw.contains(".") { raw.clone() } else { "${doc.spec.interfaces[i].name}.$raw" }
+            let target = key.split(".")[0].clone()
+            doc.uses.push(EnumUse { target, key, unsigned: t.attr(buf, "type") == "uint", line: t.line, col: t.column(buf, "enum") })
+        }
+    }
+}
+
+priv fn Document.resolve(doc: Document) fails { SpecError } {
+    for u in doc.uses {
+        if !doc.roots.contains("interface:${u.target}") { continue }
+        let .Some(bits) = doc.bitfields.lookup(u.key) else {
+            fail SpecError { rule: .EnumRef, line: u.line, col: u.col, detail: "unknown enum ${u.key}" }
+        }
+        if bits && !u.unsigned {
+            fail SpecError { rule: .EnumRef, line: u.line, col: u.col, detail: "bitfield ${u.key} requires uint" }
+        }
+    }
+}
+
+priv fn bom_at(buf: [u8], i: u64) -> bool {
+    i + 3 <= buf.len() && buf[i] == 239 && buf[i + 1] == 187 && buf[i + 2] == 191
+}
+
+/// Validates the complete protocol before handing any specification to codegen.
 pub fn parse_protocol_xml(xml_bytes: [u8]) -> ProtocolSpec fails { SpecError } {
     let s = xml.Scanner.new()
     s.push(xml_bytes)
     s.finish()
-
-    let proto_name: str = ""
-    let interfaces: Vec<InterfaceSpec> = []
-
-    let in_iface = false
-    let cur_iface = InterfaceSpec { name: "", version: 1u32, requests: [], events: [], enums: [] }
-
-    let msg_kind = ParseMsgKind.None
-    let cur_msg = MessageSpec { name: "", opcode: 0u16, since: 1u32, is_destructor: false, args: [] }
-
-    let in_enum = false
-    let cur_enum = EnumSpec { name: "", since: 1u32, bitfield: false, entries: [] }
-
+    let doc = Document {
+        spec: ProtocolSpec { name: "", interfaces: [] }, roots: Map.new(), members: Map.new(),
+        fields: Map.new(), uses: [], bitfields: Map.new(),
+    }
+    let stack: Vec<Element> = []
+    let line: u32 = 1
+    let col: u32 = 1
+    let first: u64 = if bom_at(xml_bytes, 0) { 3 } else { 0 }
     loop {
-        let step = try {
-            s.next()?
-        } catch {
-            e => fail scan_error(xml_bytes, e),
+        let step = try { s.next()? } catch { e => fail scan_error(xml_bytes, e) }
+        if step is .Eof { break }
+        let .Token { token } = step else {
+            fail spec_error(xml_bytes, s.offset(), s.offset(), .Xml, "incomplete XML")
         }
-        match step {
-            .NeedMore | .Eof => break
-            .Token { token } => {
-                let buf = s.buffer()
-                if token.kind is .StartTag || token.kind is .EmptyTag {
-                    let is_empty = token.kind is .EmptyTag
-                    if token.named(buf, "protocol") {
-                        proto_name = req_attr(token, buf, "protocol", "name")?
-                    } else if token.named(buf, "interface") {
-                        let name = req_attr(token, buf, "interface", "name")?
-                        let ver = opt_u32_attr(token, buf, "interface", "version", 1u32)?
-                        let iface = InterfaceSpec { name, version: ver, requests: [], events: [], enums: [] }
-                        if is_empty {
-                            interfaces.push(move iface)
-                        } else {
-                            cur_iface = move iface
-                            in_iface = true
-                        }
-                    } else if token.named(buf, "request") && in_iface {
-                        let name = req_attr(token, buf, "request", "name")?
-                        let since = opt_u32_attr(token, buf, "request", "since", 1u32)?
-                        let is_dtor = opt_attr(token, buf, "type") == "destructor"
-                        let op = cur_iface.requests.len().to_u16()
-                        let m = MessageSpec { name, opcode: op, since, is_destructor: is_dtor, args: [] }
-                        if is_empty {
-                            cur_iface.requests.push(move m)
-                        } else {
-                            cur_msg = move m
-                            msg_kind = .Request
-                        }
-                    } else if token.named(buf, "event") && in_iface {
-                        let name = req_attr(token, buf, "event", "name")?
-                        let since = opt_u32_attr(token, buf, "event", "since", 1u32)?
-                        let is_dtor = opt_attr(token, buf, "type") == "destructor"
-                        let op = cur_iface.events.len().to_u16()
-                        let m = MessageSpec { name, opcode: op, since, is_destructor: is_dtor, args: [] }
-                        if is_empty {
-                            cur_iface.events.push(move m)
-                        } else {
-                            cur_msg = move m
-                            msg_kind = .Event
-                        }
-                    } else if token.named(buf, "arg") && !(msg_kind is .None) {
-                        let name = req_attr(token, buf, "arg", "name")?
-                        let kind = parse_arg_kind(token, buf)?
-                        let iface = opt_attr(token, buf, "interface")
-                        let allow_null = opt_attr(token, buf, "allow-null") == "true"
-                        let enum_ref = opt_attr(token, buf, "enum")
-                        cur_msg.args.push(ArgSpec { name, kind, interface: iface, allow_null, enum_ref })
-                    } else if token.named(buf, "enum") && in_iface {
-                        let name = req_attr(token, buf, "enum", "name")?
-                        let since = opt_u32_attr(token, buf, "enum", "since", 1u32)?
-                        let bitfield = opt_attr(token, buf, "bitfield") == "true"
-                        let en = EnumSpec { name, since, bitfield, entries: [] }
-                        if is_empty {
-                            cur_iface.enums.push(move en)
-                        } else {
-                            cur_enum = move en
-                            in_enum = true
-                        }
-                    } else if token.named(buf, "entry") && in_enum {
-                        let name = req_attr(token, buf, "entry", "name")?
-                        let value = req_attr(token, buf, "entry", "value")?
-                        let since = opt_u32_attr(token, buf, "entry", "since", 1u32)?
-                        cur_enum.entries.push(EnumEntrySpec { name, value, since })
-                    }
-                } else if token.kind is .EndTag {
-                    if token.named(buf, "request") && msg_kind is .Request {
-                        let finished = std.mem.replace(
-                            mut cur_msg,
-                            MessageSpec { name: "", opcode: 0u16, since: 1u32, is_destructor: false, args: [] },
-                        )
-                        cur_iface.requests.push(move finished)
-                        msg_kind = .None
-                    } else if token.named(buf, "event") && msg_kind is .Event {
-                        let finished = std.mem.replace(
-                            mut cur_msg,
-                            MessageSpec { name: "", opcode: 0u16, since: 1u32, is_destructor: false, args: [] },
-                        )
-                        cur_iface.events.push(move finished)
-                        msg_kind = .None
-                    } else if token.named(buf, "enum") && in_enum {
-                        let finished = std.mem.replace(
-                            mut cur_enum,
-                            EnumSpec { name: "", since: 1u32, bitfield: false, entries: [] },
-                        )
-                        cur_iface.enums.push(move finished)
-                        in_enum = false
-                    } else if token.named(buf, "interface") && in_iface {
-                        let finished = std.mem.replace(
-                            mut cur_iface,
-                            InterfaceSpec { name: "", version: 1u32, requests: [], events: [], enums: [] },
-                        )
-                        interfaces.push(move finished)
-                        in_iface = false
-                    }
+        let tag = std.text.from_utf8_lossy(token.qualified(xml_bytes))
+        let t = Element { tag, token, line, col }
+        let depth = stack.len()
+        let prose = depth > 0 && (stack[depth - 1].tag == "description" || stack[depth - 1].tag == "copyright")
+        for i in token.start..token.end {
+            let c = xml_bytes[i]
+            // pkg/xml leaves unrecognised references untouched. With DTDs
+            // forbidden the only valid ones are numeric and predefined.
+            if c == '&' && (token.kind is .Text || token.kind is .StartTag || token.kind is .EmptyTag) {
+                let end = i + 1
+                while end < token.end && xml_bytes[end] != ';' && xml_bytes[end] != '&' { end += 1 }
+                if end == token.end || xml_bytes[end] != ';' || xml.decode(xml_bytes[i..end + 1]).len() >= end + 1 - i {
+                    fail spec_error(xml_bytes, i, i, .Xml, "invalid entity reference")
                 }
             }
+            if i != 0 && c == 239 && bom_at(xml_bytes, i) {
+                fail spec_error(xml_bytes, i, i, .Structure, "misplaced BOM")
+            }
+            if token.kind is .Text && !prose && i >= first && c != 9 && c != 10 && c != 13 && c != 32 {
+                fail spec_error(xml_bytes, i, i, .Structure, "unexpected character data")
+            }
+            if c == 10 {
+                line += 1
+                col = 1
+            } else { col += 1 }
+        }
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                if depth == 0 {
+                    if !doc.spec.name.is_empty() { fail t.error(.Xml, "multiple root elements") }
+                    if t.tag != "protocol" { fail t.error(.Structure, "expected <protocol>") }
+                } else { stack[depth - 1].accept(t)? }
+                doc.open(t, xml_bytes)?
+                if token.kind is .EmptyTag { t.close()? } else { stack.push(move t) }
+            }
+            .EndTag => {
+                let top = try { stack.pop()? } catch { NotFound {} => fail t.error(.Xml, "unexpected end tag") }
+                if top.tag != t.tag { fail t.error(.Xml, "expected </${top.tag}>") }
+                top.close()?
+            }
+            .Declaration => fail t.error(.Structure, "DOCTYPE and declarations are unsupported")
+            .Cdata => if !prose { fail t.error(.Structure, "unexpected CDATA") }
+            .Pi => if t.tag == "xml" && token.start != first { fail t.error(.Xml, "misplaced XML declaration") }
+            .Text | .Comment => ()
         }
     }
-
-    let spec = ProtocolSpec { name: proto_name, interfaces }
-    validate_codegen_symbols(spec)?
-    spec
-}
-
-priv fn req_attr(tok: xml.Token, buf: [u8], tag: str, attr_name: str) -> str fails { SpecError } {
-    match tok.attr(buf, attr_name) {
-        .Some(a) => a.value(buf)
-        .None => fail spec_error(buf, tok.start, tok.start, .Attribute, "<$tag> requires $attr_name")
-    }
-}
-
-priv fn opt_attr(tok: xml.Token, buf: [u8], attr_name: str) -> str {
-    match tok.attr(buf, attr_name) {
-        .Some(a) => a.value(buf)
-        .None => ""
-    }
-}
-
-priv fn opt_u32_attr(tok: xml.Token, buf: [u8], tag: str, attr_name: str, fallback: u32) -> u32 fails { SpecError } {
-    let .Some(attr) = tok.attr(buf, attr_name) else { return fallback }
-    let raw = attr.value(buf)
-    if raw.is_empty() {
-        return fallback
-    }
-    try {
-        std.num.parse_u64(raw)?.to_u32()
-    } catch {
-        std.Malformed { .. } | std.Overflow {} => {
-            fail spec_error(buf, tok.start, attr.name_start, .Number, "invalid <$tag> $attr_name: $raw")
-        }
-    }
-}
-
-priv fn parse_arg_kind(tok: xml.Token, buf: [u8]) -> ArgKind fails { SpecError } {
-    let .Some(attr) = tok.attr(buf, "type") else {
-        fail spec_error(buf, tok.start, tok.start, .Attribute, "<arg> requires type")
-    }
-    let s = attr.value(buf)
-    if s == "int" { .Int }
-    else if s == "uint" { .Uint }
-    else if s == "fixed" { .Fixed }
-    else if s == "string" { .String }
-    else if s == "object" { .Object }
-    else if s == "new_id" { .NewId }
-    else if s == "array" { .Array }
-    else if s == "fd" { .Fd }
-    else { fail spec_error(buf, tok.start, attr.name_start, .ArgType, "unknown argument type: $s") }
+    if !stack.is_empty() { fail stack[stack.len() - 1].error(.Xml, "unclosed element") }
+    if doc.spec.name.is_empty() { fail SpecError { rule: .Xml, line, col, detail: "missing root element" } }
+    doc.resolve()?
+    validate_codegen_symbols(doc.spec)?
+    doc.spec
 }
