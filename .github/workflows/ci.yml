@@ -43,7 +43,7 @@ jobs:
         run: |
           ver="$(nix develop --accept-flake-config -c blood --version)"
           echo "$ver"
-          echo "$ver" | grep -q '^blood 0\.0\.26 '
+          echo "$ver" | grep -q '^blood 0\.0\.28 '
 
       - name: Fetch Blood packages
         run: nix develop --accept-flake-config -c blood pkg fetch
