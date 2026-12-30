@@ -663,3 +663,53 @@ test "screencopy DMA-BUF: destruction, completion mismatches, refusal and discon
         }
     }
 }
+
+test "screencopy: capture_output_region converts logical coordinates to physical pixels by output scale" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("sc")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        c.apply_output_change(HUMAN, .Updated(OutputDescriptor { width: 3840, height: 2160, scale_x120: 240, ..screen(1, "human-1") }))?
+        let p = join_desktop(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut p)
+        // Scale 2.0: full logical 1920x1080 -> full physical 3840x2160; partial; negative origin; i32::MAX fails.
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output_region(mut w, SC_WLR, 50, 0, PEER_OUTPUT, 0, 0, 1920, 1080)?
+                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output_region(mut w, SC_WLR, 51, 0, PEER_OUTPUT, 100, 50, 400, 300)?
+                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output_region(mut w, SC_WLR, 52, 0, PEER_OUTPUT, -1, -2, 6, 8)?
+                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output_region(mut w, SC_WLR, 53, 0, PEER_OUTPUT, std.i32.MAX, 0, 8, 1)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        assert peer_arg(p, 50, 0, 1)? == 3840 && peer_arg(p, 50, 0, 2)? == 2160
+        assert peer_arg(p, 51, 0, 1)? == 800 && peer_arg(p, 51, 0, 2)? == 600
+        assert peer_arg(p, 52, 0, 1)? == 10 && peer_arg(p, 52, 0, 2)? == 12
+        assert sc_opcodes(p, 53) == [3]
+        assert c.desktop.captures.values_view().any({ f => f.object == 50 && f.request.r#region == Rect { x: 0, y: 0, width: 3840, height: 2160 } })
+        assert c.desktop.captures.values_view().any({ f => f.object == 51 && f.request.r#region == Rect { x: 200, y: 100, width: 800, height: 600 } })
+        assert c.desktop.captures.values_view().any({ f => f.object == 52 && f.request.r#region == Rect { x: 0, y: 0, width: 10, height: 12 } })
+        p.log.clear()
+        // Fractional scale 1.5x (scale_x120 = 180).
+        c.apply_output_change(HUMAN, .Updated(OutputDescriptor { width: 3840, height: 2160, scale_x120: 180, ..screen(1, "human-1") }))?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output_region(mut w, SC_WLR, 54, 0, PEER_OUTPUT, 0, 0, 2560, 1440)?
+                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output_region(mut w, SC_WLR, 55, 0, PEER_OUTPUT, 1, 1, 1, 1)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        assert peer_arg(p, 54, 0, 1)? == 3840 && peer_arg(p, 54, 0, 2)? == 2160
+        assert peer_arg(p, 55, 0, 1)? == 2 && peer_arg(p, 55, 0, 2)? == 2
+        assert c.desktop.captures.values_view().any({ f => f.object == 55 && f.request.r#region == Rect { x: 1, y: 1, width: 2, height: 2 } })
+    }
+}

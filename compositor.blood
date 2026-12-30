@@ -5740,6 +5740,29 @@ priv fn clip_capture(r: Rect, bounds: Rect) -> Option<Rect> {
     .Some(Rect { x, y, width: right.to_i32() - x, height: bottom.to_i32() - y })
 }
 
+priv fn div_floor_120(n: i64) -> i64 {
+    let q = n / 120
+    if n % 120 < 0 { q - 1 } else { q }
+}
+
+priv fn div_ceil_120(n: i64) -> i64 {
+    let q = n / 120
+    if n % 120 > 0 { q + 1 } else { q }
+}
+
+/// Converts output-local logical coordinates (`zwlr_screencopy_manager_v1.capture_output_region`)
+/// into physical output pixels and clips to the output mode.
+priv fn clip_capture_logical(r: Rect, desc: OutputDescriptor) -> Option<Rect> {
+    if r.width <= 0 || r.height <= 0 { return .None }
+    let s = desc.scale_x120.to_i64()
+    let x0 = std.num.max(0i64, div_floor_120(r.x.to_i64() * s))
+    let y0 = std.num.max(0i64, div_floor_120(r.y.to_i64() * s))
+    let x1 = std.num.min(desc.width.to_i64(), div_ceil_120((r.x.to_i64() + r.width.to_i64()) * s))
+    let y1 = std.num.min(desc.height.to_i64(), div_ceil_120((r.y.to_i64() + r.height.to_i64()) * s))
+    if x1 <= x0 || y1 <= y0 { return .None }
+    .Some(Rect { x: x0.to_i32(), y: y0.to_i32(), width: (x1 - x0).to_i32(), height: (y1 - y0).to_i32() })
+}
+
 priv fn Compositor.on_screencopy(mut c: Compositor, at: Target, q: bwl.proto.wlr_screencopy_v1.ZwlrScreencopyManagerV1Request)
     needs { SocketIo } fails { Fault } {
     match q {
@@ -5756,8 +5779,11 @@ priv fn Compositor.offer_capture(mut c: Compositor, at: Target, frame: u32, outp
     compositor_add_object(mut c, at.client, frame, bwl.proto.wlr_screencopy_v1.ZWLR_SCREENCOPY_FRAME_V1_INTERFACE, at.version, tag)?
     let name = compositor_output_arg(c, at.client, output) ?? 0
     if compositor_output_desc(c, at.client, name) is .Some(desc) {
-        let full = full_capture(desc)
-        if clip_capture(area ?? full, full) is .Some(r#region) && r#region.width <= std.i32.MAX / 4 {
+        let clipped: Option<Rect> = match area {
+            .Some(r) => clip_capture_logical(r, desc)
+            .None => if desc.width > 0 && desc.height > 0 { .Some(full_capture(desc)) } else { .None }
+        }
+        if clipped is .Some(r#region) && r#region.width <= std.i32.MAX / 4 {
             c.track_capture(at.client, frame, tag, name, desc.id, r#region, overlay, .None)
             let (width, height) = (r#region.width.to_u32(), r#region.height.to_u32())
             let formats = Set.new<u32>()
