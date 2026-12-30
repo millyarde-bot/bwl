@@ -8,8 +8,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE="${1:-write}"
-if [ "$MODE" != "write" ] && [ "$MODE" != "--check" ]; then
-  echo "usage: $0 [--check]" >&2
+if [ "$MODE" != "write" ] && [ "$MODE" != "--check" ] && [ "$MODE" != "--list-specs" ] && [ "$MODE" != "--build-generator" ]; then
+  echo "usage: $0 [--check | --list-specs | --build-generator PATH]" >&2
   exit 2
 fi
 
@@ -17,24 +17,6 @@ fi
 : "${BWL_WAYLAND_PROTOCOLS_DIR:?BWL_WAYLAND_PROTOCOLS_DIR must be set (run inside nix develop)}"
 : "${BWL_WLR_PROTOCOLS_DIR:?BWL_WLR_PROTOCOLS_DIR must be set (run inside nix develop)}"
 : "${BWL_VIRTUAL_KEYBOARD_XML:?BWL_VIRTUAL_KEYBOARD_XML must be set (run inside nix develop)}"
-
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/bwl-regen.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
-
-GEN_WS="$WORK/bwl-gen-ws"
-mkdir -p "$GEN_WS"
-# Stage bwl without .git/.blood and add a thin main() wrapper so bwl stays a pure library package.
-(cd "$ROOT" && tar --exclude='.git' --exclude='.blood' -cf - .) | (cd "$GEN_WS" && tar -xf -)
-cat > "$GEN_WS/gen_bin.blood" <<'BLOOD'
-namespace bwl.gen
-
-pub fn main() -> u8 {
-    provide { std.sys.Host } { bwl.gen_main() }
-}
-BLOOD
-
-GEN_BIN="$WORK/bwl-gen"
-(cd "$GEN_WS" && blood build --dev bwl.gen.main -o "$GEN_BIN")
 
 SPECS=(
   "$BWL_WAYLAND_PROTOCOLS_DIR/staging/alpha-modifier/alpha-modifier-v1.xml|alpha_modifier_v1.blood|bwl.proto.alpha_modifier_v1"
@@ -82,6 +64,34 @@ SPECS=(
   "$BWL_WAYLAND_PROTOCOLS_DIR/staging/xdg-toplevel-tag/xdg-toplevel-tag-v1.xml|xdg_toplevel_tag_v1.blood|bwl.proto.xdg_toplevel_tag_v1"
 )
 
+if [ "$MODE" = "--list-specs" ]; then
+  printf '%s\n' "${SPECS[@]}"
+  exit 0
+fi
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/bwl-regen.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+
+GEN_WS="$WORK/bwl-gen-ws"
+mkdir -p "$GEN_WS"
+# Stage bwl without .git/.blood and add a thin main() wrapper so bwl stays a pure library package.
+(cd "$ROOT" && tar --exclude='.git' --exclude='.blood' -cf - .) | (cd "$GEN_WS" && tar -xf -)
+cat > "$GEN_WS/gen_bin.blood" <<'BLOOD'
+namespace bwl.gen
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { bwl.gen_main() }
+}
+BLOOD
+
+GEN_BIN="$WORK/bwl-gen"
+(cd "$GEN_WS" && blood build --dev bwl.gen.main -o "$GEN_BIN")
+
+if [ "$MODE" = "--build-generator" ]; then
+  cp "$GEN_BIN" "${2:?expected generator output path}"
+  exit 0
+fi
+
 generate_into() {
   local dir="$1"
   mkdir -p "$dir"
@@ -92,7 +102,13 @@ generate_into() {
 }
 
 if [ "$MODE" = "write" ]; then
-  generate_into "$ROOT/proto"
+  generate_into "$WORK/generated"
+  # Exchange directories on one filesystem. Preserve documentation and other non-generated files.
+  stage="$(mktemp -d "$ROOT/.proto-stage.XXXXXX")"
+  trap 'rm -rf "$WORK" "$stage"' EXIT
+  cp -a "$ROOT/proto" "$stage/proto"
+  cp --remove-destination "$WORK/generated/"*.blood "$stage/proto/"
+  mv --exchange --no-copy -T "$stage/proto" "$ROOT/proto"
   echo "regen-proto: wrote ${#SPECS[@]} protocol modules into proto/"
   exit 0
 fi

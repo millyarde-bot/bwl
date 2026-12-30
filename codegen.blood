@@ -27,10 +27,105 @@ pub fn validate_codegen_symbols(spec: ProtocolSpec) fails { SpecError } {
     if first_symbol_error(spec) is .Some(e) { fail e }
 }
 
-// Wave 2: use the emitter's mangling helpers and return the first collision in source order.
+// Direction and enum vectors are separate, so visit order need not be XML order.
+@derive(Copy)
+priv struct SymbolSite {
+    priv line: u32
+    priv col: u32
+}
+
+priv fn before_site(a: SymbolSite, b: SymbolSite) -> bool {
+    a.line < b.line || (a.line == b.line && a.col < b.col)
+}
+
+priv fn report_symbol(mut first: Option<SpecError>, at: SymbolSite, rule: SpecRule, move detail: str) {
+    if first is .Some(e) {
+        if !before_site(at, SymbolSite { line: e.line, col: e.col }) { return }
+    }
+    first = .Some(SpecError { line: at.line, col: at.col, rule, detail })
+}
+
+priv fn declare_symbol(mut first: Option<SpecError>, mut seen: Map<str, SymbolSite>, move name: str, at: SymbolSite) {
+    if seen.lookup(name) is .Some(prev) {
+        let earlier = if before_site(prev, at) { prev } else { at }
+        let later = if before_site(prev, at) { at } else { prev }
+        report_symbol(mut first, later, .Symbol, "duplicate generated $name; first at line ${earlier.line}")
+        seen.insert(move name, earlier)
+    } else {
+        seen.insert(move name, at)
+    }
+}
+
 priv fn first_symbol_error(spec: ProtocolSpec) -> Option<SpecError> {
-    let _ = spec
-    .None
+    let first: Option<SpecError> = .None
+    let module: Map<str, SymbolSite> = Map.new()
+    for iface in spec.interfaces {
+        let site = SymbolSite { line: iface.line, col: iface.col }
+        let upper = upper_snake(iface.name)
+        declare_symbol(mut first, mut module, "${upper}_INTERFACE", site)
+        declare_symbol(mut first, mut module, "${upper}_VERSION", site)
+        for en in iface.enums {
+            for entry in en.entries {
+                let at = SymbolSite { line: entry.line, col: entry.col }
+                declare_symbol(mut first, mut module, entry_const(iface, en, entry), at)
+            }
+        }
+        for dir in [Direction.Request, Direction.Event] {
+            let msgs = messages_of(iface, dir)
+            if msgs.is_empty() { continue }
+            let ty = message_enum(iface, dir)
+            if ty.byte(0) < 'A' || ty.byte(0) > 'Z' {
+                report_symbol(mut first, site, .Symbol, "invalid generated type $ty")
+            }
+            declare_symbol(mut first, mut module, move ty, site)
+            declare_symbol(mut first, mut module, decoder_name(iface, dir), site)
+            if dir is .Request {
+                declare_symbol(mut first, mut module, since_name(iface), site)
+            }
+            let variants: Map<str, SymbolSite> = Map.new()
+            for i in 0..msgs.len() {
+                let msg = msgs[i]
+                let at = SymbolSite { line: msg.line, col: msg.col }
+                if i > 65535 {
+                    report_symbol(mut first, at, .Limit, "opcode exceeds u16")
+                    break
+                }
+                declare_symbol(mut first, mut module, opcode_const(iface, msg, dir), at)
+                declare_symbol(mut first, mut module, encoder_name(iface, msg), at)
+                let variant = pascal(msg.name)
+                if variant.is_empty() || variant.byte(0) < 'A' || variant.byte(0) > 'Z' || escape_word(variant) != variant {
+                    report_symbol(mut first, at, .Symbol, "invalid variant for ${msg.name}")
+                }
+                declare_symbol(mut first, mut variants, move variant, at)
+                let fields: Map<str, SymbolSite> = Map.new()
+                let locals: Map<str, SymbolSite> = Map.new()
+                let params: Map<str, SymbolSite> = Map.new()
+                for arg in msg.args {
+                    let pos = SymbolSite { line: arg.line, col: arg.col }
+                    declare_symbol(mut first, mut fields, escape_word(arg.name), pos)
+                    declare_symbol(mut first, mut locals, decoder_local(arg.name), pos)
+                    declare_symbol(mut first, mut params, encoder_param(arg.name), pos)
+                }
+            }
+        }
+    }
+    first
+}
+
+priv fn entry_const(iface: InterfaceSpec, en: EnumSpec, entry: EnumEntrySpec) -> str {
+    "${upper_snake(iface.name)}_${upper_snake(en.name)}_${upper_snake(entry.name)}"
+}
+
+priv fn decoder_name(iface: InterfaceSpec, dir: Direction) -> str {
+    "decode_${iface.name}_${word_of(dir)}"
+}
+
+priv fn encoder_name(iface: InterfaceSpec, msg: MessageSpec) -> str {
+    "encode_${iface.name}_${msg.name}"
+}
+
+priv fn since_name(iface: InterfaceSpec) -> str {
+    "${iface.name}_request_since"
 }
 
 /// Generates one Blood source file declaring namespace `ns` with bindings for every interface.
@@ -54,12 +149,11 @@ priv fn push_constants(mut out: str, iface: InterfaceSpec) {
     push_opcodes(mut out, iface, .Request)
     push_opcodes(mut out, iface, .Event)
     for en in iface.enums {
-        let enum_upper = upper_snake(en.name)
         let what = if en.bitfield { "bitfield" } else { "enum" }
         out.push("\n")
         for entry in en.entries {
             out.push("/// `${entry.name}` of $what `${iface.name}.${en.name}`${since_note(entry.since)}.\n")
-            out.push("pub const ${upper}_${enum_upper}_${upper_snake(entry.name)}: u32 = ${entry.value}u32\n")
+            out.push("pub const ${entry_const(iface, en, entry)}: u32 = ${entry.value}u32\n")
         }
     }
 }
@@ -116,7 +210,7 @@ priv fn push_message_enum(mut out: str, iface: InterfaceSpec, dir: Direction) {
 /// Writes the lookup of the version that brought each request. An object bound in an earlier one does not have it.
 priv fn push_since(mut out: str, iface: InterfaceSpec) {
     out.push("\n/// Version of `${iface.name}` that added the request `opcode`; `.None` means an unknown opcode.\n")
-    out.push("pub fn ${iface.name}_request_since(opcode: u16) -> Option<u32> {\n    match opcode {\n")
+    out.push("pub fn ${since_name(iface)}(opcode: u16) -> Option<u32> {\n    match opcode {\n")
     for msg in iface.requests {
         out.push("        ${opcode_const(iface, msg, .Request)} => .Some(${msg.since}u32)\n")
     }
@@ -127,7 +221,7 @@ priv fn push_decoder(mut out: str, iface: InterfaceSpec, dir: Direction) {
     let enum_name = message_enum(iface, dir)
     let word = word_of(dir)
     out.push("\n/// Decodes the arguments of one `${iface.name}` $word; `.None` means an unknown opcode.\n")
-    out.push("pub fn decode_${iface.name}_$word(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<$enum_name> fails { bwl.WireError } {\n")
+    out.push("pub fn ${decoder_name(iface, dir)}(opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32]) -> Option<$enum_name> fails { bwl.WireError } {\n")
     out.push("    match opcode {\n")
     for msg in messages_of(iface, dir) {
         let variant = pascal(msg.name)
@@ -159,7 +253,7 @@ priv fn push_decoder(mut out: str, iface: InterfaceSpec, dir: Direction) {
 
 priv fn push_encoder(mut out: str, iface: InterfaceSpec, msg: MessageSpec, dir: Direction) {
     out.push("\n/// Appends one complete `${iface.name}.${msg.name}` ${word_of(dir)} for object `obj_id`.\n")
-    out.push("pub fn encode_${iface.name}_${msg.name}(mut w: bwl.WireWriter, obj_id: u32")
+    out.push("pub fn ${encoder_name(iface, msg)}(mut w: bwl.WireWriter, obj_id: u32")
     for arg in msg.args {
         out.push(", ${encoder_param(arg.name)}: ${param_type(arg)}")
     }

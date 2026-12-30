@@ -54,6 +54,9 @@ jobs:
       - name: Generator build & deterministic 2-pass protocol check
         run: nix develop --accept-flake-config -c bash scripts/regen-proto.sh --check
 
+      - name: Scanner oracle, diagnostics and atomic regeneration
+        run: nix develop --accept-flake-config -c bash scripts/test-scanner-oracle.sh
+
       - name: Stock libwayland and raw wire compatibility
         run: nix develop --accept-flake-config -c bash scripts/test-libwayland-interop.sh
 

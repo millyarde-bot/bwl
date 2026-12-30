@@ -27,3 +27,25 @@ nix develop --accept-flake-config -c bash scripts/regen-proto.sh --check
 ```
 
 Two consecutive regenerations into separate temporary directories must be byte-identical to each other and to every tracked `proto/*.blood` file (43 modules).
+
+Write mode stages the full set before exchanging the staged directory with
+`proto/` on the same filesystem (GNU `mv --exchange --no-copy`). A failed
+scan leaves the previous set intact.
+
+```sh
+nix develop --accept-flake-config -c bash scripts/test-scanner-oracle.sh
+nix develop --accept-flake-config -c bash scripts/test-scanner-oracle.sh --self-test
+```
+
+The oracle uses the regeneration list and compiles strict upstream scanner
+output in a temporary directory. Stable tablet-v2 supplies a link-only
+interface referenced by cursor-shape. The oracle compares 783 interface
+and message rows plus 580 enum values against emitted Blood, including
+request version lookups, event version comments and decoder nullability.
+Encoder checks account for shared unsigned, object and typed new-id writes.
+Object target types and deprecation metadata are not emitted in the bindings.
+
+The default run also checks the CLI and strict upstream outcomes for all
+79 fixtures, then exercises failed and successful regeneration in an isolated
+copy. The self-test mutates an opcode, request version, nullable read and
+enum value independently and requires a diff for each.

@@ -10,7 +10,6 @@ test "protocol scanner manifest matches the first diagnostic at its source line"
             if row.is_empty() || row.starts_with("file\t") { continue }
             let fields = row.split("\t")
             assert fields.len() == 4
-            if fields[2] == "symbol" { continue }
             let path = "$root/${fields[0]}"
             let data = std.sys.Fs.read(path)?
             match try parse_protocol_xml(data) {
@@ -26,7 +25,7 @@ test "protocol scanner manifest matches the first diagnostic at its source line"
                 }
             }
         }
-        assert valid == 5 && invalid == 70
+        assert valid == 5 && invalid == 74
     }
 }
 
@@ -76,4 +75,30 @@ test "scanner keeps deprecation and frozen metadata and resolves forward referen
     assert spec.interfaces[1].frozen
     assert (try parse_protocol_xml(input.replace("&amp;", "&unknown;"))).is_err()
     assert (try parse_protocol_xml(input.replace("uint", "int"))).is_err()
+}
+
+test "scanner checks variants and both local name scopes after mangling" {
+    for body in [
+        r#"<request name="set_x"/><request name="set__x"/>"#,
+        r#"<request name="self"/>"#,
+        r#"<request name="_9"/>"#,
+        r#"<event name="a"><arg name="r" type="uint"/><arg name="r_" type="uint"/></event>"#,
+        r#"<event name="a"><arg name="w" type="uint"/><arg name="w_" type="uint"/></event>"#,
+    ] {
+        let input = "<protocol name='p'><interface name='a' version='1'>$body</interface></protocol>"
+        let .Err(e) = try parse_protocol_xml(input) else { assert false }
+        assert e.rule == .Symbol
+    }
+}
+
+test "generated collisions report the second declaration in XML order" {
+    let input = """
+        <protocol name="p"><interface name="a" version="1">
+          <event name="same"/>
+          <request name="same"/>
+          <request name="_"/>
+        </interface></protocol>
+        """
+    let .Err(e) = try parse_protocol_xml(input) else { assert false }
+    assert e.rule == .Symbol && e.line == 3 && e.detail.contains("first at line 2")
 }
