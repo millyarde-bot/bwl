@@ -22,6 +22,8 @@ pub struct ArgSpec {
     pub interface: str
     pub allow_null: bool
     pub enum_ref: str
+    pub line: u32 = 0
+    pub col: u32 = 0
 }
 
 /// One `<request>` or `<event>` inside a Wayland `<interface>`.
@@ -32,6 +34,9 @@ pub struct MessageSpec {
     pub since: u32
     pub is_destructor: bool
     pub args: Vec<ArgSpec>
+    pub deprecated_since: u32 = 0
+    pub line: u32 = 0
+    pub col: u32 = 0
 }
 
 /// One `<entry>` inside a Wayland `<enum>`.
@@ -40,6 +45,9 @@ pub struct EnumEntrySpec {
     pub name: str
     pub value: str
     pub since: u32
+    pub deprecated_since: u32 = 0
+    pub line: u32 = 0
+    pub col: u32 = 0
 }
 
 /// One `<enum>` inside a Wayland `<interface>`.
@@ -49,6 +57,8 @@ pub struct EnumSpec {
     pub since: u32
     pub bitfield: bool
     pub entries: Vec<EnumEntrySpec>
+    pub line: u32 = 0
+    pub col: u32 = 0
 }
 
 /// One `<interface>` inside a Wayland `<protocol>`.
@@ -59,6 +69,9 @@ pub struct InterfaceSpec {
     pub requests: Vec<MessageSpec>
     pub events: Vec<MessageSpec>
     pub enums: Vec<EnumSpec>
+    pub frozen: bool = false
+    pub line: u32 = 0
+    pub col: u32 = 0
 }
 
 /// Parsed Wayland XML `<protocol>`.
@@ -68,14 +81,88 @@ pub struct ProtocolSpec {
     pub interfaces: Vec<InterfaceSpec>
 }
 
-/// Errors raised while parsing a Wayland XML protocol document.
+/// Classifies the first failure in a Wayland protocol document.
+@derive(Copy, std.Eq, std.Show)
+pub enum SpecRule {
+    Xml
+    Structure
+    Attribute
+    Identifier
+    Number
+    Version
+    Since
+    DeprecatedSince
+    Frozen
+    ArgType
+    AllowNull
+    EnumRef
+    Enum
+    Duplicate
+    Destructor
+    Symbol
+    Limit
+}
+
+/// Stable diagnostic code shared by the scanner and its fixture manifest.
+pub fn SpecRule.code(r: SpecRule) -> str {
+    match r {
+        .Xml => "xml"
+        .Structure => "structure"
+        .Attribute => "attribute"
+        .Identifier => "identifier"
+        .Number => "number"
+        .Version => "version"
+        .Since => "since"
+        .DeprecatedSince => "deprecated-since"
+        .Frozen => "frozen"
+        .ArgType => "arg-type"
+        .AllowNull => "allow-null"
+        .EnumRef => "enum-ref"
+        .Enum => "enum"
+        .Duplicate => "duplicate"
+        .Destructor => "destructor"
+        .Symbol => "symbol"
+        .Limit => "limit"
+    }
+}
+
+/// One-based element line and byte column of the offending attribute or tag.
 @derive(std.Eq, std.Show)
-pub enum XmlSpecError {
-    XmlScan { detail: str }
-    MissingAttr { tag: str, attr: str }
-    BadNumber { tag: str, attr: str, value: str }
-    UnknownArgType { value: str }
-    UnexpectedTag { tag: str }
+pub struct SpecError {
+    pub line: u32
+    pub col: u32
+    pub rule: SpecRule
+    pub detail: str
+}
+
+/// Formats one diagnostic without the trailing newline.
+pub fn SpecError.format(e: SpecError, path: str) -> str {
+    "$path:${e.line}:${e.col}: error[${e.rule.code()}]: ${e.detail}"
+}
+
+// Only scan the prefix on failure. For a multiline tag report the opening
+// line, but measure the attribute's column on its own line.
+priv fn spec_error(buf: [u8], start: u64, at: u64, rule: SpecRule, move detail: str) -> SpecError {
+    let line: u32 = 1
+    let line_start: u64 = 0
+    for i in 0..at {
+        if buf[i] == 10 {
+            if i < start { line += 1 }
+            line_start = i + 1
+        }
+    }
+    SpecError { line, col: (at - line_start + 1).to_u32(), rule, detail }
+}
+
+priv fn scan_error(buf: [u8], e: xml.Error) -> SpecError {
+    let offset = match e {
+        .Malformed { at, .. } => at
+        .Truncated { at } => at
+        .TooLarge { at, .. } => at
+        .TooManyAttributes { at, .. } => at
+        .WrongState { at } => at
+    }
+    spec_error(buf, offset, offset, .Xml, "$e")
 }
 
 @derive(Copy)
@@ -86,7 +173,7 @@ priv enum ParseMsgKind {
 }
 
 /// Parses an official Wayland XML protocol specification into a typed `ProtocolSpec`.
-pub fn parse_protocol_xml(xml_bytes: [u8]) -> ProtocolSpec fails { XmlSpecError } {
+pub fn parse_protocol_xml(xml_bytes: [u8]) -> ProtocolSpec fails { SpecError } {
     let s = xml.Scanner.new()
     s.push(xml_bytes)
     s.finish()
@@ -107,7 +194,7 @@ pub fn parse_protocol_xml(xml_bytes: [u8]) -> ProtocolSpec fails { XmlSpecError 
         let step = try {
             s.next()?
         } catch {
-            e => fail XmlSpecError.XmlScan { detail: "$e" },
+            e => fail scan_error(xml_bytes, e),
         }
         match step {
             .NeedMore | .Eof => break
@@ -153,8 +240,7 @@ pub fn parse_protocol_xml(xml_bytes: [u8]) -> ProtocolSpec fails { XmlSpecError 
                         }
                     } else if token.named(buf, "arg") && !(msg_kind is .None) {
                         let name = req_attr(token, buf, "arg", "name")?
-                        let ty_str = req_attr(token, buf, "arg", "type")?
-                        let kind = parse_arg_kind(ty_str)?
+                        let kind = parse_arg_kind(token, buf)?
                         let iface = opt_attr(token, buf, "interface")
                         let allow_null = opt_attr(token, buf, "allow-null") == "true"
                         let enum_ref = opt_attr(token, buf, "enum")
@@ -211,13 +297,15 @@ pub fn parse_protocol_xml(xml_bytes: [u8]) -> ProtocolSpec fails { XmlSpecError 
         }
     }
 
-    ProtocolSpec { name: proto_name, interfaces }
+    let spec = ProtocolSpec { name: proto_name, interfaces }
+    validate_codegen_symbols(spec)?
+    spec
 }
 
-priv fn req_attr(tok: xml.Token, buf: [u8], tag: str, attr_name: str) -> str fails { XmlSpecError } {
+priv fn req_attr(tok: xml.Token, buf: [u8], tag: str, attr_name: str) -> str fails { SpecError } {
     match tok.attr(buf, attr_name) {
         .Some(a) => a.value(buf)
-        .None => fail XmlSpecError.MissingAttr { tag: tag.clone(), attr: attr_name.clone() }
+        .None => fail spec_error(buf, tok.start, tok.start, .Attribute, "<$tag> requires $attr_name")
     }
 }
 
@@ -228,8 +316,9 @@ priv fn opt_attr(tok: xml.Token, buf: [u8], attr_name: str) -> str {
     }
 }
 
-priv fn opt_u32_attr(tok: xml.Token, buf: [u8], tag: str, attr_name: str, fallback: u32) -> u32 fails { XmlSpecError } {
-    let raw = opt_attr(tok, buf, attr_name)
+priv fn opt_u32_attr(tok: xml.Token, buf: [u8], tag: str, attr_name: str, fallback: u32) -> u32 fails { SpecError } {
+    let .Some(attr) = tok.attr(buf, attr_name) else { return fallback }
+    let raw = attr.value(buf)
     if raw.is_empty() {
         return fallback
     }
@@ -237,12 +326,16 @@ priv fn opt_u32_attr(tok: xml.Token, buf: [u8], tag: str, attr_name: str, fallba
         std.num.parse_u64(raw)?.to_u32()
     } catch {
         std.Malformed { .. } | std.Overflow {} => {
-            fail XmlSpecError.BadNumber { tag: tag.clone(), attr: attr_name.clone(), value: raw }
+            fail spec_error(buf, tok.start, attr.name_start, .Number, "invalid <$tag> $attr_name: $raw")
         }
     }
 }
 
-priv fn parse_arg_kind(s: str) -> ArgKind fails { XmlSpecError } {
+priv fn parse_arg_kind(tok: xml.Token, buf: [u8]) -> ArgKind fails { SpecError } {
+    let .Some(attr) = tok.attr(buf, "type") else {
+        fail spec_error(buf, tok.start, tok.start, .Attribute, "<arg> requires type")
+    }
+    let s = attr.value(buf)
     if s == "int" { .Int }
     else if s == "uint" { .Uint }
     else if s == "fixed" { .Fixed }
@@ -251,5 +344,5 @@ priv fn parse_arg_kind(s: str) -> ArgKind fails { XmlSpecError } {
     else if s == "new_id" { .NewId }
     else if s == "array" { .Array }
     else if s == "fd" { .Fd }
-    else { fail XmlSpecError.UnknownArgType { value: s.clone() } }
+    else { fail spec_error(buf, tok.start, attr.name_start, .ArgType, "unknown argument type: $s") }
 }

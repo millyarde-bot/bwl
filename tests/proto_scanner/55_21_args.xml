@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="p">
+  <interface name="a" version="3">
+    <request name="r">
+      <arg name="a0" type="int"/>
+      <arg name="a1" type="int"/>
+      <arg name="a2" type="int"/>
+      <arg name="a3" type="int"/>
+      <arg name="a4" type="int"/>
+      <arg name="a5" type="int"/>
+      <arg name="a6" type="int"/>
+      <arg name="a7" type="int"/>
+      <arg name="a8" type="int"/>
+      <arg name="a9" type="int"/>
+      <arg name="a10" type="int"/>
+      <arg name="a11" type="int"/>
+      <arg name="a12" type="int"/>
+      <arg name="a13" type="int"/>
+      <arg name="a14" type="int"/>
+      <arg name="a15" type="int"/>
+      <arg name="a16" type="int"/>
+      <arg name="a17" type="int"/>
+      <arg name="a18" type="int"/>
+      <arg name="a19" type="int"/>
+      <arg name="a20" type="int"/>
+    </request>
+  </interface>
+</protocol>

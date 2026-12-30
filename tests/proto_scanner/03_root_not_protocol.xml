@@ -1,0 +1,3 @@
+<interface name="a" version="1">
+<request name="r"/>
+</interface>

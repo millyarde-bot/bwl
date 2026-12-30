@@ -1,7 +1,7 @@
 /// Wire round trips for the capture and input-injection protocol modules a desktop-automation client uses.
 namespace bwl
 
-priv fn assert_fresh(root: str, suffix: str, module: str) needs { std.sys.Env, std.sys.Fs } fails { NotFound, std.Malformed, std.sys.IoError, XmlSpecError } {
+priv fn assert_fresh(root: str, suffix: str, module: str) needs { std.sys.Env, std.sys.Fs } fails { NotFound, std.Malformed, std.sys.IoError, SpecError } {
     let .Some(dir) = std.sys.Env.var(root) else { fail NotFound {} }
     let spec = parse_protocol_xml(std.sys.Fs.read("$dir$suffix")?)?
     assert codegen_protocol(spec, "bwl.proto.$module") == std.sys.Fs.read_text("proto/${module}.blood")?

@@ -1,6 +1,6 @@
 namespace bwl
 
-priv fn load_spec(path: str) -> ProtocolSpec needs { std.sys.Fs } fails { std.sys.IoError, XmlSpecError } {
+priv fn load_spec(path: str) -> ProtocolSpec needs { std.sys.Fs } fails { std.sys.IoError, SpecError } {
     parse_protocol_xml(std.sys.Fs.read(path)?)?
 }
 
@@ -341,4 +341,27 @@ test "codegen tells since when an interface has each request, and nothing of one
     assert bwl.proto.wayland.wl_surface_request_since(bwl.proto.wayland.WL_SURFACE_REQ_COMMIT) == .Some(1)
     assert bwl.proto.wayland.wl_surface_request_since(bwl.proto.wayland.WL_SURFACE_REQ_OFFSET) == .Some(5)
     assert bwl.proto.wlr_layer_shell_v1.zwlr_layer_surface_v1_request_since(99) is .None
+}
+
+test "scanner diagnostics use the opening line and the attribute byte column" {
+    let input = """
+        <protocol name="p">
+          <interface name="a" version="1">
+            <request name="r">
+              <arg name="x"
+                type="double"/>
+            </request>
+          </interface>
+        </protocol>
+        """
+    let result = try parse_protocol_xml(input)
+    let .Err(e) = result else {
+        assert false
+        return
+    }
+    assert e.rule == .ArgType
+    assert e.line == 4
+    assert e.col == 9
+    assert !e.detail.is_empty()
+    assert e.format("case.xml") == "case.xml:4:9: error[arg-type]: ${e.detail}"
 }

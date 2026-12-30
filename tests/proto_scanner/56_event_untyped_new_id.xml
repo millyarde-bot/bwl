@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="p">
+  <interface name="a" version="3">
+    <event name="e">
+      <arg name="id" type="new_id"/>
+    </event>
+  </interface>
+</protocol>

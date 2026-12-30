@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="p">
+  <interface name="wl_a" version="3">
+    <request name="r"/>
+    <enum name="b">
+      <entry name="version" value="1"/>
+    </enum>
+  </interface>
+  <interface name="wl_a_b" version="3">
+    <request name="r"/>
+  </interface>
+</protocol>

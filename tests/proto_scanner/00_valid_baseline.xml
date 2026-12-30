@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="p">
+  <interface name="a" version="3">
+    <request name="destroy" type="destructor"/>
+    <request name="set" since="2">
+      <arg name="s" type="string" allow-null="true"/>
+      <arg name="o" type="object" interface="a" allow-null="true"/>
+      <arg name="m" type="uint" enum="mode"/>
+    </request>
+    <event name="done" since="3">
+      <arg name="id" type="new_id" interface="a"/>
+    </event>
+    <enum name="mode" bitfield="true">
+      <entry name="x" value="0x1"/>
+      <entry name="y" value="2" since="2"/>
+    </enum>
+  </interface>
+</protocol>

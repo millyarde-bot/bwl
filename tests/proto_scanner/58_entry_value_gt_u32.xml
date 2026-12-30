@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="p">
+  <interface name="a" version="3">
+    <request name="r"/>
+    <enum name="e">
+      <entry name="v" value="0x1ffffffff"/>
+    </enum>
+  </interface>
+</protocol>

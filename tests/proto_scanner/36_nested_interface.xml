@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="p">
+  <interface name="a" version="1">
+    <request name="r"/>
+  <interface name="b" version="1">
+    <request name="q"/>
+  </interface>
+  </interface>
+</protocol>

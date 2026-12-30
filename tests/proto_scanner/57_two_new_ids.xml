@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="p">
+  <interface name="a" version="3">
+    <request name="r">
+      <arg name="x" type="new_id" interface="a"/>
+      <arg name="y" type="new_id" interface="a"/>
+    </request>
+  </interface>
+</protocol>
