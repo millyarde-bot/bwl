@@ -344,6 +344,158 @@ test "conn buffer: a malformed header fails instead of waiting" {
     assert (try c.peek_frame()).err() == .Some(WireError.InvalidHeaderSize { size: 7 })
 }
 
+/// Independent stream model. Each descriptor gets a unique number and the absolute
+/// offset of the byte it must accompany, regardless of how writes are chunked.
+priv struct TxProbe {
+    bytes: Vec<u8> = []
+    fds: Vec<i32> = []
+    offsets: Vec<u64> = []
+    calls: u64 = 0
+    blocked: u64 = 0
+    errors: u64 = 0
+    sent: u64 = 0
+    transferred: u64 = 0
+    closed: u64 = 0
+}
+
+/// Count actual socket outcomes, not flushes. Check each attempt, including
+/// refusals: no send may cross the next descriptor boundary, even if short.
+priv layer CountingTx(probe: std.sync.Shared<std.sync.Mutex<TxProbe>>): SocketIo needs { SocketIo } {
+    fn listen(path: str, backlog: i32) -> i32 fails { std.sys.IoError } { SocketIo.listen(path, backlog)? }
+    fn accept(listener: i32) -> Option<i32> fails { std.sys.IoError } { SocketIo.accept(listener)? }
+    fn recv_scm(fd: i32, mut buf: [u8], mut fds: [i32]) -> ScmRecvStep fails { std.sys.IoError } {
+        SocketIo.recv_scm(fd, mut buf, mut fds)?
+    }
+    fn peer_pid(fd: i32) -> i32 { SocketIo.peer_pid(fd) }
+    fn send_scm(fd: i32, data: [u8], fds: [i32]) -> ScmSendStep fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(probe) { mut p =>
+            assert fd == 9 && data.len() > 0 && p.sent + data.len() <= p.bytes.len()
+            assert p.transferred == p.closed && fds.len() <= 28
+            let next = p.transferred
+            while next < p.fds.len() && p.offsets[next] == p.sent {
+                assert fds[next - p.transferred] == p.fds[next]
+                next += 1
+            }
+            assert next == p.transferred + fds.len()
+            assert next == p.fds.len() || p.offsets[next] >= p.sent + data.len()
+            p.calls += 1
+        }
+        let step = try SocketIo.send_scm(fd, data, fds)
+        std.sync.Shared.with_mutex(probe) { mut p =>
+            match step {
+                .Err(_) => { p.errors += 1 }
+                .Ok(.WouldBlock) => { p.blocked += 1 }
+                .Ok(.Sent(n)) => {
+                    assert n > 0 && n <= data.len()
+                    p.sent += n
+                    p.transferred += fds.len()
+                }
+            }
+        }
+        match step {
+            .Err(e) => fail e
+            .Ok(result) => result
+        }
+    }
+    fn close_fd(fd: i32) {
+        std.sync.Shared.with_mutex(probe) { mut p =>
+            assert p.closed < p.transferred && p.fds[p.closed] == fd
+            p.closed += 1
+        }
+        SocketIo.close_fd(fd)
+    }
+}
+
+priv fn TxProbe.check(p: TxProbe, c: ConnBuf) {
+    assert p.closed == p.transferred
+    assert c.pending_tx_bytes() == p.bytes.len() - p.sent
+    assert c.pending_tx_fds() == p.fds.len() - p.transferred
+    assert c.has_pending_tx() == (p.sent < p.bytes.len())
+}
+
+test "conn buffer property: byte stream and descriptor ownership survive retries and teardown" (seed: u64) {
+    let io = mock_new()
+    defer std.sync.Shared.release_mutex(move io)
+    let probe = std.sync.Shared.new_mutex(TxProbe {})
+    defer std.sync.Shared.release_mutex(move probe)
+    provide { MockSocketIo(io), CountingTx(probe) } {
+        let rng = std.rand.seeded(seed)
+        let c = ConnBuf.new()
+        c.queue_bytes([], [])
+        for batch in 0..10 {
+            // Exercise both ends and a three-way split on every trial. Append
+            // more batches while a prefix of the previous one is still queued.
+            let len = match batch {
+                0 => 3u64
+                1 => 70_000
+                2 => 1
+                _ => 1 + rng.below(70_000)
+            }
+            let count = match batch {
+                0 => 60u64
+                1 => 0
+                2 => 28
+                _ => std.num.min(rng.below(61), len * 28)
+            }
+            let bytes: Vec<u8> = Vec.with_capacity(len)
+            for i in 0..len { bytes.push(((batch * 17 + i) % 251).to_u8()) }
+            let fds = std.sync.Shared.with_mutex(probe) { mut p =>
+                let batch_fds: Vec<i32> = []
+                for i in 0..count {
+                    let fd = 100 + p.fds.len().to_i32()
+                    batch_fds.push(fd)
+                    p.fds.push(fd)
+                    p.offsets.push(p.bytes.len() + i / 28)
+                }
+                p.bytes.push_bytes(bytes)
+                batch_fds
+            }
+            if batch % 2 == 0 { c.queue_bytes(bytes, fds) } else { c.queue_tx(move bytes, move fds) }
+            std.sync.Shared.with_mutex(probe) { mut p => p.check(c) }
+
+            let broken = batch == 0 || (batch > 2 && rng.below(5) == 0)
+            let refuse = batch == 1 || (batch > 2 && rng.below(4) == 0)
+            let room = if batch == 2 { 1u64 } else { rng.below(90_000) }
+            let max_send = 1 + rng.below(16_384)
+            std.sync.Shared.with_mutex(io) { mut st =>
+                st.ended.clear()
+                if broken { st.ended.push(9) }
+                st.max_send = max_send
+                st.room = room
+                st.refuse_sends = if refuse { 1 } else { 0 }
+            }
+            let outcome = try c.flush(9)
+            if outcome is .Err(e) { assert e.kind is .BrokenPipe }
+            assert outcome.is_err() == broken
+            std.sync.Shared.with_mutex(probe) { mut p => p.check(c) }
+        }
+        // Either finish the stream or disconnect with a random unsent suffix.
+        if rng.below(2) == 0 {
+            std.sync.Shared.with_mutex(io) { mut st =>
+                st.ended.clear()
+                st.max_send = 1_000_000
+                st.room = 1_000_000
+                st.refuse_sends = 0
+            }
+            c.flush(9)?
+            assert !c.has_pending_tx()
+        }
+        let sent = sent_on(io, 9)
+        let left = c.drain_unclaimed_fds()
+        std.sync.Shared.with_mutex(probe) { mut p =>
+            assert p.errors > 0 && p.blocked > 0 && p.transferred == p.closed
+            assert sent == p.bytes.slice(0, p.sent)
+            assert left == p.fds.slice(p.closed, p.fds.len())
+            std.sync.Shared.with_mutex(io) { mut st =>
+                assert p.calls == st.tx.len() + p.errors + p.blocked
+                assert st.closed == p.fds.slice(0, p.closed)
+            }
+        }
+        assert !c.has_pending_tx() && c.pending_tx_bytes() == 0 && c.pending_tx_fds() == 0
+        assert c.drain_unclaimed_fds().is_empty()
+    }
+}
+
 test "conn buffer: descriptors go once, with their own frame's first byte, under partial writes" {
     let io = mock_new()
     defer std.sync.Shared.release_mutex(move io)

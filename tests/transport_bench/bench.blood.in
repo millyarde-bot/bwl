@@ -1,0 +1,898 @@
+/// Staged by scripts/bench-transport.sh. See docs/transport-benchmarks.md.
+namespace bwl.transport_bench
+
+@derive(Copy)
+priv struct IoStats {
+    send_calls: u64 = 0
+    send_again: u64 = 0
+    send_bytes: u64 = 0
+    send_fds: u64 = 0
+    recv_calls: u64 = 0
+    recv_again: u64 = 0
+    recv_bytes: u64 = 0
+    recv_fds: u64 = 0
+    closes: u64 = 0
+}
+
+priv layer CountIo(st: std.sync.Shared<std.sync.Mutex<IoStats>>): bwl.SocketIo needs { bwl.SocketIo } {
+    fn listen(path: str, backlog: i32) -> i32 fails { std.sys.IoError } { bwl.SocketIo.listen(path, backlog)? }
+    fn accept(listener: i32) -> Option<i32> fails { std.sys.IoError } { bwl.SocketIo.accept(listener)? }
+    fn recv_scm(fd: i32, mut buf: [u8], mut fds: [i32]) -> bwl.ScmRecvStep fails { std.sys.IoError } {
+        let step = bwl.SocketIo.recv_scm(fd, mut buf, mut fds)?
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.recv_calls += 1
+            match step {
+                .Data { bytes, fds: n } => {
+                    s.recv_bytes += bytes
+                    s.recv_fds += n
+                }
+                .WouldBlock => { s.recv_again += 1 }
+                .Eof => ()
+            }
+        }
+        step
+    }
+    fn send_scm(fd: i32, data: [u8], fds: [i32]) -> bwl.ScmSendStep fails { std.sys.IoError } {
+        let step = bwl.SocketIo.send_scm(fd, data, fds)?
+        let nfds = fds.len()
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.send_calls += 1
+            match step {
+                .Sent(n) => {
+                    s.send_bytes += n
+                    s.send_fds += nfds
+                }
+                .WouldBlock => { s.send_again += 1 }
+            }
+        }
+        step
+    }
+    fn peer_pid(fd: i32) -> i32 { bwl.SocketIo.peer_pid(fd) }
+    fn close_fd(fd: i32) {
+        std.sync.Shared.with_mutex(st) { mut s => s.closes += 1 }
+        bwl.SocketIo.close_fd(fd)
+    }
+}
+
+priv fn io_snap(st: std.sync.Shared<std.sync.Mutex<IoStats>>) -> IoStats {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        IoStats {
+            send_calls: s.send_calls, send_again: s.send_again, send_bytes: s.send_bytes, send_fds: s.send_fds,
+            recv_calls: s.recv_calls, recv_again: s.recv_again, recv_bytes: s.recv_bytes, recv_fds: s.recv_fds,
+            closes: s.closes,
+        }
+    }
+}
+
+priv struct Row {
+    name: str = ""
+    ops: u64 = 0
+    ns: u64 = 0
+    inst: u64 = 0
+    allocs: u64 = 0
+    heap: u64 = 0
+    copies: u64 = 0
+    /// User-space payload bytes ConnBuf copied (append plus compaction), by model.
+    model: u64 = 0
+    payload: u64 = 0
+    note: u64 = 0
+    io: IoStats = IoStats {}
+    t_ns: u64 = 0
+    t_inst: u64 = 0
+    t_allocs: u64 = 0
+    t_heap: u64 = 0
+    t_copies: u64 = 0
+    t_io: IoStats = IoStats {}
+}
+
+priv fn row_begin(mut r: Row, ic: std.perf.InstCounter, st: std.sync.Shared<std.sync.Mutex<IoStats>>) {
+    r.t_io = io_snap(st)
+    r.t_allocs = std.perf.heap_allocs()
+    r.t_heap = std.perf.heap_bytes()
+    r.t_copies = std.perf.buffer_copies()
+    r.t_inst = ic.try_read() ?? 0
+    r.t_ns = std.perf.now_ns()
+}
+
+priv fn row_end(mut r: Row, ic: std.perf.InstCounter, st: std.sync.Shared<std.sync.Mutex<IoStats>>) {
+    let ns = std.perf.now_ns()
+    let inst = ic.try_read() ?? 0
+    r.ns += ns - r.t_ns
+    r.inst += inst - r.t_inst
+    r.allocs += std.perf.heap_allocs() - r.t_allocs
+    r.heap += std.perf.heap_bytes() - r.t_heap
+    r.copies += std.perf.buffer_copies() - r.t_copies
+    let e = io_snap(st)
+    r.io.send_calls += e.send_calls - r.t_io.send_calls
+    r.io.send_again += e.send_again - r.t_io.send_again
+    r.io.send_bytes += e.send_bytes - r.t_io.send_bytes
+    r.io.send_fds += e.send_fds - r.t_io.send_fds
+    r.io.recv_calls += e.recv_calls - r.t_io.recv_calls
+    r.io.recv_again += e.recv_again - r.t_io.recv_again
+    r.io.recv_bytes += e.recv_bytes - r.t_io.recv_bytes
+    r.io.recv_fds += e.recv_fds - r.t_io.recv_fds
+    r.io.closes += e.closes - r.t_io.closes
+}
+
+/// Reads everything pending on the peer side and closes received descriptors. Allocates nothing.
+priv fn peer_drain(fd: i32, mut buf: Vec<u8>) -> u64 needs { bwl.ScmSys, std.os.Libc } {
+    let fds: [i32; 64] = [-1; 64]
+    let total: u64 = 0
+    let cap = buf.len()
+    while true {
+        let step = try bwl.scm_recv_raw(fd, mut buf.slice_mut(0, cap), mut fds)
+        match step {
+            .Ok(got) => {
+                if got.bytes == 0 { break }
+                total += got.bytes
+                for i in 0..got.fds { std.os.close_quiet(move std.os.from_raw(fds[i])) }
+            }
+            .Err(_) => break
+        }
+    }
+    total
+}
+
+/// One read of at most limit bytes on the peer side.
+priv fn peer_read(fd: i32, mut buf: Vec<u8>, limit: u64) -> u64 needs { bwl.ScmSys, std.os.Libc } {
+    let fds: [i32; 64] = [-1; 64]
+    let step = try bwl.scm_recv_raw(fd, mut buf.slice_mut(0, limit), mut fds)
+    match step {
+        .Ok(got) => {
+            for i in 0..got.fds { std.os.close_quiet(move std.os.from_raw(fds[i])) }
+            got.bytes
+        }
+        .Err(_) => 0
+    }
+}
+
+/// Sends all of data from the peer side; the socket must have room.
+priv fn peer_send(fd: i32, data: [u8]) needs { bwl.ScmSys } fails { std.os.Errno } {
+    let off: u64 = 0
+    while off < data.len() {
+        off += bwl.scm_send_raw(fd, data[off..], [])?
+    }
+}
+
+priv fn put_motion(mut w: bwl.WireWriter, i: u64) fails { bwl.WireError } {
+    bwl.proto.wayland.encode_wl_pointer_motion(mut w, 7, (i & 0xFFFF_FFFF).to_u32(), bwl.Fixed { raw: 25600 }, bwl.Fixed { raw: 51200 })?
+}
+
+priv fn put_frame(mut w: bwl.WireWriter) fails { bwl.WireError } {
+    bwl.proto.wayland.encode_wl_pointer_frame(mut w, 7)?
+}
+
+priv fn global_name(i: u64) -> str {
+    match i % 6 {
+        0 => "wl_compositor"
+        1 => "zwlr_layer_shell_v1"
+        2 => "xdg_wm_base"
+        3 => "zwp_linux_dmabuf_v1"
+        4 => "ext_foreign_toplevel_list_v1"
+        _ => "wp_fractional_scale_manager_v1"
+    }
+}
+
+priv fn put_globals(mut w: bwl.WireWriter, count: u64) fails { bwl.WireError } {
+    for i in 0..count {
+        bwl.proto.wayland.encode_wl_registry_global(mut w, 2, (i + 1).to_u32(), global_name(i), 4)?
+    }
+}
+
+priv fn put_binds(mut w: bwl.WireWriter, count: u64) fails { bwl.WireError } {
+    for i in 0..count {
+        bwl.proto.wayland.encode_wl_registry_bind(mut w, 2, (i + 1).to_u32(), bwl.UntypedNewId { interface: global_name(i), version: 4, id: (i + 3).to_u32() })?
+    }
+}
+
+/// A message of exactly WIRE_MAX_MSG_SIZE bytes.
+priv fn max_msg() -> Vec<u8> fails { bwl.WireError } {
+    let payload: Vec<u8> = Vec.filled(65520, 0x5Au8)
+    let w = bwl.WireWriter.with_capacity(65536)
+    w.begin_msg(9, 0)
+    w.put_array(payload)?
+    w.finish_msg()?
+    w.bytes.view_of().to_vec()
+}
+
+/// Bytes push_rx copies in user space: the appended chunk, and the unconsumed tail it moves to the front.
+priv fn rx_model(c: bwl.ConnBuf, add: u64) -> u64 {
+    let len = c.rx_bytes.len()
+    let head = c.rx_byte_head
+    let tail = len - head
+    if head > 0 && tail > 0 { add + tail } else { add }
+}
+
+/// Handles every whole buffered message as the compositor does: peek, begin a reader, consume. Returns the count.
+priv fn dispatch(mut c: bwl.ConnBuf, fds_per_msg: u64) -> u64 needs { bwl.SocketIo } fails { bwl.WireError } {
+    let n: u64 = 0
+    while true {
+        let .Some(_h) = c.peek_frame()? else { break }
+        let sum: u64 = {
+            let data = c.rx_bytes_view()
+            let rd = bwl.WireReader.begin(data, 0, 0)?
+            rd.end_offset()
+        }
+        if fds_per_msg > 0 {
+            for k in 0..fds_per_msg {
+                let fd = c.rx_fds_view()[k]
+                bwl.SocketIo.close_fd(fd)
+            }
+        }
+        c.consume_rx(sum, fds_per_msg)
+        n += 1
+    }
+    n
+}
+
+/// Receives until the socket is empty, pushing into c and dispatching. Returns messages handled.
+priv fn rx_turn(mut c: bwl.ConnBuf, sfd: i32, mut scratch: Vec<u8>, fds_per_msg: u64, mut r: Row) -> u64
+    needs { bwl.SocketIo } fails { std.sys.IoError, bwl.WireError } {
+    let fds: [i32; 64] = [-1; 64]
+    let n: u64 = 0
+    while true {
+        let step = bwl.SocketIo.recv_scm(sfd, mut scratch.slice_mut(0, 16384), mut fds)?
+        match step {
+            .Data { bytes, fds: fd_count } => {
+                r.model += rx_model(c, bytes)
+                r.payload += bytes
+                c.push_rx(scratch.view_of()[..bytes], fds[..fd_count])
+                n += dispatch(mut c, fds_per_msg)?
+            }
+            .WouldBlock => break
+            .Eof => break
+        }
+    }
+    n
+}
+
+/// Raw floor for receiving: recvmsg straight into buf, no ConnBuf.
+priv fn raw_rx_turn(sfd: i32, mut buf: Vec<u8>, mut fds_out: u64) -> u64 needs { bwl.ScmSys, std.os.Libc } {
+    let fds: [i32; 64] = [-1; 64]
+    let total: u64 = 0
+    let cap = buf.len()
+    while total < cap {
+        let step = try bwl.scm_recv_raw(sfd, mut buf.slice_mut(total, cap), mut fds)
+        match step {
+            .Ok(got) => {
+                if got.bytes == 0 { break }
+                total += got.bytes
+                fds_out += got.fds
+                for i in 0..got.fds { std.os.close_quiet(move std.os.from_raw(fds[i])) }
+            }
+            .Err(_) => break
+        }
+    }
+    total
+}
+
+/// Counts whole messages in data by walking headers.
+priv fn walk(data: [u8]) -> u64 fails { bwl.WireError } {
+    let off: u64 = 0
+    let n: u64 = 0
+    while data.len() - off >= 8 {
+        let h = bwl.wire_peek_header(data, off)?
+        if data.len() - off < h.size.to_u64() { break }
+        off += h.size.to_u64()
+        n += 1
+    }
+    n
+}
+
+// mode: 0 = fresh writer per event, 1 = one writer per flush, 2 = raw floor,
+// 3 = reused writer, still a separate queue_writer call per event.
+priv fn s_ptr_tx(mut r: Row, ic: std.perf.InstCounter, st: std.sync.Shared<std.sync.Mutex<IoStats>>, pairs: u64, mode: u64, steps: u64)
+    needs { bwl.SocketIo, bwl.ScmSys, std.sys.Unix, std.os.Libc } fails { std.sys.IoError, bwl.WireError, std.os.Errno } {
+    let (a, b) = std.sys.Unix.pair_nonblocking()?
+    defer std.os.close_quiet(move a)
+    defer std.os.close_quiet(move b)
+    let sfd = a.borrow().raw_fd()
+    let pfd = b.borrow().raw_fd()
+    let c = bwl.ConnBuf.new()
+    let sink: Vec<u8> = Vec.filled(65536, 0u8)
+    let reuse = bwl.WireWriter.with_capacity(4096)
+    let per_drain: u64 = std.num.max(1, 96 / (pairs * 2))
+    let stuck: u64 = 0
+    row_begin(mut r, ic, st)
+    for i in 0..steps {
+        if mode == 0 {
+            for _ in 0..pairs {
+                let w = bwl.WireWriter.new()
+                put_motion(mut w, i)?
+                c.queue_writer(mut w)
+                let w2 = bwl.WireWriter.new()
+                put_frame(mut w2)?
+                c.queue_writer(mut w2)
+            }
+            c.flush(sfd)?
+        } else if mode == 1 {
+            let w = bwl.WireWriter.new()
+            for _ in 0..pairs {
+                put_motion(mut w, i)?
+                put_frame(mut w)?
+            }
+            c.queue_writer(mut w)
+            c.flush(sfd)?
+        } else if mode == 3 {
+            for _ in 0..pairs {
+                put_motion(mut reuse, i)?
+                c.queue_writer(mut reuse)
+                put_frame(mut reuse)?
+                c.queue_writer(mut reuse)
+            }
+            c.flush(sfd)?
+        } else {
+            reuse.clear()
+            for _ in 0..pairs {
+                put_motion(mut reuse, i)?
+                put_frame(mut reuse)?
+            }
+            let _ = bwl.scm_send_raw(sfd, reuse.bytes.view_of(), [])?
+        }
+        if c.has_pending_tx() { stuck += 1 }
+        if (i + 1) % per_drain == 0 { r.payload += peer_drain(pfd, mut sink) }
+    }
+    row_end(mut r, ic, st)
+    r.payload += peer_drain(pfd, mut sink)
+    if stuck != 0 || r.payload != steps * pairs * 28 { fail std.sys.io(std.sys.IoKind.Invalid, r.name) }
+    r.ops = steps * pairs * 2
+    r.note = stuck
+}
+
+// mode: 0 = one writer with every global (what compositor_announce_globals does), 1 = one writer per global,
+// 2 = floor.
+priv fn s_registry_tx(mut r: Row, ic: std.perf.InstCounter, st: std.sync.Shared<std.sync.Mutex<IoStats>>, mode: u64, steps: u64)
+    needs { bwl.SocketIo, bwl.ScmSys, std.sys.Unix, std.os.Libc } fails { std.sys.IoError, bwl.WireError, std.os.Errno } {
+    let (a, b) = std.sys.Unix.pair_nonblocking()?
+    defer std.os.close_quiet(move a)
+    defer std.os.close_quiet(move b)
+    let sfd = a.borrow().raw_fd()
+    let pfd = b.borrow().raw_fd()
+    let c = bwl.ConnBuf.new()
+    let sink: Vec<u8> = Vec.filled(65536, 0u8)
+    let reuse = bwl.WireWriter.with_capacity(8192)
+    let globals: u64 = 60
+    let stuck: u64 = 0
+    row_begin(mut r, ic, st)
+    for i in 0..steps {
+        if mode == 0 {
+            let w = bwl.WireWriter.new()
+            put_globals(mut w, globals)?
+            c.queue_writer(mut w)
+            c.flush(sfd)?
+        } else if mode == 1 {
+            for g in 0..globals {
+                let w = bwl.WireWriter.new()
+                bwl.proto.wayland.encode_wl_registry_global(mut w, 2, (g + 1).to_u32(), global_name(g), 4)?
+                c.queue_writer(mut w)
+            }
+            c.flush(sfd)?
+        } else {
+            reuse.clear()
+            put_globals(mut reuse, globals)?
+            let _ = bwl.scm_send_raw(sfd, reuse.bytes.view_of(), [])?
+        }
+        if c.has_pending_tx() { stuck += 1 }
+        if mode == 1 || (i + 1) % 16 == 0 { r.payload += peer_drain(pfd, mut sink) }
+    }
+    row_end(mut r, ic, st)
+    r.payload += peer_drain(pfd, mut sink)
+    reuse.clear()
+    put_globals(mut reuse, globals)?
+    if stuck != 0 || r.payload != steps * reuse.bytes.len() { fail std.sys.io(std.sys.IoKind.Invalid, r.name) }
+    r.ops = steps * globals
+    r.note = stuck
+}
+
+// The peer writes "burst" once per turn; the server side receives and dispatches. mode 0 = ConnBuf, 2 = floor.
+priv fn s_small_rx(mut r: Row, ic: std.perf.InstCounter, st: std.sync.Shared<std.sync.Mutex<IoStats>>, kind: u64, mode: u64, turns: u64)
+    needs { bwl.SocketIo, bwl.ScmSys, std.sys.Unix, std.os.Libc } fails { std.sys.IoError, bwl.WireError, std.os.Errno } {
+    let (a, b) = std.sys.Unix.pair_nonblocking()?
+    defer std.os.close_quiet(move a)
+    defer std.os.close_quiet(move b)
+    let sfd = a.borrow().raw_fd()
+    let pfd = b.borrow().raw_fd()
+    let c = bwl.ConnBuf.new()
+    let scratch: Vec<u8> = Vec.filled(16384, 0u8)
+    let w = bwl.WireWriter.with_capacity(8192)
+    if kind == 0 {
+        put_motion(mut w, 1)?
+        put_frame(mut w)?
+    } else {
+        put_binds(mut w, 60)?
+    }
+    let burst: Vec<u8> = w.bytes.view_of().to_vec()
+    let msgs: u64 = 0
+    let unused: u64 = 0
+    row_begin(mut r, ic, st)
+    for _ in 0..turns {
+        peer_send(pfd, burst)?
+        if mode == 0 {
+            msgs += rx_turn(mut c, sfd, mut scratch, 0, mut r)?
+        } else {
+            let got = raw_rx_turn(sfd, mut scratch, mut unused)
+            msgs += walk(scratch.view_of()[..got])?
+            r.payload += got
+        }
+    }
+    row_end(mut r, ic, st)
+    if msgs != turns * (if kind == 0 { 2 } else { 60 }) { fail std.sys.io(std.sys.IoKind.Invalid, r.name) }
+    r.ops = msgs
+}
+
+// Maximum-size messages arriving in fragments of "frag" bytes. lead puts a 12-byte message before each.
+priv fn s_frag_rx(mut r: Row, ic: std.perf.InstCounter, st: std.sync.Shared<std.sync.Mutex<IoStats>>, frag: u64, lead: bool, mode: u64, count: u64)
+    needs { bwl.SocketIo, bwl.ScmSys, std.sys.Unix, std.os.Libc } fails { std.sys.IoError, bwl.WireError, std.os.Errno } {
+    let (a, b) = std.sys.Unix.pair_nonblocking()?
+    defer std.os.close_quiet(move a)
+    defer std.os.close_quiet(move b)
+    let sfd = a.borrow().raw_fd()
+    let pfd = b.borrow().raw_fd()
+    let c = bwl.ConnBuf.new()
+    let scratch: Vec<u8> = Vec.filled(16384, 0u8)
+    let flat: Vec<u8> = Vec.filled(131072, 0u8)
+    let stream: Vec<u8> = []
+    if lead {
+        let w = bwl.WireWriter.new()
+        w.begin_msg(5, 0)
+        w.put_u32(1)
+        w.finish_msg()?
+        stream.push_bytes(w.bytes.view_of())
+    }
+    stream.push_bytes(max_msg()?)
+    let msgs: u64 = 0
+    let recvs: u64 = 0
+    row_begin(mut r, ic, st)
+    for _ in 0..count {
+        let off: u64 = 0
+        let have: u64 = 0
+        while off < stream.len() {
+            let end = std.num.min(off + frag, stream.len())
+            peer_send(pfd, stream.view_of()[off..end])?
+            off = end
+            if mode == 0 {
+                msgs += rx_turn(mut c, sfd, mut scratch, 0, mut r)?
+            } else {
+                let fds: [i32; 64] = [-1; 64]
+                while true {
+                    let step = try bwl.scm_recv_raw(sfd, mut flat.slice_mut(have, have + 16384), mut fds)
+                    recvs += 1
+                    let .Ok(got) = step else { break }
+                    have += got.bytes
+                    r.payload += got.bytes
+                }
+            }
+        }
+        if mode != 0 { msgs += walk(flat.view_of()[..have])? }
+    }
+    row_end(mut r, ic, st)
+    if msgs != count * (if lead { 2 } else { 1 }) || r.payload != count * stream.len() { fail std.sys.io(std.sys.IoKind.Invalid, r.name) }
+    r.ops = msgs
+    if mode != 0 { r.io.recv_calls = recvs }
+}
+
+// 16 maximum-size frames queued at once (just under MAX_TX_BACKLOG); the peer reads "sip" bytes per turn.
+priv fn s_frag_tx(mut r: Row, ic: std.perf.InstCounter, st: std.sync.Shared<std.sync.Mutex<IoStats>>, sip: u64, mode: u64, rounds: u64)
+    needs { bwl.SocketIo, bwl.ScmSys, std.sys.Unix, std.os.Libc } fails { std.sys.IoError, bwl.WireError, std.os.Errno } {
+    let (a, b) = std.sys.Unix.pair_nonblocking()?
+    defer std.os.close_quiet(move a)
+    defer std.os.close_quiet(move b)
+    let sfd = a.borrow().raw_fd()
+    let pfd = b.borrow().raw_fd()
+    let c = bwl.ConnBuf.new()
+    let sink: Vec<u8> = Vec.filled(65536, 0u8)
+    let msg = max_msg()?
+    let flat: Vec<u8> = []
+    for _ in 0..16 { flat.push_bytes(msg) }
+    let turns: u64 = 0
+    let raw_sends: u64 = 0
+    let raw_again: u64 = 0
+    row_begin(mut r, ic, st)
+    for _ in 0..rounds {
+        if mode == 0 {
+            for _ in 0..16 { c.queue_tx(msg.clone(), []) }
+            while true {
+                c.flush(sfd)?
+                let got = peer_read(pfd, mut sink, sip)
+                r.payload += got
+                turns += 1
+                if got == 0 && !c.has_pending_tx() { break }
+            }
+        } else {
+            let off: u64 = 0
+            while true {
+                if off < flat.len() {
+                    let sent = try bwl.scm_send_raw(sfd, flat.view_of()[off..], [])
+                    raw_sends += 1
+                    match sent {
+                        .Ok(n) => { off += n }
+                        .Err(_) => { raw_again += 1 }
+                    }
+                }
+                let got = peer_read(pfd, mut sink, sip)
+                r.payload += got
+                turns += 1
+                if got == 0 && off == flat.len() { break }
+            }
+        }
+    }
+    row_end(mut r, ic, st)
+    if r.payload != rounds * flat.len() { fail std.sys.io(std.sys.IoKind.Invalid, r.name) }
+    r.ops = turns
+    if mode != 0 {
+        r.io.send_calls = raw_sends
+        r.io.send_again = raw_again
+    }
+}
+
+// k frames per flush, each 12 bytes with one descriptor. mode as in s_ptr_tx.
+priv fn s_fd_tx(mut r: Row, ic: std.perf.InstCounter, st: std.sync.Shared<std.sync.Mutex<IoStats>>, k: u64, mode: u64, steps: u64)
+    needs { bwl.SocketIo, bwl.ScmSys, std.sys.Unix, std.os.Libc } fails { std.sys.IoError, bwl.WireError, std.os.Errno } {
+    let (a, b) = std.sys.Unix.pair_nonblocking()?
+    defer std.os.close_quiet(move a)
+    defer std.os.close_quiet(move b)
+    let sfd = a.borrow().raw_fd()
+    let pfd = b.borrow().raw_fd()
+    let memfd = bwl.memfd_alloc_bytes(c"bwl-bench", 4096)?
+    defer std.os.close_quiet(move memfd)
+    let mraw = memfd.borrow().raw_fd()
+    let c = bwl.ConnBuf.new()
+    let sink: Vec<u8> = Vec.filled(65536, 0u8)
+    let reuse = bwl.WireWriter.with_capacity(4096)
+    let stuck: u64 = 0
+    row_begin(mut r, ic, st)
+    for i in 0..steps {
+        if mode == 0 {
+            for _ in 0..k {
+                let w = bwl.WireWriter.new()
+                w.begin_msg(3, 1)
+                w.put_u32(i.to_u32())
+                w.put_fd(std.os.into_raw(move bwl.scm_dup_cloexec(mraw)?))
+                w.finish_msg()?
+                c.queue_writer(mut w)
+            }
+            c.flush(sfd)?
+        } else if mode == 1 {
+            let w = bwl.WireWriter.new()
+            for _ in 0..k {
+                w.begin_msg(3, 1)
+                w.put_u32(i.to_u32())
+                w.put_fd(std.os.into_raw(move bwl.scm_dup_cloexec(mraw)?))
+                w.finish_msg()?
+            }
+            c.queue_writer(mut w)
+            c.flush(sfd)?
+        } else {
+            reuse.clear()
+            for _ in 0..k {
+                reuse.begin_msg(3, 1)
+                reuse.put_u32(i.to_u32())
+                reuse.put_fd(std.os.into_raw(move bwl.scm_dup_cloexec(mraw)?))
+                reuse.finish_msg()?
+            }
+            let _ = bwl.scm_send_raw(sfd, reuse.bytes.view_of(), reuse.fds.view_of())?
+            for fd in reuse.fds { std.os.close_quiet(move std.os.from_raw(fd)) }
+        }
+        if c.has_pending_tx() { stuck += 1 }
+        r.payload += peer_drain(pfd, mut sink)
+    }
+    row_end(mut r, ic, st)
+    if stuck != 0 || r.payload != steps * k * 12 { fail std.sys.io(std.sys.IoKind.Invalid, r.name) }
+    r.ops = steps * k
+    r.note = stuck
+}
+
+// The peer sends 8 messages with one descriptor each: batched in one sendmsg (as libwayland flushes) or one
+// sendmsg per message. mode 0 = ConnBuf, 2 = floor.
+priv fn s_fd_rx(mut r: Row, ic: std.perf.InstCounter, st: std.sync.Shared<std.sync.Mutex<IoStats>>, batched: bool, mode: u64, turns: u64)
+    needs { bwl.SocketIo, bwl.ScmSys, std.sys.Unix, std.os.Libc } fails { std.sys.IoError, bwl.WireError, std.os.Errno } {
+    let (a, b) = std.sys.Unix.pair_nonblocking()?
+    defer std.os.close_quiet(move a)
+    defer std.os.close_quiet(move b)
+    let sfd = a.borrow().raw_fd()
+    let pfd = b.borrow().raw_fd()
+    let memfd = bwl.memfd_alloc_bytes(c"bwl-bench", 4096)?
+    defer std.os.close_quiet(move memfd)
+    let mraw = memfd.borrow().raw_fd()
+    let c = bwl.ConnBuf.new()
+    let scratch: Vec<u8> = Vec.filled(16384, 0u8)
+    let w = bwl.WireWriter.new()
+    for _ in 0..8 {
+        w.begin_msg(3, 1)
+        w.put_u32(9)
+        w.finish_msg()?
+    }
+    let burst: Vec<u8> = w.bytes.view_of().to_vec()
+    let eight: [i32; 8] = [mraw; 8]
+    let msgs: u64 = 0
+    let got_fds: u64 = 0
+    row_begin(mut r, ic, st)
+    for _ in 0..turns {
+        if batched {
+            let _ = bwl.scm_send_raw(pfd, burst, eight)?
+        } else {
+            for m in 0..8 {
+                let _ = bwl.scm_send_raw(pfd, burst.view_of()[m * 12..m * 12 + 12], eight[..1])?
+            }
+        }
+        if mode == 0 {
+            msgs += rx_turn(mut c, sfd, mut scratch, 1, mut r)?
+        } else {
+            let got = raw_rx_turn(sfd, mut scratch, mut got_fds)
+            msgs += walk(scratch.view_of()[..got])?
+            r.payload += got
+        }
+    }
+    row_end(mut r, ic, st)
+    if msgs != turns * 8 || (mode != 0 && got_fds != msgs) { fail std.sys.io(std.sys.IoKind.Invalid, r.name) }
+    r.ops = msgs
+    r.note = got_fds
+}
+
+// A reader that stopped. phase 0: queue 1 MiB of 20-byte events without flushing (timed; note = RSS growth).
+// phase 1: the first flush (note = bytes the kernel took before it was full). phase 2: "flushes" more flush
+// calls against the full socket. phase 3: the peer reads sip bytes per turn until the backlog is gone.
+priv fn s_slow(mut r: Row, ic: std.perf.InstCounter, st: std.sync.Shared<std.sync.Mutex<IoStats>>, phase: u64, mode: u64, flushes: u64, sip: u64)
+    needs { bwl.SocketIo, bwl.ScmSys, std.sys.Unix, std.os.Libc } fails { std.sys.IoError, bwl.WireError, std.os.Errno } {
+    let (a, b) = std.sys.Unix.pair_nonblocking()?
+    defer std.os.close_quiet(move a)
+    defer std.os.close_quiet(move b)
+    let sfd = a.borrow().raw_fd()
+    let pfd = b.borrow().raw_fd()
+    let c = bwl.ConnBuf.new()
+    let sink: Vec<u8> = Vec.filled(65536, 0u8)
+    let events: u64 = 52_428
+    let rss0 = std.perf.rss_bytes() ?? 0
+    if phase == 0 { row_begin(mut r, ic, st) }
+    if mode == 0 {
+        for i in 0..events {
+            let w = bwl.WireWriter.new()
+            put_motion(mut w, i)?
+            c.queue_writer(mut w)
+        }
+    } else {
+        let w = bwl.WireWriter.new()
+        for i in 0..events { put_motion(mut w, i)? }
+        c.queue_writer(mut w)
+    }
+    if phase == 0 {
+        row_end(mut r, ic, st)
+        r.ops = events
+        r.note = (std.perf.rss_bytes() ?? 0).saturating_sub(rss0)
+    }
+    let queued = c.pending_tx_bytes()
+    if phase == 1 { row_begin(mut r, ic, st) }
+    c.flush(sfd)?
+    if phase == 1 {
+        row_end(mut r, ic, st)
+        r.ops = 1
+        r.note = queued - c.pending_tx_bytes()
+    }
+    if phase == 2 {
+        row_begin(mut r, ic, st)
+        for _ in 0..flushes { c.flush(sfd)? }
+        row_end(mut r, ic, st)
+        r.ops = flushes
+    }
+    let turns: u64 = 0
+    if phase == 3 { row_begin(mut r, ic, st) }
+    while true {
+        let got = peer_read(pfd, mut sink, sip)
+        r.payload += got
+        c.flush(sfd)?
+        turns += 1
+        if got == 0 && !c.has_pending_tx() { break }
+    }
+    if phase == 3 {
+        row_end(mut r, ic, st)
+        r.ops = turns
+    }
+    if r.payload != events * 20 { fail std.sys.io(std.sys.IoKind.Invalid, r.name) }
+}
+
+priv fn run(which: u64, mut r: Row, ic: std.perf.InstCounter, st: std.sync.Shared<std.sync.Mutex<IoStats>>)
+    needs { bwl.SocketIo, bwl.ScmSys, std.sys.Unix, std.os.Libc } fails { std.sys.IoError, bwl.WireError, std.os.Errno } {
+    match which {
+        0 => { r.name = "ptr_tx k=2 per-event"; s_ptr_tx(mut r, ic, st, 1, 0, 200_000)? }
+        1 => { r.name = "ptr_tx k=2 one-writer"; s_ptr_tx(mut r, ic, st, 1, 1, 200_000)? }
+        2 => { r.name = "ptr_tx k=2 floor"; s_ptr_tx(mut r, ic, st, 1, 2, 200_000)? }
+        3 => { r.name = "ptr_tx k=16 per-event"; s_ptr_tx(mut r, ic, st, 8, 0, 50_000)? }
+        4 => { r.name = "ptr_tx k=16 one-writer"; s_ptr_tx(mut r, ic, st, 8, 1, 50_000)? }
+        5 => { r.name = "ptr_tx k=16 floor"; s_ptr_tx(mut r, ic, st, 8, 2, 50_000)? }
+        6 => { r.name = "registry_tx 60 one-writer (current)"; s_registry_tx(mut r, ic, st, 0, 20_000)? }
+        7 => { r.name = "registry_tx 60 per-event"; s_registry_tx(mut r, ic, st, 1, 20_000)? }
+        8 => { r.name = "registry_tx 60 floor"; s_registry_tx(mut r, ic, st, 2, 20_000)? }
+        9 => { r.name = "ptr_rx 2msg/recv connbuf"; s_small_rx(mut r, ic, st, 0, 0, 200_000)? }
+        10 => { r.name = "ptr_rx 2msg/recv floor"; s_small_rx(mut r, ic, st, 0, 2, 200_000)? }
+        11 => { r.name = "registry_rx 60 binds connbuf"; s_small_rx(mut r, ic, st, 1, 0, 20_000)? }
+        12 => { r.name = "registry_rx 60 binds floor"; s_small_rx(mut r, ic, st, 1, 2, 20_000)? }
+        13 => { r.name = "frag_rx 64K whole connbuf"; s_frag_rx(mut r, ic, st, 65536, false, 0, 4_000)? }
+        14 => { r.name = "frag_rx 64K whole floor"; s_frag_rx(mut r, ic, st, 65536, false, 2, 4_000)? }
+        15 => { r.name = "frag_rx 64K in 4096 connbuf"; s_frag_rx(mut r, ic, st, 4096, false, 0, 4_000)? }
+        16 => { r.name = "frag_rx 64K in 4096 floor"; s_frag_rx(mut r, ic, st, 4096, false, 2, 4_000)? }
+        17 => { r.name = "frag_rx 64K in 256 connbuf"; s_frag_rx(mut r, ic, st, 256, false, 0, 1_000)? }
+        18 => { r.name = "frag_rx 64K in 256 floor"; s_frag_rx(mut r, ic, st, 256, false, 2, 1_000)? }
+        19 => { r.name = "frag_rx 12B+64K straddle connbuf"; s_frag_rx(mut r, ic, st, 65536, true, 0, 4_000)? }
+        20 => { r.name = "frag_rx 12B+64K straddle floor"; s_frag_rx(mut r, ic, st, 65536, true, 2, 4_000)? }
+        21 => { r.name = "frag_tx 16x64K sip 4096 connbuf"; s_frag_tx(mut r, ic, st, 4096, 0, 20)? }
+        22 => { r.name = "frag_tx 16x64K sip 4096 floor"; s_frag_tx(mut r, ic, st, 4096, 2, 20)? }
+        23 => { r.name = "fd_tx k=1 per-event"; s_fd_tx(mut r, ic, st, 1, 0, 100_000)? }
+        24 => { r.name = "fd_tx k=1 floor"; s_fd_tx(mut r, ic, st, 1, 2, 100_000)? }
+        25 => { r.name = "fd_tx k=8 per-event"; s_fd_tx(mut r, ic, st, 8, 0, 25_000)? }
+        26 => { r.name = "fd_tx k=8 one-writer"; s_fd_tx(mut r, ic, st, 8, 1, 25_000)? }
+        27 => { r.name = "fd_tx k=8 floor"; s_fd_tx(mut r, ic, st, 8, 2, 25_000)? }
+        28 => { r.name = "fd_rx 8fd batched connbuf"; s_fd_rx(mut r, ic, st, true, 0, 25_000)? }
+        29 => { r.name = "fd_rx 8fd batched floor"; s_fd_rx(mut r, ic, st, true, 2, 25_000)? }
+        30 => { r.name = "fd_rx 8fd unbatched connbuf"; s_fd_rx(mut r, ic, st, false, 0, 25_000)? }
+        31 => { r.name = "fd_rx 8fd unbatched floor"; s_fd_rx(mut r, ic, st, false, 2, 25_000)? }
+        32 => { r.name = "slow queue 1MiB per-event"; s_slow(mut r, ic, st, 0, 0, 0, 4096)? }
+        33 => { r.name = "slow queue 1MiB one-writer"; s_slow(mut r, ic, st, 0, 1, 0, 4096)? }
+        34 => { r.name = "slow first-flush per-event"; s_slow(mut r, ic, st, 1, 0, 0, 4096)? }
+        35 => { r.name = "slow first-flush one-writer"; s_slow(mut r, ic, st, 1, 1, 0, 4096)? }
+        36 => { r.name = "slow stuck flush x100k"; s_slow(mut r, ic, st, 2, 0, 100_000, 4096)? }
+        37 => { r.name = "slow drain sip 4096 per-event"; s_slow(mut r, ic, st, 3, 0, 0, 4096)? }
+        38 => { r.name = "slow drain sip 4096 one-writer"; s_slow(mut r, ic, st, 3, 1, 0, 4096)? }
+        _ => ()
+    }
+}
+
+// Through bwl.Server on a real listening socket. kind 0: the client sends 60 binds per turn and the caller handles
+// them as the compositor does. kind 1: steps while the client has stopped reading and bytes are queued.
+// kind 2: steps with one idle client. kind 3 and 4: one motion and one frame event per step, queued per event
+// or in one writer. kind 5: 64 idle clients. kind 6: per event with a reused writer.
+priv fn s_server(mut r: Row, ic: std.perf.InstCounter, st: std.sync.Shared<std.sync.Mutex<IoStats>>, kind: u64, n: u64, path: str)
+    needs { bwl.SocketIo, bwl.ScmSys, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, bwl.WireError, std.os.Errno } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let s = bwl.Server.bind(path, mut poller)?
+    defer s.close(mut poller)
+    let out: Vec<bwl.ServerEvent> = []
+    let cl = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move cl)
+    std.sys.Net.set_nonblocking(cl, true)?
+    let cfd = cl.borrow().raw_fd()
+    s.step(mut poller, .Some(1_000_000_000), mut out)?
+    let a = bwl.ClientId { raw: 1 }
+    let sink: Vec<u8> = Vec.filled(65536, 0u8)
+    let msgs: u64 = 0
+    if kind == 0 {
+        let w = bwl.WireWriter.with_capacity(8192)
+        put_binds(mut w, 60)?
+        let burst: Vec<u8> = w.bytes.view_of().to_vec()
+        row_begin(mut r, ic, st)
+        for _ in 0..n {
+            peer_send(cfd, burst)?
+            s.step(mut poller, .Some(0), mut out)?
+            while s.next_message(a) is .Some(_h) {
+                let size: u64 = {
+                    let .Some(conn) = s.client_view(a) else { break }
+                    let data = conn.buf.rx_bytes_view()
+                    let rd = bwl.WireReader.begin(data, 0, 0)?
+                    rd.end_offset()
+                }
+                s.consume_rx(a, size, 0)
+                msgs += 1
+            }
+        }
+        row_end(mut r, ic, st)
+        if msgs != n * 60 { fail std.sys.io(std.sys.IoKind.Invalid, r.name) }
+        r.ops = msgs
+    } else if kind == 1 {
+        let pending: u64 = 0
+        while pending == 0 {
+            for i in 0..64 {
+                let w = bwl.WireWriter.new()
+                put_motion(mut w, i)?
+                let _ = s.queue_writer(a, mut w)
+            }
+            s.step(mut poller, .Some(0), mut out)?
+            pending = match s.client_view(a) {
+                .Some(conn) => conn.buf.pending_tx_bytes()
+                .None => fail std.sys.io(std.sys.IoKind.BrokenPipe, "lost stuck client")
+            }
+        }
+        row_begin(mut r, ic, st)
+        for _ in 0..n { s.step(mut poller, .Some(0), mut out)? }
+        row_end(mut r, ic, st)
+        r.ops = n
+        r.note = pending
+    } else if kind == 2 || kind == 5 {
+        let extra: Vec<i32> = []
+        if kind == 5 {
+            for _ in 0..63 { extra.push(std.os.into_raw(move std.sys.Unix.connect(path)?)) }
+            while s.client_count() < 64 { s.step(mut poller, .Some(1_000_000_000), mut out)? }
+        }
+        defer close_raw(extra)
+        r.note = s.client_count()
+        row_begin(mut r, ic, st)
+        for _ in 0..n { s.step(mut poller, .Some(0), mut out)? }
+        row_end(mut r, ic, st)
+        r.ops = n
+    } else {
+        let reuse = bwl.WireWriter.new()
+        row_begin(mut r, ic, st)
+        for i in 0..n {
+            if kind == 6 {
+                put_motion(mut reuse, i)?
+                let _ = s.queue_writer(a, mut reuse)
+                put_frame(mut reuse)?
+                let _ = s.queue_writer(a, mut reuse)
+            } else if kind == 3 {
+                let w = bwl.WireWriter.new()
+                put_motion(mut w, i)?
+                let _ = s.queue_writer(a, mut w)
+                let w2 = bwl.WireWriter.new()
+                put_frame(mut w2)?
+                let _ = s.queue_writer(a, mut w2)
+            } else {
+                let w = bwl.WireWriter.new()
+                put_motion(mut w, i)?
+                put_frame(mut w)?
+                let _ = s.queue_writer(a, mut w)
+            }
+            s.step(mut poller, .Some(0), mut out)?
+            r.payload += peer_read(cfd, mut sink, 65536)
+        }
+        row_end(mut r, ic, st)
+        if r.payload != n * 28 { fail std.sys.io(std.sys.IoKind.Invalid, r.name) }
+        r.ops = n * 2
+    }
+    std.sys.Fs.remove(path)?
+}
+
+priv fn close_raw(fds: Vec<i32>) needs { bwl.SocketIo } {
+    for fd in fds { bwl.SocketIo.close_fd(fd) }
+}
+
+priv fn run_srv(which: u64, mut r: Row, ic: std.perf.InstCounter, st: std.sync.Shared<std.sync.Mutex<IoStats>>, path: str)
+    needs { bwl.SocketIo, bwl.ScmSys, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, bwl.WireError, std.os.Errno } {
+    match which {
+        39 => { r.name = "srv registry_rx 60 binds"; s_server(mut r, ic, st, 0, 20_000, path)? }
+        40 => { r.name = "srv step, stuck client"; s_server(mut r, ic, st, 1, 100_000, path)? }
+        41 => { r.name = "srv step, idle client"; s_server(mut r, ic, st, 2, 100_000, path)? }
+        42 => { r.name = "srv ptr_tx k=2 per-event"; s_server(mut r, ic, st, 3, 200_000, path)? }
+        43 => { r.name = "srv ptr_tx k=2 one-writer"; s_server(mut r, ic, st, 4, 200_000, path)? }
+        44 => { r.name = "srv step, 64 idle clients"; s_server(mut r, ic, st, 5, 100_000, path)? }
+        45 => { r.name = "ptr_tx k=16 reused per-event"; s_ptr_tx(mut r, ic, st, 8, 3, 50_000)? }
+        46 => { r.name = "srv ptr_tx k=2 reused per-event"; s_server(mut r, ic, st, 6, 200_000, path)? }
+        _ => ()
+    }
+}
+
+priv fn emit(r: Row, pass: str, mut out: std.bytes.Bytes) {
+    let line = "${r.name}\t$pass\t${r.ops}\t${r.ns}\t${r.inst}\t${r.allocs}\t${r.heap}\t${r.copies}\t${r.model}\t${r.payload}\t${r.note}\t${r.io.send_calls}\t${r.io.send_again}\t${r.io.send_bytes}\t${r.io.send_fds}\t${r.io.recv_calls}\t${r.io.recv_again}\t${r.io.recv_bytes}\t${r.io.recv_fds}\t${r.io.closes}\n"
+    out.push_str(line)
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, bwl.WireError, std.os.Errno, std.Overflow } {
+    provide { std.sys.Host, std.os.Libc, bwl.ScmSys } {
+        let args = std.os.args()
+        let which = std.num.parse_u64(args[0])?
+        let sock = args[1].clone()
+        let ic = std.perf.InstCounter.open()
+        defer std.perf.InstCounter.close(move ic)
+        let out = std.bytes.Bytes.new()
+        out.push_str("name\tpass\tops\tns\tinst\tallocs\theap\tcopies\tmodel\tpayload\tnote\tsend_calls\tsend_again\tsend_bytes\tsend_fds\trecv_calls\trecv_again\trecv_bytes\trecv_fds\tcloses\n")
+        let st = std.sync.Shared.new_mutex(IoStats {})
+        defer std.sync.Shared.release_mutex(move st)
+        let timed = Row {}
+        provide { bwl.SocketIo.Live } {
+            if which < 39 { run(which, mut timed, ic, st)? } else { run_srv(which, mut timed, ic, st, sock)? }
+        }
+        emit(timed, "time", mut out)
+        let counted = Row {}
+        provide { bwl.SocketIo.Live, CountIo(st) } {
+            if which < 39 { run(which, mut counted, ic, st)? } else { run_srv(which, mut counted, ic, st, sock)? }
+        }
+        if timed.ops == 0 || timed.ops != counted.ops || timed.payload != counted.payload ||
+            counted.io.send_fds + counted.io.recv_fds != counted.io.closes ||
+            ((which == 23 || which == 25 || which == 26) && counted.io.send_fds != counted.ops) ||
+            ((which == 28 || which == 30) && counted.io.recv_fds != counted.ops) {
+            fail std.sys.io(std.sys.IoKind.Invalid, timed.name)
+        }
+        emit(counted, "count", mut out)
+        std.sys.Stdio.write_out(out)?
+    }
+}

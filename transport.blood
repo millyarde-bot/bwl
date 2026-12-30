@@ -208,6 +208,15 @@ pub fn ConnBuf.queue_tx(mut c: ConnBuf, move bytes: Vec<u8>, move fds: Vec<i32>)
     c.tx_queue.push(OutFrame { bytes: move bytes, fds: move fds })
 }
 
+/// Copies the bytes and takes ownership of the descriptors, not their slice storage.
+/// Descriptor i travels with byte i / TX_MAX_FDS of this batch, never with an earlier
+/// batch. A successful send closes those descriptors immediately. A blocked or failed
+/// send leaves them queued for retry or returned by drain_unclaimed_fds.
+pub fn ConnBuf.queue_bytes(mut c: ConnBuf, bytes: [u8], fds: [i32])
+    requires fds.len() <= bytes.len() * TX_MAX_FDS {
+    c.queue_tx(bytes.to_vec(), fds.to_vec())
+}
+
 /// Queues every message in `w`, takes ownership of its descriptors, and leaves `w` empty.
 pub fn ConnBuf.queue_writer(mut c: ConnBuf, mut w: WireWriter) {
     let full = std.mem.replace(mut w, WireWriter.new())
