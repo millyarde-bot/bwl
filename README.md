@@ -5,7 +5,19 @@
 
 Pure-[Blood](https://blood-lang.org/) Wayland wire protocol, XML code generator, multi-World `wl_shm` / `zwp_linux_dmabuf_v1` compositor library, and native Wayland client library (`namespace bwl`). Zero `libwayland-server`, zero `libwayland-client`, zero `wlroots`, and zero `unsafe` in `.blood` outside a small Linux C23 FFI shim for `SCM_RIGHTS` / `memfd_create` / `pread` (`c/scm_rights.c`).
 
-Status: **0.1.0**. Built and tested with Blood `0.0.28` (`c3b7430d145ebedb7248e0b92a86780d14c8c211`) on `x86_64` Linux (**441** uncached tests, all passing under `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`, **0** lint findings, **43** deterministically generated protocol modules in `proto/` — see `proto/PROVENANCE.md`).
+Status: **0.1.0**. Built and tested with Blood `0.0.28` (`c3b7430d145ebedb7248e0b92a86780d14c8c211`) on `x86_64` Linux (**445** uncached tests, all passing under `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`, **0** lint findings, **43** deterministically generated protocol modules in `proto/` — see `proto/PROVENANCE.md`).
+
+## Slow-Client Transport Benchmark ([`docs/transport-benchmarks.md`](docs/transport-benchmarks.md))
+
+Measured on real `AF_UNIX` sockets with **52,428 queued events** (~1 MiB backlog behind a slow client; Ryzen 9 9950X, Blood `0.0.26`, contiguous TX coalescing Waves 1 & 2, rows 34 & 37):
+
+| Metric (`52,428` queued events) | Before | After |
+|---|---:|---:|
+| First flush, `send` calls | `279` | **`1`** |
+| First flush, bytes accepted | `5,560 B` | **`219,264 B`** |
+| Remaining drain `send` calls (over `257` turns) | `52,404` | **`206`** |
+
+Coalescing copies adjacent writer bytes into the TX queue while still preserving `SCM_RIGHTS` file descriptor boundaries; see the [full benchmark suite and methodology](docs/transport-benchmarks.md).
 
 ## Pure-Blood Wayland Stack
 
@@ -13,8 +25,8 @@ Status: **0.1.0**. Built and tested with Blood `0.0.28` (`c3b7430d145ebedb7248e0
 |---|---|---|---|
 | Protocol & compositor core | **`bwl`** | Pure-Blood Wayland wire codec, 43 protocol bindings, multi-World compositor & client library | Public (`0.1.0`) |
 | Headless agent WM | [**`argos`**](https://github.com/ribelo/argos) | Headless window-centric virtual Wayland WM ("tmux for Wayland desktops") + Agent-WM v1 MCP | Public (`0.0.2`) |
-| Visual reflex executor | [**`skybleed`**](https://github.com/ribelo/skybleed) | God-mode MCP & CLI desktop reflex runner + embedded PsychoScript VM over `argos`, `niri`, and `bleed` | Public (experimental) |
-| Full desktop compositor | `bleed` | Local scrollable tiling Wayland compositor built on `bwl` | Local unreleased (`0.0.1-dev`) |
+| Visual reflex executor | [**`skybleed`**](https://github.com/ribelo/skybleed) | God-mode MCP & CLI desktop reflex runner + embedded PsychoScript VM over `argos`, `niri`, and `pnyx` | Public (`0.2.0`) |
+| Full desktop compositor | [**`pnyx`**](https://github.com/ribelo/pnyx) | Scrollable tiling Wayland compositor built on `bwl` with isolated Agent Worlds and concurrent seats | Public (`0.0.1-dev`) |
 
 ## Quickstart
 
@@ -101,22 +113,19 @@ defer bwl.WaylandWindow.close(move win, mut poller)
 
 ## Development & verification
 
-With Blood `0.0.24` and `clang` on `PATH`, or via the Nix devShell (which provides Blood `0.0.24`, `clang`, `wayland-protocols`, `wlr-protocols`, `wayland-utils`, and `foot`):
+With Blood `0.0.28` and `clang` on `PATH`, or via the Nix devShell (which provides Blood `0.0.28`, `clang`, `wayland-protocols`, `wlr-protocols`, `wayland-utils`, and `foot`):
 
 ```sh
 nix develop --accept-flake-config -c blood pkg fetch
 nix develop --accept-flake-config -c blood check
 nix develop --accept-flake-config -c blood test
-nix develop --accept-flake-config -c blood lint
+nix develop --accept-flake-config -c blood lint bwl
 ```
 
 Run memory-scrubbed native tests:
 
 ```sh
-BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c bash -euo pipefail -c '
-  mapfile -t native_tests < <(blood test --list | sed -n "s/ (depth .* native$//p")
-  blood test --engine native "${native_tests[@]}"
-'
+BLOOD_NO_VERDICT_CACHE=1 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood test
 ```
 
 ## Contributing
