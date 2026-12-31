@@ -9,6 +9,10 @@ protocols=$(pkg-config --modversion wayland-protocols)
 echo "libwayland-client $version; wayland-protocols $protocols"
 [[ $version == 1.26.0 && $protocols == 1.50 ]]
 
+# Exercise our receiver directly: libwayland never sends an empty packet.
+clang -std=c23 -Wall -Werror "$src/empty_rights.c" c/scm_rights.c -o "$work/empty_rights"
+"$work/empty_rights"
+
 # Keep main and the short-write layer outside the library's source tree.
 mkdir "$work/ws"
 cp -r *.blood package.lock c proto "$work/ws/"

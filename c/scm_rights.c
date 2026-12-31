@@ -256,7 +256,9 @@ int64_t bwl_scm_recv(
         n = recvmsg(fd, &msg, BWL_MSG_CMSG_CLOEXEC);
     } while (n < 0 && *__errno_location() == BWL_EINTR);
 
-    if (n <= 0) {
+    // On error no control data is valid. A zero-byte Linux seqpacket,
+    // however, may already have installed descriptors in this process.
+    if (n < 0) {
         return (int64_t)n;
     }
 
@@ -277,7 +279,9 @@ int64_t bwl_scm_recv(
             for (size_t i = 0; i < count; ++i) {
                 int32_t rfd = -1;
                 bwl_copy(&rfd, src + i * sizeof(int32_t), sizeof(int32_t));
-                if (fds != nullptr && received < fd_cap) {
+                if (n == 0) {
+                    if (rfd >= 0) close(rfd);
+                } else if (fds != nullptr && received < fd_cap) {
                     fds[received++] = rfd;
                 } else {
                     if (rfd >= 0) {
@@ -294,6 +298,7 @@ int64_t bwl_scm_recv(
         off += step;
     }
 
+    if (n == 0) return 0;
     if ((msg.msg_flags & BWL_MSG_CTRUNC) != 0 || overflow) {
         for (size_t i = 0; i < received; ++i) {
             if (fds[i] >= 0) {

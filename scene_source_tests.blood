@@ -1,5 +1,12 @@
-/// Compare the complete event bytes on real sockets with and without scene reads.
+/// Compare wire bytes and both event streams with and without scene reads.
 namespace bwl
+
+@derive(std.Eq)
+priv struct SceneTrace {
+    priv frames: Vec<Vec<u8>>
+    priv seen: Vec<CompositorEvent>
+    priv desktop: Vec<Vec<DesktopEvent>>
+}
 
 priv fn scene_frames(p: TestPeer) -> Vec<Vec<u8>> {
     assert p.rx.is_empty() && !p.log.is_empty()
@@ -42,7 +49,7 @@ test "scene source: fragmented rights in both directions, delete and reuse, same
         std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled, SceneSource.Live
     } {
-        let baseline: Vec<Vec<u8>> = []
+        let baseline: Option<SceneTrace> = .None
         for query in [false, true] {
             let dir = short_dir_open("sc")?
             defer short_dir_close(move dir)
@@ -51,6 +58,7 @@ test "scene source: fragmented rights in both directions, delete and reuse, same
             let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
             defer Compositor.close(move c, mut poller)
             let seen: Vec<CompositorEvent> = []
+            let desktop: Vec<Vec<DesktopEvent>> = []
             let p = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
             defer peer_close(mut p)
             map_window(mut c, mut poller, mut p, mut seen)?
@@ -102,7 +110,9 @@ test "scene source: fragmented rights in both directions, delete and reuse, same
                 assert !SceneSource.current(c, SceneRef { world: AGENT_B, ..now })
                 assert !SceneSource.current(c, SceneRef { client: ClientId { raw: 999 }, ..now })
             }
-            if query { assert scene_frames(p) == baseline } else { baseline = scene_frames(p) }
+            desktop.push(c.take_desktop_events())
+            let trace = SceneTrace { frames: scene_frames(p), seen, desktop }
+            if query { assert baseline == .Some(trace) } else { baseline = .Some(move trace) }
         }
     }
 }
@@ -112,8 +122,7 @@ test "scene source: synchronized child latches with parent beneath popup, frame 
         std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled, SceneSource.Live
     } {
-        let baseline: Vec<Vec<u8>> = []
-        let events: Vec<CompositorEvent> = []
+        let baseline: Option<SceneTrace> = .None
         for query in [false, true] {
             let dir = short_dir_open("sc")?
             defer short_dir_close(move dir)
@@ -125,6 +134,7 @@ test "scene source: synchronized child latches with parent beneath popup, frame 
             let p = peer_connect(path)?
             defer peer_close(mut p)
             let seen: Vec<CompositorEvent> = []
+            let desktop: Vec<Vec<DesktopEvent>> = []
             peer_bind_all(p)?
             map_window(mut c, mut poller, mut p, mut seen)?
             let root = last_window(c)
@@ -149,12 +159,36 @@ test "scene source: synchronized child latches with parent beneath popup, frame 
                 assert SceneSource.tree(c, tree.layers[1].surface).is_none()
                 assert SceneSource.tree(c, tree.layers[2].surface).is_none()
             }
-            peer_damage(p, 50, [Rect { x: 0, y: 0, width: 1, height: 1 }])?
-            peer_commit(p, 20)?
-            peer_turn(mut c, mut poller, mut seen)?
             assert peer_read(mut p)? && peer_count(p, 52, 0) == 1
-            if query { assert scene_frames(p) == baseline && seen == events }
-            else { baseline = scene_frames(p); events = move seen }
+            let child = c.surface_layers(root)[1].surface
+            let seq = c.surface_commit(child)
+            let start = seen.len()
+            peer_damage(p, 50, [Rect { x: 0, y: 0, width: 1, height: 1 }])?
+            // peer_request_frame commits the child after requesting a fresh callback.
+            // Make the second callback due before the parent commits so
+            // pacing cannot mask an early delivery by the child.
+            let now = PEER_NOW_MS + CompositorConfig {}.frame_interval_ms
+            peer_request_frame(p, 50, 53)?
+            for latch in [false, true] {
+                if latch { peer_commit(p, 20)? }
+                for _ in 0..4 {
+                    let batch: Vec<CompositorEvent> = []
+                    c.step(mut poller, .Some(0), now, mut batch)?
+                    for event in batch { seen.push(event.clone()) }
+                }
+                assert peer_read(mut p)?
+                if !latch {
+                    assert peer_count(p, 53, 0) == 0 && seen.len() == start && c.surface_commit(child) == seq
+                    if query { assert seq == .Some(scene_read(c, root)?.commits[1].1) }
+                }
+            }
+            assert peer_count(p, 53, 0) == 1 && peer_arg(p, 53, 0, 0)? == now
+            assert c.surface_commit(child) != seq
+            assert seen.slice(start, seen.len()).any { e => e is .WindowDamaged { surface, .. } && surface == root }
+            if query { assert seq != .Some(scene_read(c, root)?.commits[1].1) }
+            desktop.push(c.take_desktop_events())
+            let trace = SceneTrace { frames: scene_frames(p), seen, desktop }
+            if query { assert baseline == .Some(trace) } else { baseline = .Some(move trace) }
         }
     }
 }
@@ -164,7 +198,7 @@ test "scene source: pending syncobj acquire and configure gate both hide the nex
         std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Linear(.None), SceneSource.Live
     } {
-        let baseline: Vec<Vec<u8>> = []
+        let baseline: Option<SceneTrace> = .None
         for query in [false, true] {
             let dir = short_dir_open("sc")?
             defer short_dir_close(move dir)
@@ -173,6 +207,7 @@ test "scene source: pending syncobj acquire and configure gate both hide the nex
             let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
             defer Compositor.close(move c, mut poller)
             let seen: Vec<CompositorEvent> = []
+            let desktop: Vec<Vec<DesktopEvent>> = []
             let p = join_desktop(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
             defer peer_close(mut p)
             map_window(mut c, mut poller, mut p, mut seen)?
@@ -182,6 +217,7 @@ test "scene source: pending syncobj acquire and configure gate both hide the nex
             peer_dmabuf(p, 40, 41, c"scene-sync", 2, 1, [0xff221100, 0xff221100])?
             peer_turn(mut c, mut poller, mut seen)?
             assert peer_read(mut p)?
+            let before: Option<SceneRef> = if query { .Some(scene_read(c, root)?.key) } else { .None }
             let old = c.surface_layers(root)
             let seq = c.surface_commit(root)
             peer_points(p, .Some(5), .Some(6))?
@@ -192,6 +228,7 @@ test "scene source: pending syncobj acquire and configure gate both hide the nex
             let events = c.take_desktop_events()
             let .Some(i) = events.find_index({ e => e is .SyncAcquireWanted { .. } }) else { fail std.NotFound {} }
             let .SyncAcquireWanted { timeline, commit_seq, .. } = events[i] else { fail std.NotFound {} }
+            desktop.push(move events)
             assert c.release_commit_gate(root)
             c.drain_ready_commits(mut poller, mut seen)
             assert c.surface_commit(root) == seq && red_of(c, root)? == 0x10
@@ -200,10 +237,15 @@ test "scene source: pending syncobj acquire and configure gate both hide the nex
             if query { assert scene_read(c, root)?.layers == old }
             c.drain_ready_commits(mut poller, mut seen)
             assert c.surface_commit(root) == .Some(commit_seq) && red_of(c, root)? == 0x22
-            if query { assert scene_read(c, root)?.commits == [(root, commit_seq)] }
+            if before is .Some(key) {
+                assert seq != .Some(commit_seq) && SceneSource.current(c, key)
+                assert scene_read(c, root)?.commits == [(root, commit_seq)]
+            }
             peer_turn(mut c, mut poller, mut seen)?
             assert peer_read(mut p)?
-            if query { assert scene_frames(p) == baseline } else { baseline = scene_frames(p) }
+            desktop.push(c.take_desktop_events())
+            let trace = SceneTrace { frames: scene_frames(p), seen, desktop }
+            if query { assert baseline == .Some(trace) } else { baseline = .Some(move trace) }
         }
     }
 }
@@ -213,7 +255,7 @@ test "scene source: held grant, suspend, thaw and balanced releases" {
         std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled, SceneSource.Live
     } {
-        let baseline: Vec<Vec<u8>> = []
+        let baseline: Option<SceneTrace> = .None
         for query in [false, true] {
             let dir = short_dir_open("sc")?
             defer short_dir_close(move dir)
@@ -222,6 +264,7 @@ test "scene source: held grant, suspend, thaw and balanced releases" {
             let c = open_desktop(desktop_config(short_dir_join(dir, "")), mut poller)?
             defer Compositor.close(move c, mut poller)
             let seen: Vec<CompositorEvent> = []
+            let desktop: Vec<Vec<DesktopEvent>> = []
             let p = seat_join(mut c, mut poller, DESK_WORLD, mut seen)?
             defer peer_close(mut p)
             let root = last_window(c)
@@ -238,7 +281,9 @@ test "scene source: held grant, suspend, thaw and balanced releases" {
             assert c.revoke_input_grant(id)
             seat_round(mut c, mut poller, mut p, mut seen)?
             for obj in [41u32, 42u32] { assert peer_count(p, obj, 3) == 2 && peer_arg(p, obj, 3, 3)? == 0 }
-            if query { assert scene_frames(p) == baseline } else { baseline = scene_frames(p) }
+            desktop.push(c.take_desktop_events())
+            let trace = SceneTrace { frames: scene_frames(p), seen, desktop }
+            if query { assert baseline == .Some(trace) } else { baseline = .Some(move trace) }
         }
     }
 }
