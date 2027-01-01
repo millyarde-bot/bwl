@@ -3,6 +3,7 @@
 /// file-descriptor passing and `memfd_create`, which Blood `std` does not expose.
 Package {
     name: "bwl"
+    toolchain: "0.0.30"
     src: "."
     deps: [
         Dep { name: "xml", source: .Blood }

@@ -5,7 +5,7 @@
 
 Pure-[Blood](https://blood-lang.org/) Wayland wire protocol, XML code generator, multi-World `wl_shm` / `zwp_linux_dmabuf_v1` compositor library, and native Wayland client library (`namespace bwl`). Zero `libwayland-server`, zero `libwayland-client`, zero `wlroots`, and zero `unsafe` in `.blood` outside a small Linux C23 FFI shim for `SCM_RIGHTS` / `memfd_create` / `pread` (`c/scm_rights.c`).
 
-Status: **0.1.0**. Built and tested with Blood `0.0.28` (`c3b7430d145ebedb7248e0b92a86780d14c8c211`) on `x86_64` Linux (**445** uncached tests, all passing under `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`, **0** lint findings, **43** deterministically generated protocol modules in `proto/` — see `proto/PROVENANCE.md`).
+Status: **0.1.0**. Built and tested with Blood `0.0.30` (`c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`) on `x86_64` Linux (**445** uncached tests, all passing under `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`, **0** lint findings, **43** deterministically generated protocol modules in `proto/` — see `proto/PROVENANCE.md`).
 
 ## Slow-Client Transport Benchmark ([`docs/transport-benchmarks.md`](docs/transport-benchmarks.md))
 
@@ -33,51 +33,68 @@ Coalescing copies adjacent writer bytes into the TX queue while still preserving
 Add `bwl` to `package.blood` (links only `libc` via `c/scm_rights.c`, zero `libwayland` or GPU libraries):
 
 ```blood
-deps: [
-    Dep {
-        name: "bwl",
-        source: .Git { url: "https://github.com/ribelo/bwl", branch: "main" },
-        allow_ffi: true,
-        caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio],
-    }
-]
+Package {
+    name: "my-app"
+    toolchain: "0.0.30"
+    ffi: Ffi {}
+    deps: [
+        Dep {
+            name: "bwl",
+            source: .Git { url: "https://github.com/ribelo/bwl", branch: "main" },
+            allow_ffi: true,
+            caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio],
+        }
+    ]
+}
 ```
+
+> **Blood `0.0.30` migration note:** `std.sys.Host` does not include `std.os.Libc`. Consumers calling affected `bwl` APIs must propagate `std.os.Libc` in their `needs` clauses, declare `ffi: Ffi {}` in their own `package.blood` (separate from `allow_ffi: true` on the `bwl` dependency), bump their `toolchain` pin to `"0.0.30"`, and run `blood pkg update` for existing `.Blood` dependencies.
 
 Minimal headless compositor loop accepting clients on a dedicated `WAYLAND_DISPLAY` socket:
 
 ```blood
-let poller = std.sys.Poll.open()?
-let c = bwl.Compositor.new(bwl.CompositorConfig {
-    socket_dir: runtime_dir,
-    desktop_protocols: true,
-})?
-defer bwl.Compositor.close(move c, mut poller)
+provide {
+    std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+    std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, bwl.SocketIo.Live, bwl.DmabufBackend.Disabled
+} {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let c = bwl.Compositor.new(bwl.CompositorConfig {
+        desktop_protocols: true,
+    })?
+    defer bwl.Compositor.close(move c, mut poller)
 
-c.add_world(mut poller, bwl.WorldConfig {
-    id: bwl.DEFAULT_WORLD,
-    kind: .Human,
-    socket_name: "bwl-demo",
-    seat_name: "seat0",
-    focus_policy: .SingleActive,
-    hidden_pacing: .HiddenHuman {},
-    globals: bwl.GlobalScopePolicy.human(),
-    initial_outputs: [bwl.OutputDescriptor { id: 1, name: "HEADLESS-1", width: 1280, height: 800 }],
-})?
+    c.add_world(mut poller, bwl.WorldConfig {
+        id: bwl.DEFAULT_WORLD,
+        kind: .Human,
+        socket_name: "bwl-demo",
+        focus_policy: .SingleActive,
+        hidden_pacing: .HiddenHuman {},
+        globals: bwl.GlobalScopePolicy.human(),
+        initial_outputs: [bwl.OutputDescriptor { id: 1, name: "HEADLESS-1", width: 1280, height: 800 }],
+    })?
 
-let events: Vec<bwl.CompositorEvent> = []
-c.step(mut poller, .Some(16_000_000), now_ms, mut events)?
+    let events: Vec<bwl.CompositorEvent> = []
+    c.step(mut poller, .Some(16_000_000), now_ms, mut events)?
+}
 ```
 
 Minimal pure-Blood Wayland client opening a window on any host compositor (`niri`, `weston`, or `bwl`):
 
 ```blood
-let poller = std.sys.Poll.open()?
-let win = bwl.WaylandWindow.connect_env(
-    bwl.ClientWindowConfig { title: "hello bwl", app_id: "bwl-demo", width: 640, height: 480 },
-    mut poller,
-    std.sys.Token { raw: 1 },
-)?
-defer bwl.WaylandWindow.close(move win, mut poller)
+provide {
+    std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Net.Live,
+    std.sys.SystemEnv, std.os.Libc, bwl.ScmSys
+} {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let win = bwl.WaylandWindow.connect_env(
+        bwl.ClientWindowConfig { title: "hello bwl", app_id: "bwl-demo", width: 640, height: 480 },
+        mut poller,
+        std.sys.Token { raw: 1 },
+    )?
+    defer bwl.WaylandWindow.close(move win, mut poller)
+}
 ```
 
 ## Architecture
@@ -113,7 +130,7 @@ defer bwl.WaylandWindow.close(move win, mut poller)
 
 ## Development & verification
 
-With Blood `0.0.28` and `clang` on `PATH`, or via the Nix devShell (which provides Blood `0.0.28`, `clang`, `wayland-protocols`, `wlr-protocols`, `wayland-utils`, and `foot`):
+With Blood `0.0.30` and `clang` on `PATH`, or via the Nix devShell (which provides Blood `0.0.30`, `clang`, `wayland-protocols`, `wlr-protocols`, `wayland-utils`, and `foot`):
 
 ```sh
 nix develop --accept-flake-config -c blood pkg fetch
