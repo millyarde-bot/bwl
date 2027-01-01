@@ -39,7 +39,7 @@ priv struct HostFrame {
 }
 
 priv fn open_window(path: str, config: ClientWindowConfig) -> WindowUnderTest
-    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, ScmSys } fails { ClientError } {
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, ScmSys, std.os.Libc } fails { ClientError } {
     let poller = std.sys.Poll.open() catch { e => fail ClientError.Io { detail: "$e" } }
     errdefer { std.sys.Poll.close(mut poller) ?? () }
     let window = WaylandWindow.connect_path(path, config, mut poller, WINDOW_TOKEN)?
@@ -48,21 +48,21 @@ priv fn open_window(path: str, config: ClientWindowConfig) -> WindowUnderTest
 
 /// [[open_window]] on the socket the environment names.
 priv fn open_window_env(config: ClientWindowConfig) -> WindowUnderTest
-    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, ScmSys } fails { ClientError } {
+    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, ScmSys, std.os.Libc } fails { ClientError } {
     let poller = std.sys.Poll.open() catch { e => fail ClientError.Io { detail: "$e" } }
     errdefer { std.sys.Poll.close(mut poller) ?? () }
     let window = WaylandWindow.connect_env(config, mut poller, WINDOW_TOKEN)?
     WindowUnderTest { window: move window, poller: move poller }
 }
 
-priv fn close_window(move t: WindowUnderTest) needs { std.sys.Poll, std.sys.Net } {
+priv fn close_window(move t: WindowUnderTest) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
     let WindowUnderTest { window, poller } = move t
     WaylandWindow.close(move window, mut poller)
     std.sys.Poll.close(mut poller) ?? ()
 }
 
 /// Waits for a window whose host failed the test, and closes it.
-priv fn abandon_opening(move opening: std.tasks.Task<WindowUnderTest, ClientError>) needs { std.tasks.Tasks, std.sys.Poll, std.sys.Net } {
+priv fn abandon_opening(move opening: std.tasks.Task<WindowUnderTest, ClientError>) needs { std.tasks.Tasks, std.sys.Poll, std.sys.Net, std.os.Libc } {
     match move std.tasks.Task.join(move opening) {
         .Ok(t) => close_window(move t)
         .Err(_) => ()
@@ -70,7 +70,7 @@ priv fn abandon_opening(move opening: std.tasks.Task<WindowUnderTest, ClientErro
 }
 
 /// Steps the window until it has nothing more to do and returns its events.
-priv fn drain_window(mut t: WindowUnderTest) -> Vec<ClientEvent> needs { std.sys.Poll, std.sys.Net, ScmSys } fails { ClientError } {
+priv fn drain_window(mut t: WindowUnderTest) -> Vec<ClientEvent> needs { std.sys.Poll, std.sys.Net, ScmSys, std.os.Libc } fails { ClientError } {
     let got: Vec<ClientEvent> = []
     let out: Vec<ClientEvent> = []
     for _ in 0..4 {
@@ -82,7 +82,7 @@ priv fn drain_window(mut t: WindowUnderTest) -> Vec<ClientEvent> needs { std.sys
 
 /// Lets compositor and window answer each other until both are quiet. Returns the window's events.
 priv fn exchange(mut c: Compositor, mut host: std.sys.Poller, mut seen: Vec<CompositorEvent>, mut t: WindowUnderTest) -> Vec<ClientEvent>
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, ScmSys, DmabufBackend } fails { std.sys.IoError, ClientError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError, ClientError } {
     let got: Vec<ClientEvent> = []
     let out: Vec<CompositorEvent> = []
     for _ in 0..4 {
@@ -177,7 +177,7 @@ priv fn host_globals(mut p: TestPeer, globals: [(str, u32)]) needs { std.sys.Pol
 }
 
 /// Sends `keyboard` a keymap in a new memfd called `name`, keeping no copy of it.
-priv fn host_keymap(p: TestPeer, keyboard: u32, name: std.ffi.CStr) needs { std.sys.Net, ScmSys } fails { std.os.Errno } {
+priv fn host_keymap(p: TestPeer, keyboard: u32, name: std.ffi.CStr) needs { std.sys.Net, ScmSys, std.os.Libc } fails { std.os.Errno } {
     let memfd = memfd_from_bytes(name, [59, 0], true)?
     defer std.sys.Net.close_quiet(move memfd)
     let raw = memfd.borrow().raw_fd()
@@ -188,7 +188,7 @@ priv fn host_keymap(p: TestPeer, keyboard: u32, name: std.ffi.CStr) needs { std.
 /// Plays a compositor with `globals` until the client has acknowledged its first configure, which leaves the
 /// size to it. Before that come a keymap called `keymap` and a ping.
 priv fn host_handshake(mut p: TestPeer, globals: [(str, u32)], keymap: std.ffi.CStr) -> HostView
-    needs { std.sys.Poll, std.sys.Net, ScmSys } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
+    needs { std.sys.Poll, std.sys.Net, ScmSys, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
     host_globals(mut p, globals)?
     host_until(mut p) { q => peer_count(q, host_surface(q), bwl.proto.wayland.WL_SURFACE_REQ_COMMIT) == 1 }?
     let surface = host_surface(p)
@@ -217,7 +217,7 @@ priv fn host_handshake(mut p: TestPeer, globals: [(str, u32)], keymap: std.ffi.C
 
 /// Connects a window to a scripted host of `globals`. Returns the host's end, the IDs, and the window.
 priv fn host_window(dir: ShortTempDir, globals: [(str, u32)], keymap: std.ffi.CStr) -> (TestPeer, HostView, WindowUnderTest)
-    needs { std.tasks.Tasks, std.sys.Unix, std.sys.Poll, std.sys.Net, ScmSys }
+    needs { std.tasks.Tasks, std.sys.Unix, std.sys.Poll, std.sys.Net, ScmSys, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound, ClientError } {
     let path = short_dir_join(dir, "host")
     let listener = std.sys.Unix.listen(path, 4)?
